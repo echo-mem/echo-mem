@@ -60,6 +60,7 @@ from echo_memory.infra.config import ConfigError, load_config
 from echo_memory.infra.db import connect
 from echo_memory.infra.project import detect_project
 from echo_memory.ingestion import bootstrap as bootstrap_mod
+from echo_memory.retrieval import index_recall
 from echo_memory.trial import check, observations
 
 
@@ -380,6 +381,17 @@ def _add_project_parsers(sub) -> None:
         "--backfill", action="store_true",
         help="attest facts written before this shipped. A baseline from now, "
              "which says nothing about the past",
+    )
+    vf.add_argument(
+        "--recall", action="store_true",
+        help="check the vector index returns what a full scan returns. A "
+             "filtered index scan can come back short without erroring, so "
+             "this compares the two and exits 1 if facts are being lost",
+    )
+    vf.add_argument(
+        "--probes", type=int, metavar="N",
+        help=f"how many probe queries --recall runs (default "
+             f"{index_recall.DEFAULT_PROBES})",
     )
 
     notice = sub.add_parser(
