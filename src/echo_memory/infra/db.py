@@ -103,6 +103,29 @@ def _configure_vector_search(cur) -> None:
     recall cut rather than an error. With it the scan continues until the
     limit is met.
 
+    **relaxed_order, not strict_order, and that is a correction.** This shipped
+    as strict_order on the reasonable-sounding grounds that a retrieval result
+    ought to come back in distance order. It does not have to: every caller
+    reaches this through `_vector_candidates`, which re-sorts by
+    `(-score, edge_id)` in Python unconditionally, so the index's output ORDER
+    is discarded and only the SET it returns matters.
+
+    Paying for ordering that is thrown away was not free. Measured 2026-12-02
+    by `verify --recall`, 20,010 vectors with 10 in the scope being searched
+    (0.05% selectivity, an ordinary multi-tenant shape), k=10:
+
+        iterative_scan   ef_search   mean recall
+        off                     40         0.000
+        strict_order            40         0.300
+        strict_order           200         0.633
+        relaxed_order           40         1.000
+        relaxed_order          200         1.000
+
+    strict_order was losing better than a third of the facts a full scan
+    finds, silently, in exactly the deployment shape this product is sold for.
+    relaxed_order loses none, and the ordering it relaxes is the ordering
+    Python redoes a microsecond later.
+
     A 0.7 database has no such setting and errors on SET. That is not a
     reason to refuse to start: the queries still work there, just exactly and
     slowly, which is what every version of this code did until now. Warned
@@ -111,7 +134,7 @@ def _configure_vector_search(cur) -> None:
     """
     global _warned_no_iterative_scan
     try:
-        cur.execute("SET hnsw.iterative_scan = strict_order")
+        cur.execute("SET hnsw.iterative_scan = relaxed_order")
         # An int, interpolated: SET takes no parameters, and the value is
         # coerced rather than passed through so the environment cannot put
         # anything but a number into the statement.
