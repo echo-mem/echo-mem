@@ -7,6 +7,54 @@ and test work do not.
 Versions before 0.4.0 predate this file. Their history is in the git log and in
 the pull requests, which carry the reasoning rather than just the diff.
 
+## Unreleased
+
+**The vector index was losing a third of your facts in a multi-tenant scope,
+and nothing said so.** `hnsw.iterative_scan` is now `relaxed_order` rather
+than `strict_order`.
+
+Every retrieval here filters before it ranks: `WHERE group_id = %s` and then
+`ORDER BY embedding <#> %s`. That is the shape HNSW handles worst, and the
+worse it gets the more selective the filter is - which means it gets worse
+exactly as an account accumulates scopes. Measured on 20,010 vectors with 10
+in the scope being searched, which is 0.05% selectivity and an ordinary
+shape, at depth 10:
+
+    iterative_scan   ef_search   mean recall
+    off                     40         0.000
+    strict_order            40         0.300
+    strict_order           200         0.633
+    relaxed_order           40         1.000
+
+`strict_order` at `ef_search` 200 is what shipped. Two facts in three came
+back; the third did not, and the answer looked no different from a complete
+one.
+
+It was chosen because a retrieval result ought to come back in distance
+order. It does not have to: every caller reaches the index through
+`_vector_candidates`, which re-sorts by `(-score, edge_id)` in Python
+unconditionally. The ordering `strict_order` preserved was thrown away a
+microsecond later, and it was being paid for in recall.
+
+Nothing about your stored facts changes, and nothing needs re-indexing.
+Queries against a scope that is a small fraction of the database will return
+more than they did.
+
+**`echo-memory verify --recall` asks the question that found it.** It runs
+the shipped vector query twice - once as the planner would, once with index
+scans disabled so the answer is exact by construction - and reports the
+difference. Exit 1 if rows are being lost, so it can gate a deploy.
+
+It reports when the measurement is vacuous rather than hiding it. On a scope
+small enough that the planner never consults the index, both arms are the
+same scan and recall is 1.0 for a reason that says nothing about HNSW. The
+command says that, instead of printing a number that reads as assurance.
+
+A fact that is stored, attested and unreachable is not memory you have. This
+is the read-path counterpart to `verify`'s existing question about whether a
+stored fact has been altered: both are ways of losing memory you believe you
+have, and both fail silently.
+
 ## 0.6.2
 
 **Expansion can now follow links somebody asserted, instead of shared
