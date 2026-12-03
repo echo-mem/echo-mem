@@ -71,7 +71,7 @@ def test_a_segment_missing_rows_is_caught(migrated_db, tmp_path):
                 "vectors": np.ascontiguousarray(idx.vectors[:half]),
                 "edge_ids": np.ascontiguousarray(idx.edge_ids[:half]),
             }
-            arrays = idx._segment.arrays  # noqa: SLF001
+            arrays = idx._segment.arrays
             kept["t_valid"] = np.ascontiguousarray(arrays.t_valid[:half])
             kept["t_invalid"] = np.ascontiguousarray(arrays.t_invalid[:half])
             kept["conf"] = np.ascontiguousarray(arrays.conf[:half])
