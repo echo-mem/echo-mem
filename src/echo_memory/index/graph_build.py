@@ -161,6 +161,11 @@ def build_graph_scope(
                 # same thing at as_of = T_OPEN.
                 t_invalid.append(T_OPEN if ti is None else int(ti))
                 hint.append(_hint_code(raw_hint))
+                # No `.strip('"')` here, unlike `build.py`. That strip exists
+                # because its value comes through an agtype projection that
+                # can arrive JSON-encoded; this is a plain text column, so a
+                # strip would be removing quotes that are part of the value
+                # if one ever had them.
                 conf.append(CONFIDENCE_WEIGHT.get(confidence, DEFAULT_CONFIDENCE))
 
     return publish_graph(
