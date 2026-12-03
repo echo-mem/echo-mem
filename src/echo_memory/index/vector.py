@@ -203,6 +203,17 @@ class ScopeIndex:
     def watermark(self) -> int:
         return self.manifest.watermark
 
+    @property
+    def vectors(self) -> np.ndarray:
+        """The scope's vector block, as a read-only memory-mapped view.
+
+        Exposed because the alternative is callers reaching through `_segment`
+        for it - a reindex check, a norm assertion, a dimension probe - and a
+        private attribute that three callers already use is public with a
+        misleading name on it.
+        """
+        return self._segment.arrays.vectors
+
     def search(
         self,
         query: np.ndarray,
