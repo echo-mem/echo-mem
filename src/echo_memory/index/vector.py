@@ -204,6 +204,12 @@ class ScopeIndex:
         return self.manifest.watermark
 
     @property
+    def edge_ids(self) -> np.ndarray:
+        """The scope's edge ids, in segment order and positionally aligned
+        with `vectors`."""
+        return self._segment.arrays.edge_ids
+
+    @property
     def vectors(self) -> np.ndarray:
         """The scope's vector block, as a read-only memory-mapped view.
 
