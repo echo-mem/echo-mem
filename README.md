@@ -477,7 +477,12 @@ echo-memory adopt                  # every MCP client on the machine, each with 
 echo-memory install [path]         # one project: MCP config plus a skill, committed with the code
 ```
 
-`adopt` shows the diff before writing anything. For an agent that does not speak MCP, see
+`adopt` shows the diff before writing anything.
+
+[`docs/MCP.md`](docs/MCP.md) is the tool reference: all seven schemas read from the live
+registry, which five the hosted endpoint serves and why the other two cannot be, and the
+Claude Desktop config shape, which differs from every other client's and used to be
+written wrongly without saying so. For an agent that does not speak MCP at all, see
 [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md).
 
 ## Is the graph in good shape?
