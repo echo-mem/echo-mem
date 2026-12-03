@@ -79,6 +79,22 @@ STALE_FRACTION: Final = float(
 # overhead for a scan that costs microseconds either way.
 MIN_REBUILD_DRIFT: Final = 8
 
+# The largest scope a write will project from scratch.
+#
+# A rebuild is roughly 45 ms per thousand vectors, so this bounds the one-off
+# cost of a scope's first segment at about a quarter of a second. That is a
+# visible spike on a write path measuring 29 ms, and it happens once per
+# scope ever - against a store that otherwise never gets an index at all,
+# because "run `echo-memory index build`" is a step nobody takes.
+#
+# Above it, the first build stays an operator's decision. Spending six seconds
+# projecting a 132,000-row scope inside somebody's write_episode is not a
+# trade to make on their behalf, and `index status` lists every scope still
+# waiting.
+AUTO_BUILD_MAX: Final = int(
+    os.environ.get("ECHO_MEMORY_INDEX_AUTO_BUILD_MAX", "5000")
+)
+
 
 def drift(additions: int, suppressions: int) -> int:
     """The weighted distance between a segment and the truth."""
@@ -104,7 +120,18 @@ def rebuild_if_due(conn, group_id: str, *, now: int | None = None) -> bool:
     root = config.root()
     idx = ScopeIndex.open(root, group_id)
     if idx is None:
-        return False
+        # No segment yet. Build one if the scope is small enough that doing so
+        # inside this write is a quarter second rather than a stall.
+        size = _scope_size(conn, group_id)
+        if size == 0 or size > AUTO_BUILD_MAX:
+            return False
+        if not _probe_free(scope_dir(root, group_id)):
+            return False
+        build_scope(conn, root, group_id)
+        _logger.info(
+            "index_first_build", extra={"group_id": group_id, "rows": size},
+        )
+        return True
     try:
         rows = idx.n
     finally:
@@ -139,6 +166,20 @@ def rebuild_if_due(conn, group_id: str, *, now: int | None = None) -> bool:
                "suppressions": sups},
     )
     return True
+
+
+def _scope_size(conn, group_id: str) -> int:
+    """How many embeddings this scope holds.
+
+    One indexed count against `fact_embedding`, which has an index on
+    group_id. Asked only when there is no segment, so it is not on the hot
+    path of a store that already has one.
+    """
+    row = conn.execute(
+        "SELECT count(*) FROM public.fact_embedding WHERE group_id = %s",
+        (group_id,),
+    ).fetchone()
+    return int(row[0]) if row else 0
 
 
 def rebuild_if_due_quietly(conn, group_id: str) -> bool:

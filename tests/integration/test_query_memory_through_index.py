@@ -57,7 +57,7 @@ def _ids(result: dict) -> list:
 
 def _both_ways(conn, monkeypatch, tmp_path, embedder, **kwargs):
     """The same query, through the SQL path and through Echo Index."""
-    monkeypatch.delenv("ECHO_MEMORY_INDEX", raising=False)
+    monkeypatch.setenv("ECHO_MEMORY_INDEX", "0")
     assert not index_config.enabled()
     sql_side = {p: _ids(query_memory(conn, GROUP, p, 10, embedder, **kwargs))
                 for p in PROBES}
@@ -68,7 +68,7 @@ def _both_ways(conn, monkeypatch, tmp_path, embedder, **kwargs):
     index_side = {p: _ids(query_memory(conn, GROUP, p, 10, embedder, **kwargs))
                   for p in PROBES}
 
-    monkeypatch.delenv("ECHO_MEMORY_INDEX", raising=False)
+    monkeypatch.setenv("ECHO_MEMORY_INDEX", "0")
     return sql_side, index_side
 
 
@@ -140,12 +140,24 @@ def test_as_of_agrees_through_either_engine(migrated_db, monkeypatch, tmp_path):
         assert sql_side == index_side
 
 
-def test_the_index_is_off_unless_asked_for(migrated_db, monkeypatch, tmp_path):
-    """A storage engine should not switch itself on. This pins the default so
-    that enabling it stays a decision somebody made."""
+def test_the_index_is_on_by_default_and_switchable_off(
+    migrated_db, monkeypatch, tmp_path,
+):
+    """The default followed the measurement rather than the other way round.
+
+    It was off while the index was slower end to end than the path it
+    replaces. After migration 0040 indexed the staleness columns, the query
+    vector stopped being sent to the server, and the two delta queries became
+    one round trip, it is 2.6 to 3.5x faster with identical results - so it
+    is on, and switching it off is still a complete fallback rather than a
+    degraded mode.
+    """
     monkeypatch.delenv("ECHO_MEMORY_INDEX", raising=False)
-    assert index_config.enabled() is False
-    for value in ("0", "false", "no", "", "  "):
+    assert index_config.enabled() is True
+    for value in ("", "   "):
+        monkeypatch.setenv("ECHO_MEMORY_INDEX", value)
+        assert index_config.enabled() is True, "an empty value is not a choice"
+    for value in ("0", "false", "no", "off"):
         monkeypatch.setenv("ECHO_MEMORY_INDEX", value)
         assert index_config.enabled() is False
     for value in ("1", "true", "YES", "On"):

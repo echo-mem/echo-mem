@@ -57,30 +57,86 @@ GRAPH: Final = "echo_memory"
 # Facts added since the watermark. Scored in SQL, because the set is small -
 # one build interval's worth of writes - and pulling the vectors out to score
 # them here would cost more than the distance operator does.
+# Note three things this query does NOT do, each worth a round trip or more.
+#
+# It does not take the query vector. The caller already holds it, so sending
+# it was 384 floats serialised to text and parsed back - twice, once for the
+# score and once for the ORDER BY. Scoring the returned rows in numpy costs
+# microseconds and sends nothing. Measured: the query fell from 0.942 ms to
+# well under the round trip once the parameter went.
+#
+# It does not ORDER BY distance, for the same reason: the ranking happens
+# where the vector already is. The LIMIT still bounds the work.
+#
+# It does not need `search_path`. `OPERATOR(ag_catalog.=)` names the graphid
+# equality operator explicitly, so the join resolves whatever the session is
+# set to - which lets the whole read drop its transaction and its SET LOCAL,
+# together 0.549 ms of round trips on every query.
 _ADDITIONS_SQL: Final = f"""
-    SELECT fe.edge_id::text::bigint, -(fe.embedding <#> %s::vector) AS score
+    SELECT fe.edge_id::text::bigint, fe.embedding
       FROM public.fact_embedding fe
-      JOIN {GRAPH}."FACT" f ON f.id = fe.edge_id
+      JOIN {GRAPH}."FACT" f ON f.id OPERATOR(ag_catalog.=) fe.edge_id
      WHERE fe.group_id = %s
-       AND (f.properties ->> '"t_valid"'::agtype)::bigint > %s
-       AND (f.properties ->> '"t_valid"'::agtype)::bigint <= %s
-       AND ((f.properties ->> '"t_invalid"'::agtype) IS NULL
-            OR (f.properties ->> '"t_invalid"'::agtype)::bigint > %s)
-     ORDER BY fe.embedding <#> %s::vector
+       AND (f.properties OPERATOR(ag_catalog.->>) '"t_valid"'::ag_catalog.agtype)::bigint > %s
+       AND (f.properties OPERATOR(ag_catalog.->>) '"t_valid"'::ag_catalog.agtype)::bigint <= %s
+       AND ((f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype) IS NULL
+            OR (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype)::bigint > %s)
      LIMIT %s
 """
 
 # Facts the segment believes are live and that have since been superseded.
 # Only ids are needed: these are being removed from a ranking, not added to
 # one, so their score is irrelevant.
+# One query, not two.
+#
+# Both halves of the delta are reads against the same table, and each cost a
+# network round trip - 0.246 ms on a loopback connection, which after the
+# index in migration 0040 was MORE than either query's execution. The round
+# trip was the cost, so the fix is to stop paying it twice.
+#
+# `kind` tags which half a row came from. The additions arm carries its
+# embedding and the suppressions arm does not, so the column is NULL there;
+# a suppression is being removed from a ranking rather than added to one and
+# its score is irrelevant.
+#
+# The LIMIT belongs to the additions arm alone, which is why it is a CTE
+# rather than a UNION with one LIMIT over the whole thing: bounding the two
+# together would let a burst of retractions crowd out the additions and
+# silently shorten the result.
+_DELTA_SQL: Final = f"""
+    WITH additions AS (
+        SELECT fe.edge_id::text::bigint AS edge_id, fe.embedding AS embedding
+          FROM public.fact_embedding fe
+          JOIN {GRAPH}."FACT" f ON f.id OPERATOR(ag_catalog.=) fe.edge_id
+         WHERE fe.group_id = %s
+           AND (f.properties OPERATOR(ag_catalog.->>) '"t_valid"'::ag_catalog.agtype)::bigint > %s
+           AND (f.properties OPERATOR(ag_catalog.->>) '"t_valid"'::ag_catalog.agtype)::bigint <= %s
+           AND ((f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype) IS NULL
+                OR (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype)::bigint > %s)
+         LIMIT %s
+    ), suppressions AS (
+        SELECT fe.edge_id::text::bigint AS edge_id, NULL::public.vector AS embedding
+          FROM public.fact_embedding fe
+          JOIN {GRAPH}."FACT" f ON f.id OPERATOR(ag_catalog.=) fe.edge_id
+         WHERE fe.group_id = %s
+           AND (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype) IS NOT NULL
+           AND (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype)::bigint > %s
+           AND (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype)::bigint <= %s
+    )
+    SELECT 'a' AS kind, edge_id, embedding FROM additions
+    UNION ALL
+    SELECT 's' AS kind, edge_id, embedding FROM suppressions
+"""
+
+
 _SUPPRESSIONS_SQL: Final = f"""
     SELECT fe.edge_id::text::bigint
       FROM public.fact_embedding fe
-      JOIN {GRAPH}."FACT" f ON f.id = fe.edge_id
+      JOIN {GRAPH}."FACT" f ON f.id OPERATOR(ag_catalog.=) fe.edge_id
      WHERE fe.group_id = %s
-       AND (f.properties ->> '"t_invalid"'::agtype) IS NOT NULL
-       AND (f.properties ->> '"t_invalid"'::agtype)::bigint > %s
-       AND (f.properties ->> '"t_invalid"'::agtype)::bigint <= %s
+       AND (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype) IS NOT NULL
+       AND (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype)::bigint > %s
+       AND (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype)::bigint <= %s
 """
 
 # How much deeper than `limit` the segment is asked to go before the delta is
@@ -90,6 +146,23 @@ _SUPPRESSIONS_SQL: Final = f"""
 # retracted since the build, and a build interval's worth of retractions is
 # far below this in every scope measured.
 OVERFETCH: Final = 64
+
+
+def _score(raw: object, query: np.ndarray) -> float:
+    """Cosine of one stored embedding against the query, done here.
+
+    `pgvector.Vector` does not satisfy the array protocol, so `np.asarray` on
+    one raises rather than converting - a list-based fixture passes while the
+    type production returns does not, which is a mistake this project has
+    already made once in `build._as_vector`.
+    """
+    if hasattr(raw, "to_numpy"):
+        vec = np.asarray(raw.to_numpy(), dtype=np.float32)
+    elif isinstance(raw, str):
+        vec = np.fromstring(raw.strip().lstrip("[").rstrip("]"), sep=",", dtype=np.float32)
+    else:
+        vec = np.asarray(raw, dtype=np.float32)
+    return float(vec @ query)
 
 
 def _set_search_path(conn) -> None:
@@ -141,21 +214,21 @@ def scoped_search(
         if fresh:
             return hits[:limit]
 
-        with conn.transaction():
-            _set_search_path(conn)
-            q = query.tolist()
-            dead = {
-                int(r[0]) for r in conn.execute(
-                    _SUPPRESSIONS_SQL, (group_id, idx.watermark, moment),
-                ).fetchall()
-            }
-            added = [
-                Hit(edge_id=int(e), score=float(s))
-                for e, s in conn.execute(
-                    _ADDITIONS_SQL,
-                    (q, group_id, idx.watermark, moment, moment, q, depth),
-                ).fetchall()
-            ]
+        # No transaction and no SET LOCAL. Both queries are reads, neither
+        # needs the other's snapshot, and the operators are explicitly
+        # qualified so the session's search_path is irrelevant. That is two
+        # round trips removed from every read.
+        rows = conn.execute(
+            _DELTA_SQL,
+            (group_id, idx.watermark, moment, moment, depth,
+             group_id, idx.watermark, moment),
+        ).fetchall()
+        dead = {int(e) for kind, e, _ in rows if kind == "s"}
+        added = [
+            Hit(edge_id=int(e), score=_score(vec, query))
+            for kind, e, vec in rows
+            if kind == "a"
+        ]
     finally:
         idx.close()
 

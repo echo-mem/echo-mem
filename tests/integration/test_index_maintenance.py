@@ -83,14 +83,15 @@ def test_writing_past_the_threshold_rebuilds_the_segment(
         embedder = HashEmbedder()
         for i in range(40):
             _write(conn, embedder, i, f"fact {i}")
-        build_scope(conn, tmp_path, GROUP)
-        assert _generation(tmp_path) == 1
+        # The first segment arrives from the write path now, so force a known
+        # baseline rather than depending on which write crossed the bar.
+        gen0 = build_scope(conn, tmp_path, GROUP).generation
 
         # Seven writes: drift 7, under MIN_REBUILD_DRIFT of 8, so nothing
         # happens even though 7 is already past 10% of a 40-row scope.
         for i in range(100, 107):
             _write(conn, embedder, i, f"later fact {i}")
-        assert _generation(tmp_path) == 1
+        assert _generation(tmp_path) == gen0
 
         # The eighth crosses both bars and rebuilds, from inside the write
         # path. Note the count: the rebuild happens DURING that write, so the
@@ -98,7 +99,7 @@ def test_writing_past_the_threshold_rebuilds_the_segment(
         # expect. The trigger fires as soon as it is due rather than at some
         # later convenient moment, which is the whole point.
         _write(conn, embedder, 107, "the eighth fact")
-        assert _generation(tmp_path) == 2
+        assert _generation(tmp_path) == gen0 + 1
         idx = ScopeIndex.open(tmp_path, GROUP)
         try:
             assert idx.n == 48
@@ -108,16 +109,16 @@ def test_writing_past_the_threshold_rebuilds_the_segment(
         # And drift is now reset, so the next two writes do not rebuild again.
         for i in range(200, 202):
             _write(conn, embedder, i, f"after the rebuild {i}")
-        assert _generation(tmp_path) == 2
+        assert _generation(tmp_path) == gen0 + 1
     monkeypatch.delenv("ECHO_MEMORY_INDEX", raising=False)
 
 
 def test_nothing_happens_when_the_index_is_switched_off(
     migrated_db, tmp_path, monkeypatch,
 ):
-    """Every installation that has not opted in. The check must cost nothing
-    and must not create anything."""
-    monkeypatch.delenv("ECHO_MEMORY_INDEX", raising=False)
+    """Switched off is a complete fallback, not a degraded mode: nothing is
+    consulted and nothing is created."""
+    monkeypatch.setenv("ECHO_MEMORY_INDEX", "0")
     monkeypatch.setenv("ECHO_MEMORY_INDEX_ROOT", str(tmp_path))
     with connect(migrated_db) as conn:
         embedder = HashEmbedder()
@@ -127,20 +128,85 @@ def test_nothing_happens_when_the_index_is_switched_off(
     assert list(tmp_path.iterdir()) == []
 
 
-def test_a_scope_with_no_segment_is_never_built_by_a_write(
+def test_a_small_scope_gets_its_first_segment_from_a_write(
     migrated_db, tmp_path, monkeypatch,
 ):
-    """Maintaining what an operator chose is predictable. Deciding on their
-    behalf to spend six seconds projecting a large scope during somebody's
-    write_episode is not. `index build` is that decision."""
+    """"Run `echo-memory index build`" is a step nobody takes, so a store that
+    needed it would simply never get an index. Below AUTO_BUILD_MAX the
+    projection is about a quarter of a second, once per scope ever, and the
+    write path does it."""
     monkeypatch.setenv("ECHO_MEMORY_INDEX", "1")
     monkeypatch.setenv("ECHO_MEMORY_INDEX_ROOT", str(tmp_path))
     with connect(migrated_db) as conn:
         embedder = HashEmbedder()
-        for i in range(30):
+        _write(conn, embedder, 0, "the first fact")
+        # The very first write builds it, when the scope holds one row.
+        assert _generation(tmp_path) == 1
+
+        for i in range(1, 12):
+            _write(conn, embedder, i, f"fact {i}")
+        # Later writes drift past the bar and rebuild, so the generation has
+        # moved on. The segment itself lags by up to the drift threshold and
+        # that is the design, not a fault - so the thing to assert is what a
+        # READ returns, which is the segment plus the delta.
+        assert _generation(tmp_path) >= 1
+        idx = ScopeIndex.open(tmp_path, GROUP)
+        try:
+            assert 1 <= idx.n <= 12
+        finally:
+            idx.close()
+
+        import time as _time
+
+        import numpy as _np
+
+        from echo_memory.index.reader import scoped_search
+
+        seen: set[int] = set()
+        now = int(_time.time()) + 1
+        for i in range(20):
+            q = _np.asarray(embedder.embed(f"probe {i}"), dtype=_np.float32)
+            hits = scoped_search(conn, tmp_path, GROUP, q, 50, now=now)
+            assert hits is not None
+            seen |= {h.edge_id for h in hits}
+        live = {
+            int(r[0]) for r in conn.execute(
+                "SELECT edge_id::text::bigint FROM public.fact_embedding "
+                "WHERE group_id = %s", (GROUP,),
+            ).fetchall()
+        }
+        assert len(live) == 12
+        assert seen == live, "a read must return the whole scope, segment lag or not"
+    monkeypatch.delenv("ECHO_MEMORY_INDEX", raising=False)
+
+
+def test_a_large_scope_is_left_for_an_operator(
+    migrated_db, tmp_path, monkeypatch,
+):
+    """Above the bar it stays a decision. Spending six seconds projecting a
+    132,000-row scope inside somebody's write_episode is not a trade to make
+    on their behalf, and `index status` lists every scope still waiting."""
+    monkeypatch.setenv("ECHO_MEMORY_INDEX_ROOT", str(tmp_path))
+    with connect(migrated_db) as conn:
+        # Grow the scope with the index off, so it is already over the bar the
+        # first time anything looks at it. Writing up through the threshold
+        # with it on would have the early writes build it legitimately, which
+        # is the behaviour the previous test pins.
+        monkeypatch.setenv("ECHO_MEMORY_INDEX", "0")
+        embedder = HashEmbedder()
+        for i in range(12):
             _write(conn, embedder, i, f"fact {i}")
         assert _generation(tmp_path) is None
+
+        monkeypatch.setenv("ECHO_MEMORY_INDEX", "1")
+        monkeypatch.setattr(maintain, "AUTO_BUILD_MAX", 5)
         assert maintain.rebuild_if_due(conn, GROUP) is False
+        assert _generation(tmp_path) is None
+
+        # And it is only the size that holds it back.
+        monkeypatch.setattr(maintain, "AUTO_BUILD_MAX", 5000)
+        assert maintain.rebuild_if_due(conn, GROUP) is True
+        assert _generation(tmp_path) == 1
     monkeypatch.delenv("ECHO_MEMORY_INDEX", raising=False)
 
 
@@ -162,6 +228,7 @@ def test_a_broken_index_root_does_not_fail_the_write(
             raise OSError("disk full")
 
         monkeypatch.setattr(maintain, "build_scope", explode)
+        gen_before = _generation(tmp_path)
         for i in range(300, 310):
             _write(conn, embedder, i, f"after the break {i}")
 
@@ -171,7 +238,7 @@ def test_a_broken_index_root_does_not_fail_the_write(
             (GROUP,),
         ).fetchone()[0]
         assert live == 30
-        assert _generation(tmp_path) == 1
+        assert _generation(tmp_path) == gen_before
     monkeypatch.delenv("ECHO_MEMORY_INDEX", raising=False)
 
 
@@ -198,7 +265,7 @@ def test_a_rebuild_already_underway_is_not_duplicated(
         # there when the assertions run. Leaving it on means the write path
         # rebuilds partway through and there is nothing left to race over -
         # which is the feature working, and makes this a test of nothing.
-        monkeypatch.delenv("ECHO_MEMORY_INDEX", raising=False)
+        monkeypatch.setenv("ECHO_MEMORY_INDEX", "0")
         for i in range(400, 410):
             _write(conn, embedder, i, f"drifting {i}")
         monkeypatch.setenv("ECHO_MEMORY_INDEX", "1")
