@@ -23,6 +23,7 @@ is the version that stays correct."""
 import time
 from typing import Any
 
+from echo_memory.index import graph_reader
 from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.logging import get_logger
 from echo_memory.ingestion.write_episode import CAUSE_IS_SOURCE
@@ -139,6 +140,24 @@ def _causal_step(conn, group_id: str, nodes: list[str], upstream: bool) -> list[
     walking it would grow a chain in a direction causality does not run."""
     if not nodes:
         return []
+
+    # Echo Graph first, when it holds this scope and is exact for now.
+    #
+    # A traversal is all-or-nothing against the CSR: an edge written since the
+    # build creates a path rather than reordering one, so there is no delta to
+    # apply afterwards and `graph_reader` returns None rather than a partial
+    # answer. None is the ordinary case for a scope written to since its last
+    # build, not an error.
+    #
+    # Wiring it HERE rather than in `_walk` is deliberate: `_walk` calls this
+    # once per hop, so one swap moves every hop of every chain, and the parity
+    # tests that compare this function against the CSR cover the walk above it
+    # by construction.
+    from_csr = graph_reader.causal_step(
+        None, group_id, nodes, upstream=upstream, moment=int(time.time()),
+    )
+    if from_csr is not None:
+        return from_csr
     source_is_cause = list(CAUSE_IS_SOURCE)
     cause = """CASE WHEN (e.properties ->> '"causal_hint"'::agtype) = ANY(%s)
                     THEN e.start_id ELSE e.end_id END"""
@@ -168,6 +187,13 @@ def _causal_step(conn, group_id: str, nodes: list[str], upstream: bool) -> list[
 
 
 def _contradictions(conn, group_id: str, nodes: list[str]) -> list[str]:
+    if not nodes:
+        return []
+    from_csr = graph_reader.contradictions(
+        None, group_id, nodes, moment=int(time.time()),
+    )
+    if from_csr is not None:
+        return from_csr
     if not nodes:
         return []
     rows = conn.execute(

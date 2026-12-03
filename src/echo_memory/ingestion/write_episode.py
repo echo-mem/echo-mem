@@ -9,6 +9,7 @@ import uuid
 import psycopg
 
 from echo_memory import attestation
+from echo_memory.index import maintain as index_maintain
 from echo_memory.infra import graph_gate
 from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.logging import get_logger, log_write_episode
@@ -864,4 +865,13 @@ def write_episode(
             related = []
         if related:
             result["related_entities"] = related
+
+    # Keep this scope's Echo Index segment current, if there is one and the
+    # index is switched on. After the commit, never inside it: a segment is a
+    # file and a file does not roll back, so an aborted transaction would
+    # leave one describing facts the database no longer has. Every failure is
+    # swallowed - a stale segment still answers correctly through the delta,
+    # and losing a durable write to an index rebuild would be the far worse
+    # trade. See index/maintain.py for why the trigger is drift and not age.
+    index_maintain.rebuild_if_due_quietly(conn, group_id)
     return result
