@@ -125,3 +125,104 @@ def test_the_output_names_the_restart_and_claude_codes_own_door(home):
     assert "claude mcp add" in out
     assert "restart" in out.lower()
     assert "no\nlocal database" in out  # the line wraps; the claim is what matters
+
+
+# --------------------------------------------------------------------------
+# Claude Desktop wants a different shape, and the old one failed silently
+# --------------------------------------------------------------------------
+
+DESKTOP = "Library/Application Support/Claude/claude_desktop_config.json"
+
+
+def test_desktop_gets_a_stdio_bridge_not_the_http_entry(home):
+    """Desktop reads the http entry, rejects it, logs
+
+        Skipped invalid MCP server config entries: [echo-memory]
+
+    and starts with no memory - while this command printed "replaced Claude
+    Desktop" and read as success. Verified 2026-11-25. A connect that reports
+    success and leaves the agent with nothing is worse than one that fails,
+    because there is no reason to go and read a log.
+    """
+    connect_cmd.connect(KEY, home)
+    entry = _read(home / DESKTOP)["mcpServers"]["echo-memory"]
+
+    assert entry.get("type") != "http"
+    assert "url" not in entry
+    assert entry["command"].endswith("node")
+    assert entry["args"][0].endswith("npx-cli.js")
+    assert "/mcp" in " ".join(entry["args"])
+
+
+def test_the_token_is_in_env_not_in_the_argument_vector(home):
+    """An argument vector is visible to every process on the machine through
+    `ps`; an environment is not. mcp-remote expands ${AUTH} itself, so the
+    indirection costs nothing."""
+    connect_cmd.connect(KEY, home)
+    entry = _read(home / DESKTOP)["mcpServers"]["echo-memory"]
+
+    assert entry["env"]["AUTH"] == f"Bearer {KEY}"
+    assert KEY not in " ".join(entry["args"])
+    assert "Authorization:${AUTH}" in entry["args"]
+
+
+def test_the_bridge_version_is_pinned_not_floating(home):
+    """`mcp-remote@latest` resolves at every client launch, so one breaking
+    release upstream would break every Desktop install at once with no change
+    on this side to point at."""
+    connect_cmd.connect(KEY, home)
+    args = _read(home / DESKTOP)["mcpServers"]["echo-memory"]["args"]
+    spec = next(a for a in args if a.startswith("mcp-remote@"))
+    assert spec == f"mcp-remote@{connect_cmd.MCP_REMOTE_VERSION}"
+    assert not spec.endswith("@latest")
+
+
+def test_one_run_gives_each_client_the_shape_it_accepts(home):
+    """The defect was one entry shape for every client. Both are written from
+    a single run and they must differ."""
+    result = connect_cmd.connect(KEY, home)
+    desktop = _read(home / DESKTOP)["mcpServers"]["echo-memory"]
+    cursor = _read(home / ".cursor/mcp.json")["mcpServers"]["echo-memory"]
+
+    assert desktop != cursor
+    assert cursor["type"] == "http"
+    assert "command" in desktop
+    assert {w["client"]: w["transport"] for w in result["written"]} == {
+        "Claude Desktop": "stdio",
+        "Cursor": "http",
+    }
+
+
+def test_the_output_says_which_client_went_through_a_bridge(home):
+    """An operator debugging a Desktop install has to be able to tell from the
+    terminal which of the two shapes was written."""
+    text = connect_cmd.render(connect_cmd.connect(KEY, home))
+    desktop_line = next(ln for ln in text.splitlines() if "Claude Desktop" in ln)
+    cursor_line = next(ln for ln in text.splitlines() if "Cursor" in ln)
+    assert "mcp-remote" in desktop_line
+    assert "mcp-remote" not in cursor_line
+
+
+def test_a_machine_without_node_is_told_plainly(home, monkeypatch):
+    """A config naming a node that is not there fails inside the client, where
+    the only evidence is a line in a log nobody opens. Failing here puts it in
+    front of someone looking at a terminal."""
+    monkeypatch.setattr(connect_cmd.shutil, "which", lambda name: None)
+    with pytest.raises(connect_cmd.ConnectError) as e:
+        connect_cmd.connect(KEY, home)
+    assert "Node.js" in str(e.value)
+    assert "Claude Code" in str(e.value)
+
+
+def test_a_machine_with_only_cursor_needs_no_node(home, monkeypatch):
+    """Node is Desktop's requirement, not ours. Somebody on Cursor alone must
+    not be blocked by a toolchain they have no use for."""
+    for p in (home / "Library/Application Support/Claude",):
+        for child in sorted(p.glob("*")):
+            child.unlink()
+        p.rmdir()
+    (home / "Library/Application Support").rmdir()
+
+    monkeypatch.setattr(connect_cmd.shutil, "which", lambda name: None)
+    result = connect_cmd.connect(KEY, home)
+    assert [w["client"] for w in result["written"]] == ["Cursor"]
