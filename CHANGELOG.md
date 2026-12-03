@@ -9,6 +9,25 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+**`echo-memory connect` now works for Claude Desktop, which it never did.**
+
+It wrote one MCP entry shape for every client: `{type: http, url, headers}`.
+Claude Code accepts that. Claude Desktop reads it, rejects it, logs
+`Skipped invalid MCP server config entries: [echo-memory]` to
+`~/Library/Logs/Claude/main.log`, and starts with no memory at all - while the
+command printed "replaced Claude Desktop" and read as a success.
+
+A connect that reports success and leaves the agent with nothing is worse than
+one that fails, because nobody has a reason to go and read a log.
+
+Desktop now gets an `mcp-remote` stdio bridge, with the absolute node and
+npx-cli.js paths resolved here rather than left to PATH - Desktop launches
+servers without a login shell, so a node installed by fnm, nvm or Homebrew is
+not on the PATH it inherits. The token goes in `env` rather than inline in
+`args`, because an argument vector is visible to every process through `ps`.
+Cursor is unchanged.
+
+
 **Echo Index: a scoped, exact vector index, replacing a global HNSW graph that
 could not see the filter it was being asked about.**
 
