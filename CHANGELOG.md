@@ -37,6 +37,16 @@ recall@10 of 0.740. None of it is in the format.
 Postgres remains the system of record. Segments are derived and rebuilt from
 it, so an index bug costs a rebuild and never data.
 
+`echo-memory index status|build|prune` is the operational surface. `status`
+reports drift per scope rather than age, because the moment to rebuild is a
+number and not a clock interval: a scope nobody writes to never needs one
+however old its segment is. `build --stale` acts on that number, so putting
+it on a timer costs a few counting queries over a quiet store rather than a
+re-projection of everything.
+
+Measured on the author's store: all three scopes, 2,093 facts, rebuild in
+99ms for 3.1MB on disk.
+
 ## 0.6.2
 
 **Expansion can now follow links somebody asserted, instead of shared
