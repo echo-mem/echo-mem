@@ -16,6 +16,7 @@ from hash_embedder import HashEmbedder
 
 from echo_memory.index import maintain
 from echo_memory.index.build import build_scope
+from echo_memory.index.segment import FILE_MODE
 from echo_memory.index.vector import ScopeIndex
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
@@ -202,8 +203,12 @@ def test_a_rebuild_already_underway_is_not_duplicated(
             _write(conn, embedder, i, f"drifting {i}")
         monkeypatch.setenv("ECHO_MEMORY_INDEX", "1")
 
+        # FILE_MODE, not a literal 0o644. This file sits in the directory
+        # holding somebody's facts, and a test that creates it world readable
+        # both contradicts what the code now does and keeps the CodeQL alert
+        # alive on a line nobody would think to look at.
         d = scope_dir(tmp_path, GROUP)
-        fd = os.open(d / ".publish.lock", os.O_CREAT | os.O_RDWR, 0o644)
+        fd = os.open(d / ".publish.lock", os.O_CREAT | os.O_RDWR, FILE_MODE)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             before = _generation(tmp_path)
