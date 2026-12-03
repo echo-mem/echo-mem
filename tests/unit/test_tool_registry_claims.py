@@ -80,6 +80,12 @@ COUNT_CLAIMS = (
     # guard and the two met at the merge. That is the guard working: the claim
     # arrived unchecked and the suite said so before anybody published it.
     ("README.md", re.compile(r"registers\s+exactly (\w+) MCP tools")),
+    # docs/MCP.md states the count in its first sentence because it is the
+    # tool reference and burying it would be perverse. It deliberately does
+    # NOT state the hosted subset's size: that number lives in the cloud
+    # repository, this test cannot read it, and an unverifiable figure in a
+    # document about verifiable figures is the joke writing itself.
+    ("docs/MCP.md", re.compile(r"registers (\w+) MCP tools")),
 )
 
 #: Files whose prose may state a tool count, which is every page this project
