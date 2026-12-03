@@ -65,14 +65,28 @@ recall@10 of 0.740. None of it is in the format.
 Postgres remains the system of record. Segments are derived and rebuilt from
 it, so an index bug costs a rebuild and never data.
 
-**It is not faster end to end yet.** The search is 0.023ms against pgvector's
-~0.3ms, but the staleness patch that keeps a segment honest costs 2.4ms per
-read - an additions query at 1.164ms and a suppressions query at 0.297ms,
-both joining through AGE. End to end that is 3.0-3.6ms against the SQL path's
-2.2-3.1ms. What Echo Index buys today is exactness and the removal of a
-defect class, not latency. The fix is to skip the delta when a scope has not
-changed, which needs a change signal that `merge`, `erasure` and the importer
-all participate in; `group_state.write_episode_count` is not one.
+**It is on by default, and 2.6 to 3.5x faster than the path it replaces.**
+
+It was off while it was not. The search was 0.023ms against pgvector's ~0.3ms,
+but reconciling a segment against later writes cost 1.461ms per read, so end
+to end it was a wash. Three changes, each measured:
+
+- Migration 0040 indexes the two bitemporal columns the reconciliation filters
+  on. Additions 1.164ms -> 0.078ms, suppressions 0.297ms -> 0.027ms.
+- The query vector is no longer sent to the server. It was 384 floats
+  serialised to text, twice, for a score and an ORDER BY; the caller already
+  holds the vector, so the rows are scored in numpy instead.
+- The two delta queries became one. After the index, a network round trip
+  (0.246ms on loopback) cost more than either query's execution.
+
+Measured on the author's store, identical results over 150 queries: 1,082
+facts 3.04ms -> 1.18ms, 512 facts 2.06ms -> 0.62ms, 499 facts 2.00ms ->
+0.57ms.
+
+`ECHO_MEMORY_INDEX=0` switches it off and remains a complete fallback rather
+than a degraded mode. A scope under 5,000 vectors gets its first segment from
+the write path, because "run `echo-memory index build`" is a step nobody
+takes; above that it stays an operator's decision.
 
 `echo-memory index status|build|prune` is the operational surface. `status`
 reports drift per scope rather than age, because the moment to rebuild is a

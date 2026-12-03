@@ -20,13 +20,25 @@ _TRUE = ("1", "true", "yes", "on")
 
 
 def enabled() -> bool:
-    """Whether reads consult Echo Index at all.
+    """Whether reads consult Echo Index at all. On unless switched off.
 
-    Off unless explicitly set. A store with segments built and the flag off is
-    a valid, useful state: it is how you verify a build is correct against
-    production traffic before trusting it, by comparing rather than switching.
+    It was off by default while it was slower than the path it replaces: the
+    search was 0.023 ms but reconciling the segment against later writes cost
+    1.461 ms, so end to end it was a wash. Migration 0040 indexed the two
+    columns that reconciliation asks about, the query vector stopped being
+    sent to the server, and the two staleness queries became one round trip.
+    Measured on the author's store it is now 2.6 to 3.5x faster than the SQL
+    path with identical results over 150 queries, so the default follows the
+    measurement.
+
+    `ECHO_MEMORY_INDEX=0` switches it off, and that remains a complete
+    fallback rather than a degraded mode: reads go down the pgvector path
+    exactly as before, and a scope with no segment already does.
     """
-    return os.environ.get("ECHO_MEMORY_INDEX", "").strip().lower() in _TRUE
+    raw = os.environ.get("ECHO_MEMORY_INDEX", "").strip().lower()
+    if not raw:
+        return True
+    return raw in _TRUE
 
 
 def root() -> Path:

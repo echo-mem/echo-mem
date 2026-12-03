@@ -162,7 +162,7 @@ def test_status_says_so_when_reads_are_not_using_the_index(
         build_scope(conn, tmp_path, GROUP)
         rows = index_cmd.status(conn, tmp_path)
 
-    monkeypatch.delenv("ECHO_MEMORY_INDEX", raising=False)
+    monkeypatch.setenv("ECHO_MEMORY_INDEX", "0")
     assert "reads are NOT using this index" in index_cmd.render_status(rows, tmp_path)
 
     monkeypatch.setenv("ECHO_MEMORY_INDEX", "1")
