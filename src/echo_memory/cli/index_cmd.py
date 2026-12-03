@@ -30,6 +30,8 @@ from pathlib import Path
 from echo_memory.index import config as index_config
 from echo_memory.index import maintain
 from echo_memory.index.build import build_scope, scopes
+from echo_memory.index.errors import EchoIndexError
+from echo_memory.index.graph_build import build_graph_scope
 from echo_memory.index.reader import delta_size
 from echo_memory.index.vector import (
     DEFAULT_MAX_SCAN,
@@ -104,15 +106,27 @@ def status(conn, root: Path, *, now: int | None = None) -> list[ScopeStatus]:
 
 
 def build(
-    conn, root: Path, group_ids: list[str] | None = None, *, only_stale: bool = False
+    conn,
+    root: Path,
+    group_ids: list[str] | None = None,
+    *,
+    only_stale: bool = False,
+    failed: list[tuple[str, str]] | None = None,
 ) -> list[tuple[str, int, float]]:
-    """Rebuild segments. Returns (group_id, rows, seconds) per scope built.
+    """Rebuild both structures for a scope. (group_id, rows, seconds) each.
+
+    Vectors and the graph are built together and never separately. They are
+    two projections of the same scope at the same moment, and a store holding
+    a fresh vector segment beside a stale CSR answers a ranking from one
+    instant and a traversal from another - which is not a state anybody could
+    reason about, and not one `status` could describe in a single line.
 
     `only_stale` skips scopes whose segment still answers for itself, which is
     what makes this safe to run on a timer: over a quiet store it does
     nothing, so the cost of scheduling it too often is a few counting queries
     rather than a re-embedding of everything.
     """
+    failed = [] if failed is None else failed
     if group_ids:
         wanted = list(group_ids)
     elif only_stale:
@@ -120,10 +134,27 @@ def build(
     else:
         wanted = [g for g, _ in scopes(conn)]
 
-    built = []
+    built: list[tuple[str, int, float]] = []
     for group_id in wanted:
         start = time.perf_counter()
-        manifest = build_scope(conn, root, group_id)
+        try:
+            manifest = build_scope(conn, root, group_id)
+            # Graph second. A scope whose vectors built and whose graph did
+            # not is the split state this command refuses, so a failure here
+            # discards the pair rather than leaving half of it.
+            build_graph_scope(conn, root, group_id)
+        except EchoIndexError as e:
+            # One scope's defect must not stop the others being indexed.
+            #
+            # The graph builder refuses a scope whose edges reach outside it,
+            # on the grounds that a dangling or cross-scope endpoint is a
+            # defect in the store rather than something an index should paper
+            # over. That is right, and letting it abort the whole run is not:
+            # a store with one bad scope out of fifty would get no index at
+            # all, and the operator would read a stack trace rather than a
+            # list of what worked.
+            failed.append((group_id, str(e)))
+            continue
         built.append((group_id, manifest.n, time.perf_counter() - start))
     return built
 
@@ -177,8 +208,12 @@ def render_status(rows: list[ScopeStatus], root: Path) -> str:
     return "\n".join(out) + "\n"
 
 
-def render_build(built: list[tuple[str, int, float]]) -> str:
-    if not built:
+def render_build(
+    built: list[tuple[str, int, float]],
+    failed: list[tuple[str, str]] | None = None,
+) -> str:
+    failed = failed or []
+    if not built and not failed:
         return "nothing to build: every scope's segment still answers for itself.\n"
     out = []
     total_rows = 0
@@ -191,6 +226,17 @@ def render_build(built: list[tuple[str, int, float]]) -> str:
     out.append(
         f"{len(built)} scope(s), {total_rows:,} rows, {total_s * 1000:.0f}ms total"
     )
+    for group_id, why in failed:
+        out.append("")
+        out.append(f"REFUSED {group_id}")
+        out.append(f"  {why}")
+    if failed:
+        out.append("")
+        out.append(
+            f"{len(failed)} scope(s) refused. Those scopes keep answering from "
+            "the SQL path, which is correct and slower. The refusal is a data "
+            "defect to fix, not an index to retune."
+        )
     return "\n".join(out) + "\n"
 
 

@@ -1198,11 +1198,13 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.index_command == "build":
             conn = connect(config.database_url)
+            failed: list[tuple[str, str]] = []
             built = index_cmd.build(
                 conn, root, list(args.scope), only_stale=args.stale,
+                failed=failed,
             )
-            print(index_cmd.render_build(built), end="")
-            return 0
+            print(index_cmd.render_build(built, failed), end="")
+            return 1 if failed else 0
 
         if args.index_command == "verify":
             from echo_memory.index import verify as index_verify
