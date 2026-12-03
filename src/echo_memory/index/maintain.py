@@ -58,6 +58,7 @@ from typing import Final
 
 from echo_memory.index import config
 from echo_memory.index.build import build_scope
+from echo_memory.index.graph_build import build_graph_scope
 from echo_memory.index.reader import delta_size
 from echo_memory.index.segment import FILE_MODE, secure_dir
 from echo_memory.index.vector import ScopeIndex, scope_dir
@@ -128,6 +129,7 @@ def rebuild_if_due(conn, group_id: str, *, now: int | None = None) -> bool:
         if not _probe_free(scope_dir(root, group_id)):
             return False
         build_scope(conn, root, group_id)
+        build_graph_scope(conn, root, group_id)
         _logger.info(
             "index_first_build", extra={"group_id": group_id, "rows": size},
         )
@@ -159,6 +161,12 @@ def rebuild_if_due(conn, group_id: str, *, now: int | None = None) -> bool:
     if not _probe_free(scope_dir(root, group_id)):
         return False
     build_scope(conn, root, group_id)
+    # The CSR moves with the segment. A traversal cannot be patched against a
+    # newer database the way a ranking can, so a graph left behind here does
+    # not degrade - it stops being used at all, silently, because
+    # `fresh_as_of` starts returning False and every traversal falls back to
+    # SQL. That is correct and it is also invisible, which is worse.
+    build_graph_scope(conn, root, group_id)
 
     _logger.info(
         "index_rebuilt",

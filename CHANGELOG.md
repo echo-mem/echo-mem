@@ -9,6 +9,26 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+**Echo Graph is wired into `trace_cause`.** The CSR had been built and
+parity-proven against every AGE reader and used by nothing. It now serves
+`causality._causal_step`, which `_walk` calls once per hop, so one swap moves
+every hop of every chain.
+
+A traversal is all-or-nothing against the structure. An edge written after the
+watermark *creates* a path rather than reordering one, so there is no delta to
+apply and a stale CSR declines rather than answering short - an absent causal
+chain reads as "nobody asserted a cause", not as a fault.
+
+`index build` now builds both structures together and never separately. A fresh
+vector segment beside a stale CSR would answer a ranking from one instant and a
+traversal from another.
+
+It also found a real defect in the author's store: two live edges whose
+endpoints are nodes in a different scope. The builder refuses such a scope
+rather than papering over it, and `index build` now reports the refusal and
+carries on with the rest, so one bad scope cannot stop a store being indexed.
+
+
 **Index files were world readable.** Every file under the index root is now
 created owner-only, and an existing directory is tightened rather than left.
 A segment is a verbatim projection of your facts, and `open()` creates at
