@@ -4,6 +4,20 @@ A segment is one immutable file holding every array for one scope at one
 generation, laid out so the whole thing can be memory-mapped and scored
 without copying or deserialising anything.
 
+Two formats, one set of mechanics
+---------------------------------
+Echo Index stores vectors and Echo Graph stores a CSR, so their arrays differ
+and their headers differ. Everything *between* those two facts is identical:
+where each array starts, that a half-written file is never observable, that a
+file whose length disagrees with its header is refused rather than read, and
+that the reader computes its offsets with the same function the writer used.
+
+`plan_sections`, `write_sections` and `map_sections` are that shared half, and
+they are shared for the reason stated below about `_section_offsets`: two
+copies of a layout calculation are one copy waiting to disagree, and the
+symptom of disagreement is not an error, it is a neighbouring array's bytes
+reinterpreted as the one you asked for.
+
 Why a file at all, when Postgres already holds the vectors
 ----------------------------------------------------------
 Because the arithmetic was never the cost. Measured 2026-12-03 on the live
@@ -64,9 +78,10 @@ from __future__ import annotations
 
 import os
 import struct
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Final, Self
+from typing import Any, Final, Self, TypeAlias
 
 import numpy as np
 
@@ -129,7 +144,21 @@ def _aligned(offset: int) -> int:
     return (offset + ALIGN - 1) // ALIGN * ALIGN
 
 
-def _section_offsets(n: int, dim: int) -> tuple[dict[str, int], int]:
+#: One array in a segment: its name, its dtype, and its shape. A format is a
+#: list of these and nothing else, which is what lets the writer and the
+#: reader be handed the same description rather than each holding their own.
+Section: TypeAlias = tuple[str, Any, tuple[int, ...]]
+
+
+def _count(shape: tuple[int, ...]) -> int:
+    """Elements in an array of this shape. `()` is one element, not zero."""
+    total = 1
+    for extent in shape:
+        total *= int(extent)
+    return total
+
+
+def plan_sections(sections: Sequence[Section]) -> tuple[dict[str, int], int]:
     """Where each array starts, and how long the whole file is.
 
     One function computes this for both the writer and the reader. They were
@@ -141,16 +170,138 @@ def _section_offsets(n: int, dim: int) -> tuple[dict[str, int], int]:
     """
     offsets: dict[str, int] = {}
     cursor = _aligned(HEADER_BYTES)
-    for name, itemsize, count in (
-        ("vectors", 4, n * dim),
-        ("edge_ids", 8, n),
-        ("t_valid", 8, n),
-        ("t_invalid", 8, n),
-        ("conf", 4, n),
-    ):
+    for name, dtype, shape in sections:
         offsets[name] = cursor
-        cursor = _aligned(cursor + itemsize * count)
+        cursor = _aligned(cursor + np.dtype(dtype).itemsize * _count(shape))
     return offsets, cursor
+
+
+def write_sections(
+    path: Path,
+    *,
+    header: bytes,
+    sections: Sequence[Section],
+    arrays: Mapping[str, np.ndarray],
+) -> None:
+    """Write one segment, atomically.
+
+    The write goes to a sibling temporary file, is flushed and fsynced, and
+    only then renamed over `path`. `os.replace` is atomic within a filesystem,
+    so a reader either sees the whole previous generation or the whole new
+    one. A half-written segment is not a state any reader can observe, which
+    matters more here than it would for a cache: these arrays are positional,
+    so a torn write does not produce missing rows, it produces rows whose
+    vector belongs to one fact and whose id belongs to another - or, in a CSR,
+    an `indptr` from one generation indexing an `indices` from the next.
+
+    The directory is fsynced too. Renaming durably is two operations on most
+    filesystems - the rename itself, and the directory entry - and skipping
+    the second means a crash can leave the manifest pointing at a file whose
+    name exists and whose contents do not.
+    """
+    if len(header) != HEADER_BYTES:
+        raise SegmentError(
+            f"header is {len(header)} bytes, the format reserves {HEADER_BYTES}. "
+            "Every array offset is measured from the end of the header, so a "
+            "short one shifts the whole file."
+        )
+
+    for name, dtype, shape in sections:
+        arr = arrays[name]
+        want = np.dtype(dtype)
+        if arr.dtype != want:
+            raise SegmentError(
+                f"{name} has dtype {arr.dtype}, expected {want}. "
+                "Cast before calling rather than here: an implicit cast on the "
+                "write path hides a caller that built the wrong array."
+            )
+        if arr.shape != shape:
+            raise SegmentError(f"{name} has shape {arr.shape}, expected {shape}")
+        if not arr.flags["C_CONTIGUOUS"]:
+            raise SegmentError(f"{name} is not C-contiguous")
+
+    offsets, total = plan_sections(sections)
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(header)
+            for name, _dtype, _shape in sections:
+                fh.seek(offsets[name])
+                fh.write(arrays[name].tobytes(order="C"))
+            fh.truncate(total)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+    dir_fd = os.open(path.parent, os.O_RDONLY)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
+def read_header(path: Path, layout: struct.Struct) -> tuple:
+    """The first HEADER_BYTES of a segment, unpacked.
+
+    Separate from mapping the arrays because the header is what says how long
+    the arrays are: a reader has to have it before it can plan the sections it
+    is about to check the file's length against.
+    """
+    size = path.stat().st_size
+    if size < HEADER_BYTES:
+        raise SegmentError(f"{path} is {size} bytes, shorter than a header")
+    with open(path, "rb") as fh:
+        raw = fh.read(HEADER_BYTES)
+    return layout.unpack(raw)
+
+
+def map_sections(
+    path: Path, sections: Sequence[Section]
+) -> tuple[np.memmap, dict[str, np.ndarray]]:
+    """Map a segment and return a view per array.
+
+    The length check is exact, not "at least". A file LONGER than its header
+    describes is not a harmless file with padding: the header is the only
+    thing saying where each array starts, so a longer file means either the
+    header was edited to describe fewer rows than were written, or something
+    appended to a segment that is supposed to be immutable. Both of those
+    produce a confident answer over the wrong bytes, and `size < total` waved
+    both through.
+    """
+    offsets, total = plan_sections(sections)
+    size = path.stat().st_size
+    if size != total:
+        verb = "is truncated at" if size < total else "has trailing bytes,"
+        described = " ".join(f"{name}{tuple(s)}" for name, _d, s in sections)
+        raise SegmentError(
+            f"{path} {verb} {size} bytes; {described} describes exactly {total}. "
+            "A segment is immutable and rebuildable, so this is repaired by "
+            "rebuilding the scope, never by reading on."
+        )
+
+    mm = np.memmap(path, dtype=np.uint8, mode="r")
+    views: dict[str, np.ndarray] = {}
+    for name, dtype, shape in sections:
+        start = offsets[name]
+        stop = start + _count(shape) * np.dtype(dtype).itemsize
+        views[name] = mm[start:stop].view(dtype).reshape(shape)
+    return mm, views
+
+
+def _vector_sections(n: int, dim: int) -> list[Section]:
+    """Echo Index's arrays, in file order."""
+    return [
+        ("vectors", np.float32, (n, dim)),
+        ("edge_ids", np.int64, (n,)),
+        ("t_valid", np.int64, (n,)),
+        ("t_invalid", np.int64, (n,)),
+        ("conf", np.float32, (n,)),
+    ]
 
 
 def write_segment(
@@ -162,20 +313,11 @@ def write_segment(
     t_invalid: np.ndarray,
     conf: np.ndarray,
 ) -> None:
-    """Write one segment, atomically.
+    """Write one Echo Index segment, atomically.
 
-    The write goes to a sibling temporary file, is flushed and fsynced, and
-    only then renamed over `path`. `os.replace` is atomic within a filesystem,
-    so a reader either sees the whole previous generation or the whole new
-    one. A half-written segment is not a state any reader can observe, which
-    matters more here than it would for a cache: these arrays are positional,
-    so a torn write does not produce missing rows, it produces rows whose
-    vector belongs to one fact and whose id belongs to another.
-
-    The directory is fsynced too. Renaming durably is two operations on most
-    filesystems - the rename itself, and the directory entry - and skipping
-    the second means a crash can leave the manifest pointing at a file whose
-    name exists and whose contents do not.
+    The atomicity, the dtype and shape checks and the layout all come from
+    `write_sections`; what is here is the part that is specific to vectors -
+    the dimension and finiteness checks, and the header.
     """
     if vectors.ndim != 2:
         raise SegmentError(
@@ -200,53 +342,18 @@ def write_segment(
             "read time, because a NaN here means the embedder produced one."
         )
 
-    for name, arr, want_dtype, want_shape in (
-        ("vectors", vectors, np.float32, (n, dim)),
-        ("edge_ids", edge_ids, np.int64, (n,)),
-        ("t_valid", t_valid, np.int64, (n,)),
-        ("t_invalid", t_invalid, np.int64, (n,)),
-        ("conf", conf, np.float32, (n,)),
-    ):
-        if arr.dtype != want_dtype:
-            raise SegmentError(
-                f"{name} has dtype {arr.dtype}, expected {np.dtype(want_dtype)}. "
-                "Cast before calling rather than here: an implicit cast on the "
-                "write path hides a caller that built the wrong array."
-            )
-        if arr.shape != want_shape:
-            raise SegmentError(f"{name} has shape {arr.shape}, expected {want_shape}")
-        if not arr.flags["C_CONTIGUOUS"]:
-            raise SegmentError(f"{name} is not C-contiguous")
-
-    offsets, total = _section_offsets(n, dim)
-    header = _HEADER_STRUCT.pack(
-        MAGIC, FORMAT_VERSION, dim, n, 0, 0, _BOM,
+    write_sections(
+        path,
+        header=_HEADER_STRUCT.pack(MAGIC, FORMAT_VERSION, dim, n, 0, 0, _BOM),
+        sections=_vector_sections(n, dim),
+        arrays={
+            "vectors": vectors,
+            "edge_ids": edge_ids,
+            "t_valid": t_valid,
+            "t_invalid": t_invalid,
+            "conf": conf,
+        },
     )
-
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        with open(tmp, "wb") as fh:
-            fh.write(header)
-            for name, arr in (
-                ("vectors", vectors), ("edge_ids", edge_ids),
-                ("t_valid", t_valid), ("t_invalid", t_invalid), ("conf", conf),
-            ):
-                fh.seek(offsets[name])
-                fh.write(arr.tobytes(order="C"))
-            fh.truncate(total)
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, path)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-
-    dir_fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        os.fsync(dir_fd)
-    finally:
-        os.close(dir_fd)
 
 
 class Segment:
@@ -262,13 +369,7 @@ class Segment:
 
     def __init__(self, path: Path) -> None:
         self._path = path
-        size = path.stat().st_size
-        if size < HEADER_BYTES:
-            raise SegmentError(f"{path} is {size} bytes, shorter than a header")
-
-        with open(path, "rb") as fh:
-            raw = fh.read(HEADER_BYTES)
-        magic, version, dim, n, _f0, _f1, bom = _HEADER_STRUCT.unpack(raw)
+        magic, version, dim, n, _f0, _f1, bom = read_header(path, _HEADER_STRUCT)
         if magic != MAGIC:
             raise SegmentError(f"{path} is not an Echo segment (magic {magic!r})")
         if version != FORMAT_VERSION:
@@ -282,37 +383,8 @@ class Segment:
                 "native-endian and machine-local by design. Rebuild it here."
             )
 
-        offsets, total = _section_offsets(n, dim)
-        if size != total:
-            # Exact, not "at least". A file LONGER than its header describes is
-            # not a harmless file with padding: the header is the only thing
-            # saying where each array starts, so a longer file means either the
-            # header was edited to describe fewer rows than were written, or
-            # something appended to a segment that is supposed to be immutable.
-            # Both of those produce a confident answer over the wrong bytes,
-            # and `size < total` waved both through.
-            verb = "is truncated at" if size < total else "has trailing bytes,"
-            raise SegmentError(
-                f"{path} {verb} {size} bytes; n={n} dim={dim} describes exactly "
-                f"{total}. A segment is immutable and rebuildable, so this is "
-                "repaired by rebuilding the scope, never by reading on."
-            )
-
-        self._mm = np.memmap(path, dtype=np.uint8, mode="r")
-
-        def view(name: str, dtype, shape) -> np.ndarray:
-            start = offsets[name]
-            count = int(np.prod(shape)) if shape else 0
-            stop = start + count * np.dtype(dtype).itemsize
-            return self._mm[start:stop].view(dtype).reshape(shape)
-
-        self.arrays = SegmentArrays(
-            vectors=view("vectors", np.float32, (n, dim)),
-            edge_ids=view("edge_ids", np.int64, (n,)),
-            t_valid=view("t_valid", np.int64, (n,)),
-            t_invalid=view("t_invalid", np.int64, (n,)),
-            conf=view("conf", np.float32, (n,)),
-        )
+        self._mm, views = map_sections(path, _vector_sections(n, dim))
+        self.arrays = SegmentArrays(**views)
 
     @property
     def path(self) -> Path:
