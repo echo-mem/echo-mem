@@ -64,7 +64,13 @@ from typing import Final, Self
 import numpy as np
 
 from echo_memory.index.errors import EchoIndexError, SegmentError
-from echo_memory.index.segment import T_OPEN, Segment, write_segment
+from echo_memory.index.segment import (
+    FILE_MODE,
+    T_OPEN,
+    Segment,
+    secure_dir,
+    write_segment,
+)
 
 # The point at which a single scope's flat scan stops being negligible against
 # a query budget measured in milliseconds. Crossing it is not an error - the
@@ -464,8 +470,7 @@ def publish(
                 "`build.build_scope` normalises; a direct caller must too."
             )
 
-    d = scope_dir(root, group_id)
-    d.mkdir(parents=True, exist_ok=True)
+    d = secure_dir(scope_dir(root, group_id))
 
     # Publishing is read-modify-write on the generation counter, and two
     # processes doing it concurrently both read the same current generation,
@@ -524,7 +529,7 @@ def publish_lock(d: Path) -> Iterator[None]:
     are rebuilds of the same scope's derived data.
     """
     path = d / ".publish.lock"
-    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, FILE_MODE)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
         yield
@@ -594,7 +599,8 @@ def write_manifest_atomically(d: Path, name: str, body: str) -> None:
     d.mkdir(parents=True, exist_ok=True)
     tmp = d / f".{name}.{os.getpid()}.tmp"
     try:
-        with open(tmp, "w", encoding="utf-8") as fh:
+        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, FILE_MODE)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(body)
             fh.flush()
             os.fsync(fh.fileno())

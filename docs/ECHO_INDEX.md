@@ -208,6 +208,14 @@ a finer partition, not an approximate index.
 Segments are machine-local derived data whose size tracks the store, which is
 why the root defaults under the state directory rather than beside the code.
 
+Every file and directory under the root is created **owner-only** (`0600` /
+`0700`), and an existing directory is tightened rather than left as it was. A
+segment is a verbatim projection of your facts, and the self-hosted
+proposition is that memory stays on your machine - "on your machine and
+legible to every account on it" is not the same promise. It was the second one
+until 2026-12-03: `open()` creates at `0666` and defers to the umask, so an
+800 KB segment landed as `-rw-r--r--`.
+
 ---
 
 ## Verifying it before trusting it
