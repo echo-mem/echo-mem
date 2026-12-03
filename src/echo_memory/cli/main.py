@@ -546,6 +546,20 @@ def _add_project_parsers(sub) -> None:
     )
     idx_build.add_argument("--root", default=None)
 
+    idx_verify = index_sub.add_parser(
+        "verify",
+        help=(
+            "does Echo Index answer what pgvector answers, on THIS store? "
+            "Run it before trusting the index with reads"
+        ),
+    )
+    idx_verify.add_argument("scope", nargs="*")
+    idx_verify.add_argument(
+        "--trials", type=int, default=50, help="queries per scope (default: 50)",
+    )
+    idx_verify.add_argument("--top-k", type=int, default=10)
+    idx_verify.add_argument("--root", default=None)
+
     idx_prune = index_sub.add_parser(
         "prune", help="remove superseded segment files, never the live one",
     )
@@ -1189,6 +1203,22 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(index_cmd.render_build(built), end="")
             return 0
+
+        if args.index_command == "verify":
+            from echo_memory.index import verify as index_verify
+
+            conn = connect(config.database_url)
+            wanted = list(args.scope) or [
+                s.group_id for s in index_cmd.status(conn, root)
+            ]
+            reports = [
+                index_verify.verify_scope(
+                    conn, root, g, trials=args.trials, k=args.top_k,
+                )
+                for g in wanted
+            ]
+            print(index_verify.render(reports, root), end="")
+            return 1 if any(r.missing_rows for r in reports) else 0
 
         if args.index_command == "prune":
             conn = connect(config.database_url)
