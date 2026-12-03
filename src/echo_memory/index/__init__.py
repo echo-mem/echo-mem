@@ -6,7 +6,8 @@ whole approach safe to adopt: a bug in an index here costs a rebuild, never
 data. Nothing in this package is ever the only copy of anything.
 """
 
-from echo_memory.index.segment import T_OPEN, SegmentError
+from echo_memory.index.errors import EchoIndexError, SegmentError
+from echo_memory.index.segment import T_OPEN
 from echo_memory.index.vector import (
     DEFAULT_MAX_SCAN,
     Hit,
@@ -19,6 +20,7 @@ from echo_memory.index.vector import (
 __all__ = [
     "DEFAULT_MAX_SCAN",
     "T_OPEN",
+    "EchoIndexError",
     "Hit",
     "Manifest",
     "ScopeIndex",
