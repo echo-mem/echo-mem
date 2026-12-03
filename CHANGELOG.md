@@ -56,6 +56,15 @@ recall@10 of 0.740. None of it is in the format.
 Postgres remains the system of record. Segments are derived and rebuilt from
 it, so an index bug costs a rebuild and never data.
 
+**It is not faster end to end yet.** The search is 0.023ms against pgvector's
+~0.3ms, but the staleness patch that keeps a segment honest costs 2.4ms per
+read - an additions query at 1.164ms and a suppressions query at 0.297ms,
+both joining through AGE. End to end that is 3.0-3.6ms against the SQL path's
+2.2-3.1ms. What Echo Index buys today is exactness and the removal of a
+defect class, not latency. The fix is to skip the delta when a scope has not
+changed, which needs a change signal that `merge`, `erasure` and the importer
+all participate in; `group_state.write_episode_count` is not one.
+
 `echo-memory index status|build|prune` is the operational surface. `status`
 reports drift per scope rather than age, because the moment to rebuild is a
 number and not a clock interval: a scope nobody writes to never needs one

@@ -151,7 +151,14 @@ retraction counts double against that budget, for the reason above.
 
 Measured on the author's store: three scopes, 2,093 facts, **99 ms** to build
 all of them, 3.1 MB on disk. That rate puts a 132,000-vector store at roughly
-six seconds.
+six seconds, which is what a cold start on an ephemeral filesystem costs.
+
+```
+echo-memory index verify          # do the two retrievers agree on YOUR data?
+```
+
+Exit code 1 if any query found a fact through SQL that the index should have
+ranked and did not. That direction cannot be explained by approximation.
 
 ### It maintains itself
 
@@ -213,10 +220,46 @@ a live one.
 
 The parity suite is `tests/integration/test_echo_index_parity.py`,
 `test_echo_index_delta.py` and `test_query_memory_through_index.py`. Against
-the author's live store, **75 of 75 queries returned identical results** across
-the three real scopes, at 41–43x the speed, with the SQL arm running at
-`relaxed_order` and `ef_search=200` — pgvector's most accurate configuration,
-because a parity test you can pass by weakening the other side is not one.
+the author's live store, **195 of 195 queries returned identical results**
+across the three real scopes, with the SQL arm running at `relaxed_order` and
+`ef_search=200` — pgvector's most accurate configuration, because a parity
+test you can pass by weakening the other side is not one.
+
+`echo-memory index verify` runs that comparison against *your* store, for the
+reason above: every number here is the author's data, and retrieval
+correctness depends on the corpus.
+
+### It is not faster end to end yet, and that matters
+
+The search is 100x faster. The read path is not. Profiled on the live store,
+per query against a 1,082-fact scope:
+
+| | |
+|---|---|
+| `search()` on an open segment | **0.023 ms** |
+| open + memory-map the segment | 0.089 ms |
+| suppressions query | 0.297 ms |
+| **additions query** | **1.164 ms** |
+| **the whole read path** | **2.487 ms** |
+
+End to end that lands at 3.0–3.6 ms against the SQL path's 2.2–3.1 ms — a
+wash, or slightly worse. The arithmetic stopped being the cost and the
+staleness patch became it.
+
+The fix is not a faster delta query, it is not running one. A read only needs
+the delta if the scope has changed since the watermark, and most reads follow
+no write at all. What blocks that today is that there is no *complete* cheap
+signal for "this scope has changed": `group_state.write_episode_count` is
+incremented by `write_episode` alone, while `merge`, `erasure` and the
+importer all mutate facts without touching it. Keying the fast path on an
+incomplete signal would mean serving erased facts indefinitely, which is the
+precise failure this project keeps finding, so it is not done.
+
+Two routes close it, and both are real work rather than tuning: a scope
+version bumped by every path that mutates a fact, or delta queries that read
+the relational `graph_edge` table and its indexes instead of joining through
+AGE. Until one of them lands, Echo Index buys exactness and a defect class
+removed — not latency.
 
 Note that no test in `echo-mem-cloud` can see a retrieval regression: embedding
 is stubbed throughout that suite. These engine tests are the entire safety net.
