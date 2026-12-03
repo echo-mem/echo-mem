@@ -162,6 +162,12 @@ SCOPE_TABLES = (
     "fact_attestation",
     "fact_embedding",
     "fact_verification",
+    # Migration 0039's relational graph. Edges before nodes - there is no
+    # foreign key between them today, but the ordering is the same one the
+    # Cypher wipe above relies on `DETACH` for, and a list that happens to be
+    # safe is worse documentation than a list that is deliberately ordered.
+    "graph_edge",
+    "graph_node",
     "group_state",
     "lexical_scope",
     "lexical_term",
