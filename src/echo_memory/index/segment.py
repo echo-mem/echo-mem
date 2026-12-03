@@ -70,6 +70,8 @@ from typing import Final, Self
 
 import numpy as np
 
+from echo_memory.index.errors import SegmentError
+
 # "ECHOIX" then a format version. Bumping this is how an incompatible layout
 # change is announced; a reader that does not recognise the version refuses
 # rather than guessing, because the arrays after the header are raw bytes and
@@ -95,10 +97,6 @@ T_OPEN: Final = np.iinfo(np.int64).max
 _BOM: Final = 0x0102030405060708
 
 _HEADER_STRUCT: Final = struct.Struct("<8sIIQIIQ24x")
-
-
-class SegmentError(RuntimeError):
-    """A segment file is unreadable, truncated, or not ours."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +184,21 @@ def write_segment(
             "records the dimension a later generation has to match."
         )
     n, dim = int(vectors.shape[0]), int(vectors.shape[1])
+    if dim == 0:
+        raise SegmentError(
+            "dim is 0. A zero-dimensional segment accepts every query and "
+            "scores all of them 0.0, which is not an empty result - it is a "
+            "ranking of everything by nothing."
+        )
+    if n and not np.isfinite(vectors).all():
+        bad = int(np.argmax(~np.isfinite(vectors).all(axis=1)))
+        raise SegmentError(
+            f"row {bad} contains NaN or infinity. One non-finite value makes "
+            "that row's score NaN, and NaN compares false against everything, "
+            "so the row is neither ranked nor excluded - it displaces a real "
+            "answer silently. Refused at the boundary rather than masked at "
+            "read time, because a NaN here means the embedder produced one."
+        )
 
     for name, arr, want_dtype, want_shape in (
         ("vectors", vectors, np.float32, (n, dim)),
@@ -270,10 +283,19 @@ class Segment:
             )
 
         offsets, total = _section_offsets(n, dim)
-        if size < total:
+        if size != total:
+            # Exact, not "at least". A file LONGER than its header describes is
+            # not a harmless file with padding: the header is the only thing
+            # saying where each array starts, so a longer file means either the
+            # header was edited to describe fewer rows than were written, or
+            # something appended to a segment that is supposed to be immutable.
+            # Both of those produce a confident answer over the wrong bytes,
+            # and `size < total` waved both through.
+            verb = "is truncated at" if size < total else "has trailing bytes,"
             raise SegmentError(
-                f"{path} is {size} bytes, needs {total} for n={n} dim={dim}. "
-                "Truncated or interrupted write; rebuild the segment."
+                f"{path} {verb} {size} bytes; n={n} dim={dim} describes exactly "
+                f"{total}. A segment is immutable and rebuildable, so this is "
+                "repaired by rebuilding the scope, never by reading on."
             )
 
         self._mm = np.memmap(path, dtype=np.uint8, mode="r")
@@ -305,13 +327,22 @@ class Segment:
         return self.arrays.dim
 
     def close(self) -> None:
-        """Drop the mapping. Views handed out before this are invalid after."""
-        mm = getattr(self, "_mm", None)
-        if mm is not None:
-            base = getattr(mm, "_mmap", None)
-            if base is not None:
-                base.close()
-            self._mm = None  # type: ignore[assignment]
+        """Release this segment's claim on the mapping.
+
+        It drops references and does NOT call `mmap.close()`. Closing the
+        mapping while a numpy view into it is still alive does not raise - it
+        unmaps pages the view still points at, and touching that view
+        afterwards segfaults the interpreter. A caller that kept a `vectors`
+        slice past `close()` would take the whole process down with no
+        traceback, which is a far worse failure than holding a file mapping
+        slightly longer than necessary.
+
+        Dropping the references instead means the mapping is released when the
+        last view is collected. `Segment` stops using it immediately either
+        way, which is what close() is for.
+        """
+        self._mm = None  # type: ignore[assignment]
+        self.arrays = None  # type: ignore[assignment]
 
     def __enter__(self) -> Self:
         return self

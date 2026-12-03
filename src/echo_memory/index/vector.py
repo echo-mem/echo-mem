@@ -50,17 +50,21 @@ gradual slowdown nobody attributes.
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final, Self
 
 import numpy as np
 
-from echo_memory.index.segment import T_OPEN, Segment, SegmentError, write_segment
+from echo_memory.index.errors import EchoIndexError, SegmentError
+from echo_memory.index.segment import T_OPEN, Segment, write_segment
 
 # The point at which a single scope's flat scan stops being negligible against
 # a query budget measured in milliseconds. Crossing it is not an error - the
@@ -69,10 +73,6 @@ from echo_memory.index.segment import T_OPEN, Segment, SegmentError, write_segme
 DEFAULT_MAX_SCAN: Final = 200_000
 
 MANIFEST_NAME: Final = "manifest.json"
-
-
-class EchoIndexError(RuntimeError):
-    """Something is wrong with an index directory, not with a query."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,7 +120,10 @@ class Manifest:
 
     @staticmethod
     def from_json(raw: str) -> Manifest:
-        d = json.loads(raw)
+        try:
+            d = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise EchoIndexError(f"manifest is not valid JSON: {exc}") from exc
         try:
             return Manifest(
                 group_id=d["group_id"],
@@ -146,6 +149,45 @@ def scope_dir(root: Path, group_id: str) -> Path:
     """
     digest = hashlib.sha256(group_id.encode("utf-8")).hexdigest()[:32]
     return root / digest
+
+
+def _select_top(
+    idx: np.ndarray, picked: np.ndarray, edge_ids: np.ndarray, limit: int
+) -> np.ndarray:
+    """The `limit` best rows, with ties broken by edge id, in O(n).
+
+    The obvious version - `argpartition` by score, then `lexsort` the survivors
+    - is wrong, and wrong in the way that is hardest to notice. argpartition
+    chooses WHICH of several equally-scoring rows survive the cut, and it makes
+    that choice before any tie-break is applied. The lexsort afterwards then
+    orders a set that was already the wrong set. Five restatements of one fact
+    with `limit=1` returned whichever copy the partition happened to keep, so
+    the same scope rebuilt in a different row order answered differently.
+
+    A full sort fixes it and costs nothing at real scope sizes, but it is
+    O(n log n): measured at 200,000 rows it is 11.4 ms against 0.8 ms, which
+    is the whole query budget at the one size where the scan ceiling says a
+    scope is still legal.
+
+    So the cut is done explicitly. Everything strictly better than the
+    threshold is in; the remaining slots are filled from the rows tied at it,
+    taking the lowest edge ids, which is the documented tie-break. Both steps
+    are partitions, so the whole thing stays linear.
+    """
+    # The threshold is the limit-th largest score.
+    cut = np.partition(picked, picked.size - limit)[picked.size - limit]
+
+    better = picked > cut
+    chosen = idx[better]
+    need = limit - int(better.sum())
+    if need <= 0:
+        return chosen
+
+    tied = idx[picked == cut]
+    if tied.size > need:
+        ids = edge_ids[tied]
+        tied = tied[np.argpartition(ids, need - 1)[:need]]
+    return np.concatenate((chosen, tied))
 
 
 class ScopeIndex:
@@ -184,10 +226,13 @@ class ScopeIndex:
                 f"manifest for {group_id!r} names {manifest.segment}, which is "
                 f"missing. The index is derived; rebuild this scope."
             ) from exc
-        if segment.n != manifest.n:
+        if segment.n != manifest.n or segment.dim != manifest.dim:
+            # Both, not just n. The manifest records dim and nothing checked
+            # it, so a segment whose header dim had been corrupted opened
+            # cleanly and answered every query against reinterpreted bytes.
             raise EchoIndexError(
-                f"manifest says n={manifest.n}, segment holds {segment.n}. "
-                "Rebuild this scope."
+                f"manifest says n={manifest.n} dim={manifest.dim}, segment "
+                f"holds n={segment.n} dim={segment.dim}. Rebuild this scope."
             )
         return cls(manifest, segment)
 
@@ -261,6 +306,16 @@ class ScopeIndex:
             raise EchoIndexError(
                 f"query has shape {q.shape}, segment is {self.dim}-dimensional"
             )
+        if not np.isfinite(q).all():
+            # Every score would be NaN, and NaN compares false against
+            # everything, so the "ranking" that came back was whatever order
+            # the rows happened to sit in - presented with the same confidence
+            # as a real one.
+            raise EchoIndexError(
+                "query contains NaN or infinity. Scoring it would make every "
+                "score NaN and return an arbitrary ordering rather than no "
+                "result, so it is refused here instead."
+            )
 
         a = self._segment.arrays
 
@@ -270,13 +325,59 @@ class ScopeIndex:
         # Validity, applied to the scores rather than to the vectors: masking
         # first would mean building a compacted copy of the vector block on
         # every query, which costs more than the scan it would shorten.
+        #
+        # Note that the open case is tested separately rather than folded into
+        # the comparison. `t_invalid > as_of` is NOT equivalent to the SQL's
+        # `t_invalid IS NULL OR t_invalid > as_of` once NULL is spelled
+        # T_OPEN: at `as_of = T_OPEN` the comparison is false for exactly the
+        # rows that are open, so every live fact disappeared and the result
+        # was an empty list rather than an error. The SQL has two clauses and
+        # so does this.
         if as_of is None:
             live = a.t_invalid == T_OPEN
         else:
-            live = (a.t_valid <= as_of) & (a.t_invalid > as_of)
+            live = (a.t_valid <= as_of) & (
+                (a.t_invalid == T_OPEN) | (a.t_invalid > as_of)
+            )
 
         if only is not None:
-            live &= np.isin(a.edge_ids, only)
+            # int64 explicitly. `np.isin` promotes both sides to a common
+            # dtype, so a float64 `only` turned the comparison into one
+            # between float64s - and an edge id above 2**53 does not survive
+            # that round trip, so ids the caller never passed started
+            # matching. `only` is how one scope's read is narrowed to a set of
+            # facts, which makes a false match there a cross-fact leak rather
+            # than a ranking quirk.
+            want = np.ascontiguousarray(only)
+            if want.dtype.kind == "f":
+                # A float id at or above 2**53 cannot be trusted, and the
+                # damage is NOT detectable here: `np.array([2**53 + 1.0])`
+                # already holds 2**53, because the literal lost the bit before
+                # this function was called. So the test is on magnitude, not
+                # on round-tripping - above the boundary we cannot know
+                # whether a value is the id the caller meant or its neighbour,
+                # and matching the neighbour is a cross-fact leak.
+                #
+                # Real graphids are around 1.1e15, comfortably below 9.0e15,
+                # so this refuses the dangerous range without refusing the
+                # dtype a JSON caller actually produces.
+                limit_exact = 2.0 ** 53
+                if want.size and np.abs(want).max() >= limit_exact:
+                    raise EchoIndexError(
+                        f"only has dtype {want.dtype} and contains a value at "
+                        f"or above 2**53. Edge ids are int64 and float64 "
+                        "cannot represent every integer that large, so a value "
+                        "here may already be its neighbour rather than the id "
+                        "meant. Pass int64."
+                    )
+            as_int = want.astype(np.int64)
+            if not np.array_equal(as_int.astype(want.dtype), want):
+                raise EchoIndexError(
+                    f"only has dtype {want.dtype} and does not convert to "
+                    "int64 exactly. Edge ids are int64; comparing them as "
+                    "floats silently matches ids that were never passed."
+                )
+            live &= np.isin(a.edge_ids, as_int)
 
         if floor is not None:
             live &= scores >= np.float32(floor)
@@ -287,11 +388,7 @@ class ScopeIndex:
 
         picked = scores[idx]
         if idx.size > limit:
-            # argpartition is O(n) against a sort's O(n log n), and at k=50
-            # over a 1k scope the difference is small - but it is free, and it
-            # keeps the scan's cost linear in the scope for every k.
-            cut = np.argpartition(-picked, limit - 1)[:limit]
-            idx = idx[cut]
+            idx = _select_top(idx, picked, a.edge_ids, limit)
             picked = scores[idx]
 
         order = np.lexsort((a.edge_ids[idx], -picked))
@@ -332,34 +429,102 @@ def publish(
     mapping survives the rename, and on POSIX it survives the unlink too. That
     is why old segments can be collected without coordinating with readers.
     """
-    current = _read_manifest(root, group_id)
-    generation = (current.generation + 1) if current else 1
-    name = f"seg-{generation:06d}.eix"
-    d = scope_dir(root, group_id)
-
     vectors = np.ascontiguousarray(vectors, dtype=np.float32)
-    n = int(vectors.shape[0])
-    dim = int(vectors.shape[1])
+    if vectors.ndim != 2:
+        raise EchoIndexError(
+            f"vectors is {vectors.ndim}-dimensional, expected [n, dim]. A 1-D "
+            "block is a single vector that forgot its outer list; publishing "
+            "it used to raise IndexError from shape[1], which names numpy's "
+            "problem rather than the caller's."
+        )
+    n, dim = int(vectors.shape[0]), int(vectors.shape[1])
 
-    write_segment(
-        d / name,
-        vectors=vectors,
-        edge_ids=np.ascontiguousarray(edge_ids, dtype=np.int64),
-        t_valid=np.ascontiguousarray(t_valid, dtype=np.int64),
-        t_invalid=np.ascontiguousarray(t_invalid, dtype=np.int64),
-        conf=np.ascontiguousarray(conf, dtype=np.float32),
-    )
+    if n and not np.isfinite(vectors).all():
+        # Checked before the norm test below, which would otherwise report
+        # "L2 norm nan" - true, but it names the symptom and sends the reader
+        # looking at normalisation instead of at the embedder.
+        bad = int(np.argmax(~np.isfinite(vectors).all(axis=1)))
+        raise SegmentError(
+            f"row {bad} contains NaN or infinity; refused before it can be "
+            "stored. A non-finite value makes that row's score NaN, and NaN "
+            "compares false against everything, so the row is neither ranked "
+            "nor excluded - it displaces a real answer silently."
+        )
 
-    manifest = Manifest(
-        group_id=group_id,
-        generation=generation,
-        segment=name,
-        n=n,
-        dim=dim,
-        watermark=int(time.time()) if watermark is None else int(watermark),
-    )
-    _write_manifest(d, manifest)
+    if n:
+        norms = np.linalg.norm(vectors, axis=1)
+        if not np.allclose(norms, 1.0, atol=1e-3):
+            worst = int(np.argmax(np.abs(norms - 1.0)))
+            raise EchoIndexError(
+                f"row {worst} has L2 norm {norms[worst]:.4f}, not 1. `Hit.score` "
+                "is documented as a cosine similarity that means the same thing "
+                "from one query to the next, and callers threshold on it. Over "
+                "unnormalised rows it is a dot product wearing that name, so "
+                "the claim is refused here rather than quietly broken. "
+                "`build.build_scope` normalises; a direct caller must too."
+            )
+
+    d = scope_dir(root, group_id)
+    d.mkdir(parents=True, exist_ok=True)
+
+    # Publishing is read-modify-write on the generation counter, and two
+    # processes doing it concurrently both read the same current generation,
+    # both write `seg-NNNNNN.eix` under the same name, and the second manifest
+    # wins - so one caller's segment is silently discarded and neither is
+    # told. Eight concurrent publishers lost most of them.
+    #
+    # A whole-scope exclusive lock is the right granularity because that is
+    # exactly the unit a generation covers. It is advisory and process-local
+    # to this directory, which is enough: segments are machine-local derived
+    # data, and the hosted service runs one replica.
+    with _publish_lock(d):
+        current = _read_manifest(root, group_id)
+        generation = (current.generation + 1) if current else 1
+        if current is not None and current.dim != dim and current.n:
+            raise EchoIndexError(
+                f"scope {group_id!r} is {current.dim}-dimensional and this "
+                f"generation is {dim}. Changing dimension means re-embedding "
+                "the scope, which is a rebuild of everything rather than a "
+                "new generation of the same thing."
+            )
+        name = f"seg-{generation:06d}.eix"
+
+        write_segment(
+            d / name,
+            vectors=vectors,
+            edge_ids=np.ascontiguousarray(edge_ids, dtype=np.int64),
+            t_valid=np.ascontiguousarray(t_valid, dtype=np.int64),
+            t_invalid=np.ascontiguousarray(t_invalid, dtype=np.int64),
+            conf=np.ascontiguousarray(conf, dtype=np.float32),
+        )
+
+        manifest = Manifest(
+            group_id=group_id,
+            generation=generation,
+            segment=name,
+            n=n,
+            dim=dim,
+            watermark=int(time.time()) if watermark is None else int(watermark),
+        )
+        _write_manifest(d, manifest)
     return manifest
+
+
+@contextmanager
+def _publish_lock(d: Path) -> Iterator[None]:
+    """An exclusive lock over one scope's directory, held for a publish.
+
+    A separate lock file rather than a lock on the manifest: the manifest is
+    replaced by rename, so a descriptor held on it refers to the old inode the
+    moment anybody publishes, and the lock stops excluding anything.
+    """
+    path = d / ".publish.lock"
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def collect(root: Path, group_id: str, *, keep: int = 1) -> list[str]:
@@ -371,6 +536,12 @@ def collect(root: Path, group_id: str, *, keep: int = 1) -> list[str]:
     belt and braces rather than a correctness requirement, and `keep=0` is a
     legitimate choice on a filesystem where it is not.
     """
+    if keep < 0:
+        raise EchoIndexError(
+            f"keep={keep}. A negative keep puts the collection floor ABOVE the "
+            "current generation, so the live segment is deleted and the "
+            "manifest is left naming a file that is gone."
+        )
     manifest = _read_manifest(root, group_id)
     if manifest is None:
         return []
