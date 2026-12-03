@@ -269,6 +269,20 @@ def build_csr(
     n_nodes = int(node_ids.shape[0])
     n_edges = int(src.shape[0])
 
+    # Checked here as well as in `_check_structure`, because this runs first
+    # and numpy gets there before the check does: a negative endpoint reaches
+    # `np.bincount` and comes back as "'list' argument must have no negative
+    # elements", which names numpy's problem rather than the caller's. An
+    # endpoint out of range is a builder that resolved a node id wrongly, and
+    # that is what the message should say.
+    for name, arr in (("src", src), ("dst", dst)):
+        if arr.size and (int(arr.min()) < 0 or int(arr.max()) >= n_nodes):
+            raise SegmentError(
+                f"{name} holds a local index outside 0..{n_nodes - 1}. Fancy "
+                "indexing with a negative one wraps to the end of the array "
+                "rather than raising."
+            )
+
     ends = np.concatenate((src, dst)).astype(np.int64, copy=False)
     owner = np.concatenate(
         (np.arange(n_edges, dtype=np.int64), np.arange(n_edges, dtype=np.int64))
@@ -814,7 +828,13 @@ class ScopeGraph:
            by that assumption - and the assumption is one the audit lists as
            becoming a cross-tenant bug the moment ids are scope-local.
         """
-        wanted = _as_ids(node_ids)
+        # Only ids this scope actually holds. The SQL selects FROM "Node",
+        # so a candidate that is not a node produces no row and is not an
+        # orphan - while a degree-only test scores it 0 and reports it as
+        # one. That difference is invisible until an erasure plan lists a
+        # node that does not exist and the operator approving the plan reads
+        # it as something it is about to lose.
+        wanted = self.node_ids[self.local_nodes(node_ids)]
         remaining = self.degree(wanted, temporal=False, exclude=erased)
         return [int(n) for n, deg in zip(wanted, remaining, strict=True) if deg == 0]
 
@@ -983,10 +1003,19 @@ class ScopeGraph:
         arbitrary as a relevance signal and that is exactly why it is used -
         arbitrary and FIXED, so a rerun of the eval scores the same thing.
         """
+        _check_limit(limit)
+        # `order` maps each DISTINCT seed to its position, and a repeated seed
+        # takes its LAST position - which is what the dict comprehension in
+        # `_graph_candidates` produces and therefore what the rank has to be.
+        # Iterating the input list instead would process a repeated seed twice
+        # and keep the better (earlier) rank, so a duplicated seed would
+        # promote its neighbours. The SQL cannot do that: its `seeds` CTE is
+        # `id = ANY(...)`, which is set membership, so a repeated seed yields
+        # one row set at one rank.
         order = {int(e): i for i, e in enumerate(seed_edge_ids)}
         best: dict[int, int] = {}
-        for rank, seed in enumerate(seed_edge_ids):
-            local_seed = self.local_edge(int(seed))
+        for seed, rank in order.items():
+            local_seed = self.local_edge(seed)
             if local_seed is None:
                 continue
             for edge in self._neighbour_edges(local_seed, as_of):
@@ -1020,6 +1049,7 @@ class ScopeGraph:
         both as a link and as a far fact is ranked by the stronger of the two
         reasons rather than by whichever row arrived first.
         """
+        _check_limit(limit)
         order = {int(e): i for i, e in enumerate(seed_edge_ids)}
         a = self._seg.arrays
         best: dict[int, tuple[int, int]] = {}
@@ -1030,8 +1060,9 @@ class ScopeGraph:
             if edge not in best or rank < best[edge]:
                 best[edge] = rank
 
-        for rank, seed in enumerate(seed_edge_ids):
-            local_seed = self.local_edge(int(seed))
+        # One pass per DISTINCT seed at its last position; see `expand`.
+        for seed, rank in order.items():
+            local_seed = self.local_edge(seed)
             if local_seed is None:
                 continue
             # Both endpoints, as a set. The SQL's `ends` CTE is a UNION ALL,
@@ -1081,6 +1112,25 @@ class ScopeGraph:
 
     def __exit__(self, *exc: object) -> None:
         self.close()
+
+
+def _check_limit(limit: int) -> None:
+    """A negative limit is refused rather than reproduced.
+
+    Both readers this replaces end `[:limit]`, and Python reads a negative
+    slice bound from the far end - so `limit=-1` silently drops the LAST
+    candidate instead of returning nothing, and `limit=0` and `limit=-0` do
+    different things from `limit=-5`. Nothing passes a negative limit today;
+    this is the one place the structure deliberately does not reproduce the
+    SQL readers, because reproducing an off-by-the-whole-list is not parity,
+    it is inheriting a defect.
+    """
+    if limit < 0:
+        raise EchoIndexError(
+            f"limit={limit}. A negative limit does not mean 'no results': "
+            "`[:limit]` counts from the end, so it silently drops that many "
+            "candidates from a list it otherwise returns in full."
+        )
 
 
 def _as_ids(values: Iterable[int]) -> np.ndarray:
