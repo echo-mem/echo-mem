@@ -219,7 +219,8 @@ def test_a_publish_that_dies_before_its_manifest_leaves_nothing_visible(tmp_path
 
     held: list[tuple] = []
     with mock.patch.object(
-        V, "_write_manifest", side_effect=lambda d, m: held.append((d, m))
+        V, "write_manifest_atomically",
+        side_effect=lambda d, name, body: held.append((d, name, body)),
     ):
         publish(tmp_path, "g", **a)          # writes seg-000002, then "dies"
     assert V._read_manifest(tmp_path, "g").generation == 1
@@ -446,7 +447,7 @@ def test_a_corrupt_manifest_raises_jsondecodeerror_not_echoindexerror(tmp_path):
     `open`, from `publish` and from `collect` alike - including from the one
     call a caller would reach for to repair the directory.
 
-    `_write_manifest`'s own docstring names this outcome as the thing its
+    `write_manifest_atomically`'s own docstring names this outcome as the thing its
     atomicity exists to prevent; atomicity does not cover a corrupted disk.
     """
     publish(tmp_path, "g", **_scope(5))
