@@ -177,6 +177,24 @@ lists every scope that has not had it made.
 
 ---
 
+### One case drift cannot see
+
+Drift compares a segment against what has been written *since* it. It assumes
+the database only moves forward. Restore a backup, drop and recreate a scope,
+or point the store at a different database with the same scope names, and a
+segment can describe facts the database no longer has while reporting no
+drift at all — because the facts it is comparing against are gone rather than
+changed.
+
+Nothing in normal operation does this. Everything in disaster recovery does.
+
+    echo-memory index build        # after any restore, rollback or re-point
+
+The suite found this the hard way: a test fixture that reset the database
+between tests but not the index root reproduced exactly this failure, and six
+tests broke in ways that looked like unrelated bugs — as-of reads, cross-scope
+authorisation, channel attribution.
+
 ## The ceiling
 
 A flat scan is O(n) with a small constant, not zero. Measured in numpy at 384
