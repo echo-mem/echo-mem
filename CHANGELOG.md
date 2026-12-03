@@ -7,6 +7,36 @@ and test work do not.
 Versions before 0.4.0 predate this file. Their history is in the git log and in
 the pull requests, which carry the reasoning rather than just the diff.
 
+## Unreleased
+
+**Echo Index: a scoped, exact vector index, replacing a global HNSW graph that
+could not see the filter it was being asked about.**
+
+The shipped index was `USING hnsw (embedding vector_ip_ops)` with no
+`group_id` in it: one global structure answering per-scope questions. That is
+the filtered-ANN problem in its purest form, and at 0.05% selectivity it
+returned 0.633 of what a full scan returned.
+
+Echo Index stores one memory-mapped segment per scope, so the partition *is*
+the predicate and there is no filtered search to get wrong. Within a segment
+the answer is exact: `recall@k` is 1.0 as a property of the code path, not a
+number that has to be re-measured whenever a setting moves.
+
+Measured on the live store, scope of 1,082 vectors, warm cache: HNSW at
+`strict_order` 0.312 ms, at `relaxed_order` 0.290 ms, a Postgres exact scan
+0.307 ms, and the same vectors as a contiguous `float32` block 0.007 ms. The
+index was buying nothing; the 0.3 ms the three Postgres paths share is heap
+tuple deserialisation and executor overhead, paid per row.
+
+Binary quantisation and RaBitQ-style certified top-k were designed, measured
+and dropped before being built. Against 2,093 real embeddings the empirical
+estimator error is 4.3x wider than the theory predicts, a sound bound prunes
+only 52% of a 500-vector scope, and ranking by the estimate alone gives
+recall@10 of 0.740. None of it is in the format.
+
+Postgres remains the system of record. Segments are derived and rebuilt from
+it, so an index bug costs a rebuild and never data.
+
 ## 0.6.2
 
 **Expansion can now follow links somebody asserted, instead of shared
