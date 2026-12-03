@@ -335,8 +335,13 @@ house. Coding agents are where this is proven, not what it is limited to.
 
 Machines reporting outcomes, a read across several memories, whether a claim was ever
 checked, routing and a token budget for that read, signed bundles between organisations,
-and the identity the hosted service binds a credential to. All of it is in the engine, so
-self hosting gets all of it.
+and the identity the hosted service binds a credential to.
+
+**Five of the six are in the engine; agent identity is not.** That sentence used to read
+"all of it is in the engine, so self hosting gets all of it", seven lines above the row
+that says agent identity is cloud only. Both cannot be true, and the row is the one that
+matches the code: `src/echo_memory/` has no agent module and no agent table. Self hosting
+gets five.
 
 | | |
 |---|---|
@@ -351,8 +356,10 @@ Two of these are off until an operator turns them on. `ECHO_MEMORY_TRUST_RETRIEV
 `ECHO_MEMORY_LESSONS` default off, as does the graph wide write gate behind
 `ECHO_MEMORY_MAX_GRAPH_WRITERS`, which costs 2.6x write throughput when on.
 
-**What "in the engine" means, exactly.** Each of these is a Python API plus its tables,
-and `echo-memory exchange` is the only one with a command. This release still registers
+**What "in the engine" means, exactly.** Each of these is a Python API plus its tables.
+Two have a command: `echo-memory exchange` and `echo-memory trust`. This line used to say
+exchange was the only one, while the table two rows above named `echo-memory trust` in its
+own description. This release still registers
 exactly 7 MCP tools, with the names and parameters 0.5.7 had, so nothing above reaches an
 agent until something calls it: your own code, a future command, or the hosted service.
 The event door in particular is an acceptance policy and an inbox, not a socket; a CI job

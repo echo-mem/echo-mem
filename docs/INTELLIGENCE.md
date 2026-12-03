@@ -4,8 +4,19 @@ Six capabilities on top of the memory graph: a way for machines to report what
 happened, a read across several scopes, a record of whether a claim was ever
 checked, routing and budgeting for that read, a file format for handing
 knowledge to another organisation, and the identity layer that holds the
-credentials. All six are in the engine, so a self hosted install gets them.
-The hosted service adds identity, tenancy and an HTTP door, and nothing else.
+credentials.
+
+**Five are in the engine. Agent identity is not**, and section 3 below says so
+in as many words. This paragraph used to claim all six were, which made the
+document contradict itself three hundred lines apart and told a self hosting
+reader they were getting something that does not exist in `src/echo_memory/` -
+there is no agent module and no agent table. The hosted service adds identity,
+tenancy and an HTTP door.
+
+A seventh section, **hardening**, is numbered alongside these but is not a
+capability: it is the write gate, the lock keys, the retrieval envelope and the
+metrics registry. If you have seen "seven capabilities" quoted anywhere, that
+is where the seventh came from, and it is a miscount rather than a feature.
 
 This document is organised the way `attestation.py` is: what each capability
 does, the API, what it costs, and a section on what it does not do. The last
