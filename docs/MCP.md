@@ -125,9 +125,16 @@ supported; there is no parameter that restricts a read to one subject the way
 | required | `scope`, `subject` |
 | optional | `direction` (`"both"`), `max_hops` (3) |
 
-Walks `causal_hint` edges from a subject. `direction` is `causes`, `effects` or
-`both`. Orientation is folded: `(A) -[led_to]-> (B)` and `(B) -[caused_by]-> (A)`
-are the same claim and traverse identically.
+Walks `causal_hint` edges from a subject. `direction` is **`upstream`**
+(what led here), **`downstream`** (what this led to) or **`both`**; anything
+else is refused with the valid set named. Orientation is folded:
+`(A) -[led_to]-> (B)` and `(B) -[caused_by]-> (A)` are the same claim and
+traverse identically.
+
+The return is `{matched, causes, effects, contradictions}` — the entities the
+subject anchored on, the chains running into them, the chains running out,
+and anything explicitly recorded as contradicting one. An empty result is a
+real answer: it means nobody asserted a cause, not that there isn't one.
 
 Worth knowing before relying on it: in the author's live store 12 of 2,035
 facts carry a causal hint, and the longest chain is 3. **Depth is not the
