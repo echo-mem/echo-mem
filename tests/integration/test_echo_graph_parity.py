@@ -84,10 +84,10 @@ def _seed(conn, group: str) -> HashEmbedder:
     retracted edge that must disappear from one as-of and not another.
     """
     embedder = HashEmbedder()
-    entities = [
-        "outage", "rollback", "revert", "postmortem", "latency", "deploy",
-        "cache", "island-a", "island-b", "quiet",
-    ]
+    # Ten entities, named by what they are so a failure reads as a sentence:
+    # outage, rollback, revert, postmortem, latency, deploy, cache, quiet and
+    # the two island nodes. They are created by resolution as the facts below
+    # name them.
     facts = [
         # A causal region, deliberately mixing the two orientations so the
         # CASE in `_causal_step` is exercised in both directions.
@@ -123,7 +123,6 @@ def _seed(conn, group: str) -> HashEmbedder:
         [_fact("outage", "quiet", "the outage happened during a busy week")],
         {}, embedder, assume_new=False,
     )
-    assert entities  # named for readability; resolution creates them
     return embedder
 
 
