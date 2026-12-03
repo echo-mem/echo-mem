@@ -59,6 +59,7 @@ from typing import Final
 from echo_memory.index import config
 from echo_memory.index.build import build_scope
 from echo_memory.index.reader import delta_size
+from echo_memory.index.segment import FILE_MODE, secure_dir
 from echo_memory.index.vector import ScopeIndex, scope_dir
 from echo_memory.infra.logging import get_logger
 
@@ -166,8 +167,8 @@ def _probe_free(d: Path) -> bool:
     do is hold the lock, because `publish` takes the same one blocking on its
     own descriptor and flock does not recurse within a process.
     """
-    d.mkdir(parents=True, exist_ok=True)
-    fd = os.open(d / ".publish.lock", os.O_CREAT | os.O_RDWR, 0o644)
+    secure_dir(d)
+    fd = os.open(d / ".publish.lock", os.O_CREAT | os.O_RDWR, FILE_MODE)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:

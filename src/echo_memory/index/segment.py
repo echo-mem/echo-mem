@@ -111,6 +111,22 @@ T_OPEN: Final = np.iinfo(np.int64).max
 # The byte-order mark, written into the header and checked on read.
 _BOM: Final = 0x0102030405060708
 
+# Owner only, on every file and directory this package creates.
+#
+# A segment is a verbatim projection of somebody's facts - their vectors, their
+# edge ids, when each was valid. On a shared machine the default umask makes
+# that world readable, which it was: a 785 KB `seg-000001.eix` landed as
+# `-rw-r--r--`. For a product whose entire proposition is that memory stays on
+# your machine, "on your machine and legible to every account on it" is not the
+# same promise.
+#
+# CodeQL found the lock files, because those carry a literal mode. It could not
+# see the segments, which inherit the umask, and the segments are the half that
+# holds the data. Centralised here so a new file in this package cannot quietly
+# pick up a different answer.
+FILE_MODE: Final = 0o600
+DIR_MODE: Final = 0o700
+
 _HEADER_STRUCT: Final = struct.Struct("<8sIIQIIQ24x")
 
 
@@ -137,6 +153,24 @@ class SegmentArrays:
     @property
     def dim(self) -> int:
         return int(self.vectors.shape[1])
+
+
+def secure_dir(path: Path) -> Path:
+    """Create a directory owner-only, and make an existing one owner-only.
+
+    `mkdir(mode=...)` is masked by the umask and does nothing at all to a
+    directory that already exists, so an index root created before this change
+    would keep its old mode forever. The chmod is the half that actually fixes
+    a deployed store.
+    """
+    path.mkdir(parents=True, exist_ok=True, mode=DIR_MODE)
+    try:
+        path.chmod(DIR_MODE)
+    except OSError:
+        # A root on a filesystem without Unix permissions, or one owned by
+        # somebody else. Not a reason to fail a build that otherwise works.
+        pass
+    return path
 
 
 def _aligned(offset: int) -> int:
@@ -222,10 +256,14 @@ def write_sections(
 
     offsets, total = plan_sections(sections)
 
-    path.parent.mkdir(parents=True, exist_ok=True)
+    secure_dir(path.parent)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
-        with open(tmp, "wb") as fh:
+        # os.open with an explicit mode rather than open(): the builtin
+        # creates at 0o666 and lets the umask decide, and the umask is not
+        # this package's to assume.
+        fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, FILE_MODE)
+        with os.fdopen(fd, "wb") as fh:
             fh.write(header)
             for name, _dtype, _shape in sections:
                 fh.seek(offsets[name])

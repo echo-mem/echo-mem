@@ -100,6 +100,7 @@ from echo_memory.index.segment import (
     Section,
     map_sections,
     read_header,
+    secure_dir,
     write_sections,
 )
 from echo_memory.index.vector import (
@@ -1199,7 +1200,7 @@ def publish_graph(
     indptr, indices, inc_edge = build_csr(node_ids, src, dst)
 
     d = scope_dir(root, group_id)
-    d.mkdir(parents=True, exist_ok=True)
+    secure_dir(d)
 
     # The same whole-scope lock the vector segments use, for the same reason:
     # publishing is read-modify-write on a generation counter, and two

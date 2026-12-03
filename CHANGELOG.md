@@ -9,6 +9,15 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+**Index files were world readable.** Every file under the index root is now
+created owner-only, and an existing directory is tightened rather than left.
+A segment is a verbatim projection of your facts, and `open()` creates at
+`0666` and defers to the umask, so an 800 KB segment landed as `-rw-r--r--`.
+CodeQL found the lock files, which carry a literal mode in the source; it
+could not see the segments, which inherit one at runtime, and the segments are
+the half holding the data.
+
+
 **`echo-memory connect` now works for Claude Desktop, which it never did.**
 
 It wrote one MCP entry shape for every client: `{type: http, url, headers}`.
