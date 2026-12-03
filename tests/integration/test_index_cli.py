@@ -83,15 +83,19 @@ def test_enough_drift_marks_a_scope_stale_and_build_stale_picks_it_up(
     with connect(migrated_db) as conn:
         _seed(conn, GROUP, 20)
         build_scope(conn, tmp_path, GROUP)
-        _seed(conn, GROUP, 6, offset=900)      # 6 of 20 is over the 10% bar
+        # Nine, not six. Drift has to clear BOTH bars: 10% of a 20-row scope
+        # is 2, but MIN_REBUILD_DRIFT is 8, because proportion is the wrong
+        # instrument on a scope small enough that a scan costs microseconds
+        # either way.
+        _seed(conn, GROUP, 9, offset=900)
 
         rows = index_cmd.status(conn, tmp_path)
+        assert rows[0].additions == 9
         assert rows[0].stale
-        assert rows[0].additions == 6
 
         built = index_cmd.build(conn, tmp_path, only_stale=True)
         assert [g for g, _, _ in built] == [GROUP]
-        assert [n for _, n, _ in built] == [26]
+        assert [n for _, n, _ in built] == [29]
 
         assert [r.stale for r in index_cmd.status(conn, tmp_path)] == [False]
 

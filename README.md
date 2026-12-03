@@ -79,6 +79,11 @@ you just installed.
 undefined column, which is the good case: it stops rather than answering from something it
 half understands.
 
+`echo-memory index build` too, if you have Echo Index switched on: segments are derived
+from Postgres the same way the embeddings are, and a schema change that moves what they
+are derived from leaves them describing the old shape. `index status` reports drift per
+scope, so it also tells you whether you needed to.
+
 **Skipping `reindex` fails silently, which is worse.** Derived data that the new code reads
 differently is still the old data, and nothing errors. Concretely, on an upgrade to 0.5.3
 the lexical corpus statistics are treated as stale until rebuilt, so BM25 stays off and
@@ -115,6 +120,10 @@ echo-memory judge-external         # QA accuracy for a finished eval-external ru
 Operating a store, rather than using one:
 
 ```bash
+echo-memory index status           # Echo Index: which scopes are built, and how far each has drifted
+echo-memory index build [scope...] # build or rebuild segments; --stale acts only on drift
+echo-memory index prune [scope...] # drop superseded segments, never the live one
+
 echo-memory graph                  # a scope's graph, as text or JSON
 echo-memory merge                  # fold one node into another, once confirmed to be one entity
 echo-memory unmerge                # take back an alias a node absorbed from a different entity
@@ -495,7 +504,7 @@ and the v1a to v1b plan.
 
 | | |
 |---|---|
-| **v1a, built** | Basic recall. Seven MCP tools, 40 CLI commands, on PyPI and in the MCP registry. |
+| **v1a, built** | Basic recall. Seven MCP tools, 41 CLI commands, on PyPI and in the MCP registry. |
 | **v1b, part built** | Causal typing and `trace_cause` shipped in 0.5.0. Multi hop associative retrieval has not: 187 questions no single fact answers score MRR 0.212 today, and that number is what the rest of v1b has to beat. |
 | **v1c, designed** | Consolidation: hot, consolidated and archived tiers, so retrieval cost stops tracking total facts written. Nothing implemented. |
 | **v1.1, planned** | Organisation wide tenancy: per agent, per team, or org wide graphs. |

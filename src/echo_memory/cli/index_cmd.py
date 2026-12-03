@@ -28,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from echo_memory.index import config as index_config
+from echo_memory.index import maintain
 from echo_memory.index.build import build_scope, scopes
 from echo_memory.index.reader import delta_size
 from echo_memory.index.vector import (
@@ -37,11 +38,12 @@ from echo_memory.index.vector import (
     scope_dir,
 )
 
-# A scope whose delta has grown past this fraction of its segment is doing
-# enough of its work in SQL that the index has stopped being the point. It is
-# a reporting threshold, not a limit: reads stay correct at any delta size,
-# they just stop being one BLAS call.
-STALE_FRACTION = 0.10
+# The staleness rule lives in index/maintain.py, which is also what the write
+# path consults. Two definitions of "stale" would let `index status` report a
+# scope as healthy while the write path rebuilt it on every episode, or the
+# reverse - and either way the operator's view and the system's behaviour
+# would disagree with nothing to say which was right.
+STALE_FRACTION = maintain.STALE_FRACTION
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,8 +71,7 @@ class ScopeStatus:
         """
         if self.missing:
             return True
-        drift = self.additions + 2 * self.suppressions
-        return drift > max(1, int(self.rows * STALE_FRACTION))
+        return maintain.is_stale(self.rows, self.additions, self.suppressions)
 
 
 def status(conn, root: Path, *, now: int | None = None) -> list[ScopeStatus]:
