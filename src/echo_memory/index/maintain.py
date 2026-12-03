@@ -1,0 +1,187 @@
+"""Keeping a segment current without anybody remembering to.
+
+A derived index that nobody rebuilds decays into a slower version of the
+thing it replaced: every write widens the delta, every read patches more of
+its answer in SQL, and nothing ever errors. That is the shape of defect this
+project keeps finding - a setting that says a feature is on while the derived
+data it depends on is absent - so the index is not allowed to have it.
+
+Drift, not age
+--------------
+The trigger is how far a scope has moved since its segment, as a fraction of
+the segment's own size. Not an interval.
+
+That distinction is borrowed from `bm25.refresh_if_due`, which learned it the
+expensive way: a fixed rebuild interval cannot bound a proportional drift, so
+a scope rebuilt at 500 facts went stale at 600 and was not rebuilt until
+1,000, and the ranker was silently off for four fifths of the writes while
+its setting said it was on. Shrinking the interval narrows that window
+without closing it. A proportional trigger closes it.
+
+A retraction counts double. An addition costs one extra row scored in SQL; a
+suppression means the segment is actively returning a fact that has been
+withdrawn, and the only thing between that and a wrong answer is the
+suppression query running correctly every single time.
+
+After the commit, never inside it
+---------------------------------
+`bm25.refresh_if_due` runs inside the write transaction, which is right for
+it: it is arithmetic over rows, it is already holding the scope's lock, and a
+rollback correctly discards it.
+
+A segment rebuild cannot go there. It writes a file, and a file does not roll
+back - an aborted transaction would leave a published segment describing facts
+the database no longer has. It also takes tens of milliseconds, which is a
+long time to hold a lock every writer needs.
+
+So it runs after the episode is durable, and every failure here is swallowed.
+A stale segment is not a wrong answer: reads stay correct through the delta,
+they just do more of their work in SQL. Losing a write because an index
+rebuild failed would be the much worse trade.
+
+What this does NOT do
+---------------------
+It never creates a scope's first segment. Maintaining something an operator
+chose is predictable; deciding on their behalf to spend six seconds
+projecting a 132,000-row scope during somebody's `write_episode` is not.
+`echo-memory index build` is that decision, and `index status` lists every
+scope that has not had it made.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import os
+import time
+from pathlib import Path
+from typing import Final
+
+from echo_memory.index import config
+from echo_memory.index.build import build_scope
+from echo_memory.index.reader import delta_size
+from echo_memory.index.vector import ScopeIndex, scope_dir
+from echo_memory.infra.logging import get_logger
+
+_logger = get_logger(__name__)
+
+# How far a scope may drift past its segment before it is rebuilt, as a
+# fraction of the segment's size. Ten percent of a 1,000-fact scope is a
+# rebuild every hundred writes, and a rebuild of that scope is ~50ms, so the
+# amortised cost is well under a millisecond per write against a write path
+# that measures ~29ms.
+STALE_FRACTION: Final = float(
+    os.environ.get("ECHO_MEMORY_INDEX_STALE_FRACTION", "0.10")
+)
+
+# Below this, proportion is the wrong instrument: ten percent of a 12-fact
+# scope is one write, and rebuilding a 12-row segment on every write is pure
+# overhead for a scan that costs microseconds either way.
+MIN_REBUILD_DRIFT: Final = 8
+
+
+def drift(additions: int, suppressions: int) -> int:
+    """The weighted distance between a segment and the truth."""
+    return additions + 2 * suppressions
+
+
+def is_stale(rows: int, additions: int, suppressions: int) -> bool:
+    moved = drift(additions, suppressions)
+    return moved >= MIN_REBUILD_DRIFT and moved > int(rows * STALE_FRACTION)
+
+
+def rebuild_if_due(conn, group_id: str, *, now: int | None = None) -> bool:
+    """Rebuild this scope's segment if it has drifted. True if it rebuilt.
+
+    Safe to call on every write. The check is two counting queries against
+    indexed columns, and it returns False without doing anything when the
+    index is switched off or the scope has no segment - which is every
+    installation that has not opted in.
+    """
+    if not config.enabled():
+        return False
+
+    root = config.root()
+    idx = ScopeIndex.open(root, group_id)
+    if idx is None:
+        return False
+    try:
+        rows = idx.n
+    finally:
+        idx.close()
+
+    adds, sups = delta_size(conn, root, group_id, now=now or int(time.time()))
+    if not is_stale(rows, adds, sups):
+        return False
+
+    # Probe, then release, then build. NOT a lock held across the build.
+    #
+    # Holding it deadlocks the process against itself: `publish` opens the
+    # same lock file on a NEW descriptor and takes it blocking, and flock is
+    # scoped to the open file description rather than to the process, so two
+    # descriptions in one process conflict exactly as two processes would.
+    # The first version of this function did hold it, and the test suite hung
+    # rather than failed, which is the expensive way to learn that.
+    #
+    # The probe is only to avoid piling on. If another writer is already
+    # rebuilding this scope, the work is being done and waiting to repeat it
+    # would add its whole duration to this write for nothing. Releasing before
+    # the build leaves a window where two writers both see it free and both
+    # rebuild; `publish` serialises the actual swap, so the cost of that race
+    # is one redundant projection and never a corrupt segment.
+    if not _probe_free(scope_dir(root, group_id)):
+        return False
+    build_scope(conn, root, group_id)
+
+    _logger.info(
+        "index_rebuilt",
+        extra={"group_id": group_id, "rows": rows, "additions": adds,
+               "suppressions": sups},
+    )
+    return True
+
+
+def rebuild_if_due_quietly(conn, group_id: str) -> bool:
+    """`rebuild_if_due`, with every failure swallowed.
+
+    This is what the write path calls. The episode is already committed by the
+    time it runs, and nothing about keeping an index current is worth making a
+    durable write look failed: a store mid-migration, a full disk, a
+    read-only index root, an embedder that changed dimension - each of them
+    leaves a stale segment, and a stale segment still answers correctly
+    through the delta.
+    """
+    try:
+        return rebuild_if_due(conn, group_id)
+    except Exception:
+        _logger.debug("index_rebuild_failed", exc_info=True)
+        return False
+
+
+def _probe_free(d: Path) -> bool:
+    """Whether nobody else is publishing this scope right now.
+
+    Takes the lock non-blocking and releases it immediately. The answer is
+    stale the moment it is returned, which is fine - see the caller for why a
+    lost race costs one redundant rebuild and nothing else. What it must NOT
+    do is hold the lock, because `publish` takes the same one blocking on its
+    own descriptor and flock does not recurse within a process.
+    """
+    d.mkdir(parents=True, exist_ok=True)
+    fd = os.open(d / ".publish.lock", os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return True
+
+
+__all__ = [
+    "MIN_REBUILD_DRIFT",
+    "STALE_FRACTION",
+    "drift",
+    "is_stale",
+    "rebuild_if_due",
+    "rebuild_if_due_quietly",
+]
