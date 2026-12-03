@@ -75,6 +75,40 @@ re-projection of everything.
 Measured on the author's store: all three scopes, 2,093 facts, rebuild in
 99ms for 3.1MB on disk.
 
+**Echo Graph: a scoped, memory-mapped CSR for the reads that are shaped like
+traversal rather than like lookup.**
+
+The engine already walks variable-length paths; it just does it in Python and
+hand-written SQL rather than in Cypher, one round trip per hop.
+`causality._walk` runs up to six separate queries, each re-reading the edge
+table and re-applying the bitemporal predicate over the whole scope.
+`authored.candidates` is a fixed two hops in one statement, and
+`query_memory._graph_candidates` is the same shape at depth one. All three are
+per-scope and all three start from a bounded seed set.
+
+Echo Graph is one compressed-sparse-row structure per scope, built from the
+`graph_node` and `graph_edge` tables migration 0039 added, holding dense local
+node indices, an undirected incidence list, and per-edge `t_valid`,
+`t_invalid`, `causal_hint` and confidence. A hop is a slice of an array: no
+plan, no join, no predicate the index cannot see, no round trip. The migration
+note for 0039 records the measurement this continues - `claims_of` plans as a
+sequential scan through Cypher at 3.75 ms and as an index-only scan against
+the table at 0.026 ms, 144x on the same question.
+
+Edges carry a slot at both endpoints, because around a dozen statements read
+`start_id = ANY(...) OR end_id = ANY(...)` and a structure indexed one way
+answers half of each. Direction is still stored, because callers project start
+and end and because the causal hop needs to know which end it is standing on:
+`(A)-[led_to]->(B)` and `(B)-[caused_by]->(A)` are one claim written from
+opposite ends, and the hint is in the payload so that fold happens at
+traversal time.
+
+Nothing reads through it yet. The structure and its builder are here with a
+parity suite that runs the real AGE-backed readers against the same seeded
+store; the call sites move later, one at a time, each with its own parity
+test. Postgres stays the system of record, so `erasure.erase()`,
+`inbox.drain()` and `write_episode()` keep their atomicity across both halves.
+
 ## 0.6.2
 
 **Expansion can now follow links somebody asserted, instead of shared
