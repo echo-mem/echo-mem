@@ -477,7 +477,7 @@ def publish(
     # exactly the unit a generation covers. It is advisory and process-local
     # to this directory, which is enough: segments are machine-local derived
     # data, and the hosted service runs one replica.
-    with _publish_lock(d):
+    with publish_lock(d):
         current = _read_manifest(root, group_id)
         generation = (current.generation + 1) if current else 1
         if current is not None and current.dim != dim and current.n:
@@ -506,17 +506,22 @@ def publish(
             dim=dim,
             watermark=int(time.time()) if watermark is None else int(watermark),
         )
-        _write_manifest(d, manifest)
+        write_manifest_atomically(d, MANIFEST_NAME, manifest.to_json())
     return manifest
 
 
 @contextmanager
-def _publish_lock(d: Path) -> Iterator[None]:
+def publish_lock(d: Path) -> Iterator[None]:
     """An exclusive lock over one scope's directory, held for a publish.
 
     A separate lock file rather than a lock on the manifest: the manifest is
     replaced by rename, so a descriptor held on it refers to the old inode the
     moment anybody publishes, and the lock stops excluding anything.
+
+    Public because Echo Graph publishes into the same scope directory and
+    needs the same exclusion. One lock file covers both, which serialises a
+    graph publish against a vector publish for a scope - harmless, since both
+    are rebuilds of the same scope's derived data.
     """
     path = d / ".publish.lock"
     fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
@@ -545,10 +550,22 @@ def collect(root: Path, group_id: str, *, keep: int = 1) -> list[str]:
     manifest = _read_manifest(root, group_id)
     if manifest is None:
         return []
-    d = scope_dir(root, group_id)
-    floor = manifest.generation - keep
+    return collect_generations(
+        scope_dir(root, group_id), "seg-*.eix", manifest.generation - keep
+    )
+
+
+def collect_generations(d: Path, pattern: str, floor: int) -> list[str]:
+    """Unlink every `<prefix>-NNNNNN.<ext>` in `d` below `floor`.
+
+    Shared with Echo Graph, whose segments live in the same scope directory
+    under a different name. A file whose generation cannot be parsed is left
+    alone rather than removed: this walks a directory the user can see, and a
+    collector that deletes what it does not recognise is one bad glob away
+    from removing something it was never pointed at.
+    """
     removed = []
-    for path in sorted(d.glob("seg-*.eix")):
+    for path in sorted(d.glob(pattern)):
         try:
             gen = int(path.stem.split("-")[1])
         except (IndexError, ValueError):
@@ -566,18 +583,22 @@ def _read_manifest(root: Path, group_id: str) -> Manifest | None:
         return None
 
 
-def _write_manifest(d: Path, manifest: Manifest) -> None:
+def write_manifest_atomically(d: Path, name: str, body: str) -> None:
     """Atomically, for the same reason the segment is: a reader that catches a
     half-written manifest does not get an error, it gets a JSON parse failure
-    on what looks like a corrupt index."""
+    on what looks like a corrupt index.
+
+    Takes the name and the body rather than a `Manifest` so Echo Graph's
+    manifest, which has different fields, goes through the same durability
+    path instead of a second copy of it."""
     d.mkdir(parents=True, exist_ok=True)
-    tmp = d / f".{MANIFEST_NAME}.{os.getpid()}.tmp"
+    tmp = d / f".{name}.{os.getpid()}.tmp"
     try:
         with open(tmp, "w", encoding="utf-8") as fh:
-            fh.write(manifest.to_json())
+            fh.write(body)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, d / MANIFEST_NAME)
+        os.replace(tmp, d / name)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
