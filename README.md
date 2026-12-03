@@ -383,12 +383,19 @@ somebody else's data. The two external rows are the ones to compare against anyt
 | Lexical BM25 against `ts_rank` | **+0.0271** MRR on entity_pair [+0.0083, +0.0481] and on multihop [+0.0166, +0.0381], the other two shapes inside noise, none worse | `echo-memory eval --ablate`, the `without BM25` row with its sign reversed |
 | Server side model calls per write | **0** | `echo-memory benchmark` |
 | Write, query, digest latency (median) | 24ms, 17ms, 4ms, against a 250 fact scope | `echo-memory benchmark` |
-| Entity resolution AUC | 0.666, 95% CI [0.421, 0.881] | `echo-memory calibrate` |
+| Entity resolution AUC | **0.760**, 95% CI [0.624, 0.880], over 26 confirmed same and 155 confirmed distinct | `echo-memory calibrate` |
 
-That last row is the one that went the wrong way, and it is here on purpose. The interval
-includes chance, so the unattended merge is switched off: at the automatic bar precision
-was 50% over two reviewed pairs, and the audit log showed that path had fired once in the
-system's entire history. A near match is now offered for confirmation instead.
+That last row is the one to read carefully, and it is here on purpose. The interval
+clears chance, which an earlier and much wider one did not - this row read 0.666 with a
+95% CI of [0.421, 0.881] until enough pairs had been judged to narrow it. The unattended
+merge is still switched off, and the reason is no longer the interval: at the automatic
+bar of 0.92 precision is 80% over five reviewed pairs, and the audit log showed that path
+had fired once in the system's entire history. Four in five is not a bar to merge
+somebody's entities on unasked, so a near match is offered for confirmation instead.
+
+Every figure in that row is reproducible by running the command beside it, which is the
+only reason it is quotable. It is recomputed from the judgements in your own store, so it
+moves as you judge more pairs - the numbers above are this store on 2026-12-03.
 
 The LoCoMo row is retrieval, not QA accuracy. Published LoCoMo results have a model write
 an answer and a second model judge it; this asks only whether the turn holding the answer
@@ -492,7 +499,11 @@ memory structure and the read/write algorithm on top of it, not a new database e
 
 **Retrieval** Hybrid vector and full text search fused by reciprocal rank in v1a, with
 the full text side ranked by BM25 computed in SQL over per scope corpus statistics.
-Personalised PageRank via `networkx` lands in v1b for multi hop associative retrieval.
+Multi hop associative retrieval is v1b, and it is gated on a measurement rather than a
+date: 259 questions that no single fact answers score MRR 0.242 today, and anything shipped
+here has to beat that. Personalised PageRank was the candidate mechanism; nothing has been
+measured for it, so it is not promised. The one hop graph expansion that was measured
+ships off, because it scored worse.
 
 **Interface** [Model Context Protocol](https://modelcontextprotocol.io), so any compliant
 agent reads and writes the same graph.
@@ -505,7 +516,7 @@ and the v1a to v1b plan.
 | | |
 |---|---|
 | **v1a, built** | Basic recall. Seven MCP tools, 41 CLI commands, on PyPI and in the MCP registry. |
-| **v1b, part built** | Causal typing and `trace_cause` shipped in 0.5.0. Multi hop associative retrieval has not: 187 questions no single fact answers score MRR 0.212 today, and that number is what the rest of v1b has to beat. |
+| **v1b, part built** | Causal typing and `trace_cause` shipped in 0.5.0. Multi hop associative retrieval has not: 259 questions no single fact answers score MRR 0.242 today, and that number is what the rest of v1b has to beat. |
 | **v1c, designed** | Consolidation: hot, consolidated and archived tiers, so retrieval cost stops tracking total facts written. Nothing implemented. |
 | **v1.1, planned** | Organisation wide tenancy: per agent, per team, or org wide graphs. |
 
