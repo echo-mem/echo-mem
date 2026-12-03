@@ -1,6 +1,10 @@
 # The MCP surface
 
-Seven tools over stdio. Five of them on the hosted endpoint.
+The engine registers seven MCP tools over stdio. The hosted endpoint serves a
+subset of them, named below rather than counted: this document lives in the
+engine, and the engine cannot read the cloud repository to check a figure about
+it. A number nothing can verify is the kind this project keeps having to
+withdraw.
 
 Every schema below was read from the live registry
 (`asyncio.run(echo_memory.server.server.list_tools())`) rather than from the
@@ -168,8 +172,9 @@ POST https://api.echo-mem.com/mcp
 Authorization: Bearer <key>
 ```
 
-Five tools: `write_episode`, `query_memory`, `trace_cause`,
-`record_recall_save`, `get_audit_log`.
+`write_episode`, `query_memory`, `trace_cause`, `record_recall_save` and
+`get_audit_log`. The authority is `echo_cloud.tools.register()`, and
+`echo-mem-web/lib/engine-manifest.json` mirrors it for the website's own guard.
 
 A hosted key carries a `memories` argument for reading across several graphs on
 one account. None of the other platform capabilities — machine-reported
