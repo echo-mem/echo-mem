@@ -184,6 +184,53 @@ store; the call sites move later, one at a time, each with its own parity
 test. Postgres stays the system of record, so `erasure.erase()`,
 `inbox.drain()` and `write_episode()` keep their atomicity across both halves.
 
+**The embedding model is no longer bounded to one width.** `LocalEmbedder`'s
+docstring has called `all-MiniLM-L6-v2` "a placeholder default pending real
+quality tuning" since the first commit, and the reason it stayed one is that
+choosing differently was not possible: the embedding columns are
+`vector(384)` from migration 0001, and `KNOWN_384` refused every other name,
+so a 768-dimension model failed at the database rather than at the choice.
+
+That matters because the model is measurably the ceiling on every retrieval
+number this project publishes. On the author's store its vectors have an
+effective rank of 43 of 384 by participation ratio, with half the variance in
+nineteen dimensions and a shared mean direction of norm 0.416, and it has
+never been compared against anything.
+
+`KNOWN_384` becomes `KNOWN_MODELS`, a table of twelve models with the width
+and the context window of each, at 384, 768 and 1024 dimensions.
+`LocalEmbedder.dimension` now follows the configured model instead of being
+the constant 384 it was assigned at class definition, and
+`LocalEmbedder.max_tokens` is exposed for the same reason: a chunk size chosen
+for one model's 256 word pieces and written as a constant elsewhere is
+silently wrong for every other model, and a text past the window embeds to its
+beginning with its tail unreachable by the vector channel.
+
+`echo-memory embedding show` reports which model wrote the vectors a store
+holds against what the running process is configured for. A mismatch there
+does not error - vectors from two models in one column rank worse than either
+model alone, by an amount invisible without running an eval - so it is
+reported as a mismatch in words.
+
+`echo-memory embedding set <model>` performs the change: it loads the model
+first so a wrong name or width fails before anything is touched, embeds
+everything outside any transaction, then in one transaction drops both HNSW
+indexes, widens both columns, writes every vector back, restores `NOT NULL`
+and rebuilds the indexes. One transaction rather than `reindex`'s resumable
+batches, because the failure being avoided here is a store half in one model
+and half in another. Writes block while it runs.
+
+Migration 0039 adds `embedding_model`, a single row recording which model
+produced the vectors now in the store, seeded with `all-MiniLM-L6-v2` because
+that is what every store reaching this migration was necessarily using. The
+width is deliberately not copied there: pgvector already keeps it in
+`pg_attribute.atttypmod`, and a second copy is a thing that can disagree with
+the schema.
+
+**No default changes.** Which model is best on a given store is a
+measurement, not a preference, and this is the change that makes the
+measurement runnable at all.
+
 ## 0.6.2
 
 **Expansion can now follow links somebody asserted, instead of shared
