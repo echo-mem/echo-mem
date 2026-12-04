@@ -219,6 +219,45 @@ class ValidationError(Exception):
     pass
 
 
+#: Seconds of clock disagreement tolerated on `valid_from` before it counts as
+#: the future. A caller stamping "now" from its own clock is the common case,
+#: and 24ms of Colima skew has already turned a 3-day window into 4 elsewhere
+#: in this project. A minute is generous and still refuses a real future date.
+_CLOCK_SLACK = 60
+
+
+def _validate_valid_from(fact: dict) -> None:
+    """`valid_from`: when the world started matching this fact.
+
+    Optional, and absent means "now", which is what every fact written before
+    this existed means too. Present, it is unix seconds and it is the only
+    way to say that something became true before you were told about it - the
+    distinction between valid time and transaction time that the store now
+    keeps.
+
+    A future value is refused. A fact that will become true is a different
+    feature (nothing invalidates it when the moment arrives, and every as-of
+    read before then would have to know to exclude it), and accepting the
+    value while not implementing the behaviour is how a setting ends up
+    meaning nothing.
+    """
+    raw = fact.get("valid_from")
+    if raw is None:
+        return
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValidationError(
+            f"valid_from must be unix seconds as an integer, got {raw!r}"
+        )
+    if raw <= 0:
+        raise ValidationError(f"valid_from must be a positive instant, got {raw!r}")
+    if raw > int(time.time()) + _CLOCK_SLACK:
+        raise ValidationError(
+            "valid_from is in the future. A fact that becomes true later is "
+            "not supported: nothing would invalidate it when the moment "
+            "arrives."
+        )
+
+
 def _validate(entities: list[dict], facts: list[dict]) -> None:
     if len(entities) > MAX_ENTITIES:
         raise ValidationError(f"too many entities: {len(entities)} > {MAX_ENTITIES}")
@@ -252,6 +291,7 @@ def _validate(entities: list[dict], facts: list[dict]) -> None:
             raise ValidationError(f"fact source {fact.get('source')!r} not in entities")
         if fact.get("target") not in entity_names:
             raise ValidationError(f"fact target {fact.get('target')!r} not in entities")
+        _validate_valid_from(fact)
 
 
 def _create_node(conn, group_id: str, name: str, type_: str, embedder) -> str:
@@ -290,8 +330,8 @@ def _append_alias(conn, node_id: str, alias: str) -> None:
 
 def _find_active_edge(
     conn, group_id: str, source_id: str, target_id: str, relation_type: str
-) -> tuple[str, str, str, str | None] | None:
-    """Returns (edge_id, fact_text, confidence, causal_hint).
+) -> tuple[str, str, str, str | None, int] | None:
+    """Returns (edge_id, fact_text, confidence, causal_hint, t_valid).
 
     fact_text so a supersession's audit entry can record before_fact rather
     than only an id; the other two so `_restates` can tell a genuine rewrite
@@ -309,7 +349,7 @@ def _find_active_edge(
     is the index this query wanted all along.
     """
     row = conn.execute(
-        """SELECT edge_id::text, fact, confidence, causal_hint
+        """SELECT edge_id::text, fact, confidence, causal_hint, t_valid
              FROM public.graph_edge
             WHERE group_id = %s
               AND start_id = %s::bigint
@@ -321,10 +361,10 @@ def _find_active_edge(
     ).fetchone()
     if row is None:
         return None
-    return row[0], row[1], row[2], row[3]
+    return row[0], row[1], row[2], row[3], int(row[4])
 
 
-def _restates(existing: tuple[str, str, str, str | None], fact: dict) -> bool:
+def _restates(existing: tuple[str, str, str, str | None, int], fact: dict) -> bool:
     """Whether this fact says exactly what the active edge already says.
 
     Edge identity is (source, target, relation_type) and never the text, and
@@ -348,7 +388,7 @@ def _restates(existing: tuple[str, str, str, str | None], fact: dict) -> bool:
     extracted, or given a causal hint it lacked, is a real change and must
     supersede. Only an exact restatement is a no-op.
     """
-    _, old_fact, old_confidence, old_hint = existing
+    _, old_fact, old_confidence, old_hint, _t_valid = existing
     return (
         old_fact == fact["fact"]
         and old_confidence == fact["confidence"]
@@ -356,10 +396,25 @@ def _restates(existing: tuple[str, str, str, str | None], fact: dict) -> bool:
     )
 
 
-def _invalidate_edge(conn, edge_id: str, t_invalid: int) -> None:
+def _invalidate_edge(
+    conn, edge_id: str, t_invalid: int, t_expired: int | None = None
+) -> None:
+    """Retire a fact, in both of the two times it has.
+
+    `t_invalid` is when the world stopped matching it. `t_expired` is when
+    this store stopped asserting it. They are the same instant for a plain
+    supersession and are NOT the same instant for a correction: a fact that
+    was wrong from the day it was written stops being valid at its own
+    t_valid and stops being asserted now.
+
+    `t_expired` defaults to `t_invalid` so that every existing caller keeps
+    the behaviour it had.
+    """
     conn.execute(
-        "UPDATE public.graph_edge SET t_invalid = %s WHERE edge_id = %s::bigint",
-        (t_invalid, edge_id),
+        """UPDATE public.graph_edge
+              SET t_invalid = %s, t_expired = %s
+            WHERE edge_id = %s::bigint""",
+        (t_invalid, t_invalid if t_expired is None else t_expired, edge_id),
     )
 
 
@@ -404,6 +459,7 @@ def _create_edge(
     session_id: str,
     episode_id: str,
     t_valid: int,
+    t_created: int,
     embedder,
     project: str,
     agent_id: str,
@@ -456,13 +512,13 @@ def _create_edge(
     row = conn.execute(
         """INSERT INTO public.graph_edge (
                edge_id, group_id, start_id, end_id, relation_type, fact,
-               confidence, causal_hint, t_valid, t_invalid, project,
-               agent_id, provenance)
+               confidence, causal_hint, t_valid, t_invalid, t_created,
+               t_expired, project, agent_id, provenance)
            SELECT nextval('public.graph_edge_id_seq'), %(gid)s::text,
                   a.node_id, b.node_id, %(rel)s::text, %(fact)s::text,
                   %(confidence)s::text, %(causal_hint)s::text,
-                  %(t_valid)s::bigint, NULL, %(project)s::text,
-                  %(agent_id)s::text,
+                  %(t_valid)s::bigint, NULL, %(t_created)s::bigint, NULL,
+                  %(project)s::text, %(agent_id)s::text,
                   jsonb_build_object('session_id', %(session_id)s::text,
                                      'source_episode_id', %(episode_id)s::text)
              FROM public.graph_node a, public.graph_node b
@@ -479,6 +535,9 @@ def _create_edge(
             "confidence": fact["confidence"],
             "causal_hint": fact.get("causal_hint"),
             "t_valid": t_valid,
+            # When this store began asserting the fact, which is only the
+            # same instant as t_valid when the caller did not backdate.
+            "t_created": t_created,
             "gid": group_id,
             "session_id": session_id,
             "episode_id": episode_id,
@@ -785,6 +844,11 @@ def write_episode(
                     restated.append(existing_edge[0])
                     continue
 
+                # Two times, and they are only the same instant by
+                # default. `valid_from` is when the world started matching
+                # this fact; `now` is when this store was told.
+                became_true = fact.get("valid_from") or now
+
                 # Retire the original BEFORE writing its replacement, which
                 # is the opposite of the order AGE needed. `graph_edge` has
                 # `graph_edge_active_uniq`: UNIQUE (group_id, start_id,
@@ -800,11 +864,28 @@ def write_episode(
                 old_edge_id = old_fact_text = None
                 if existing_edge is not None:
                     old_edge_id, old_fact_text = existing_edge[0], existing_edge[1]
-                    _invalidate_edge(conn, old_edge_id, now)
+                    # The predecessor stopped being true when its replacement
+                    # started being true, and stopped being asserted now. The
+                    # same instant for a plain supersession; different ones
+                    # the moment the caller backdates, which is what
+                    # transaction time is for.
+                    #
+                    # Clamped so a window can never close before it opened. A
+                    # replacement backdated to before the predecessor was ever
+                    # valid means the predecessor was never true - it was a
+                    # mistake, not a change - and the honest record of that is
+                    # a zero-length valid window with a transaction window
+                    # saying this store believed it from then until now.
+                    # Without the clamp the row says t_invalid < t_valid,
+                    # which every as-of predicate in the read path would read
+                    # as "live at no instant whatsoever" by accident rather
+                    # than by statement.
+                    stopped_being_true = max(became_true, existing_edge[4])
+                    _invalidate_edge(conn, old_edge_id, stopped_being_true, now)
 
                 new_edge_id = _create_edge(
-                    conn, group_id, source_id, target_id, fact, session_id, episode_id, now,
-                    embedder, project, agent_id,
+                    conn, group_id, source_id, target_id, fact, session_id,
+                    episode_id, became_true, now, embedder, project, agent_id,
                 )
                 edges_created.append(new_edge_id)
 
