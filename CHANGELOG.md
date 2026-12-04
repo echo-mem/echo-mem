@@ -231,6 +231,45 @@ the schema.
 measurement, not a preference, and this is the change that makes the
 measurement runnable at all.
 
+## Unreleased
+
+**A fact now records when this store learned it, not only when it was true.**
+`t_valid` and `t_invalid` have been on every fact since migration 0001 and
+`as_of` has read them, which this project has described as bitemporal. It was
+not. One window cannot tell a fact that stopped being true from a fact that
+was never true and was believed anyway, and those are different events with
+different consequences - the second is the one an audit asks about.
+
+Migration 0040 adds `t_created` and `t_expired`: when this store began
+asserting a fact and when it stopped. Four fields, which is what a bitemporal
+record is, and what Zep's Graphiti has carried while this project claimed the
+property on two.
+
+The backfill is exact rather than approximate. Every fact written before this
+had `t_valid` set to `int(time.time())` at the moment of the write, with no
+way for a caller to pass anything else, so transaction time and valid time
+genuinely were the same instant for all existing data.
+
+`facts[].valid_from` lets a caller say when something actually became true.
+Absent means now, which is what every fact written until now meant. A future
+value is refused: nothing would invalidate such a fact when the moment
+arrived, and accepting a value whose behaviour is unimplemented is how a
+setting comes to mean nothing.
+
+`query_memory(known_at=...)` asks what this store asserted at an instant, as
+`as_of` asks what was true at one. Both together is the full bitemporal
+question. BM25 falls back to the general lexical path under `known_at`, as it
+already did under `as_of`, because its corpus statistics describe the live
+store.
+
+**One correctness detail worth stating.** Superseding a fact with a
+replacement backdated to before the predecessor was ever valid means the
+predecessor was never true - a mistake, not a change. Its valid window is
+clamped to zero length rather than being allowed to close before it opened,
+because `t_invalid < t_valid` would make every as-of predicate in the read
+path exclude it by accident instead of by statement. Its transaction window
+still records that the store believed it, and for how long.
+
 ## 0.6.2
 
 **Expansion can now follow links somebody asserted, instead of shared

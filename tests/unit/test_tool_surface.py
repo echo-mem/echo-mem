@@ -37,7 +37,7 @@ SURFACE = {
         ["scope", "session_id", "entities", "facts"],
     ),
     "query_memory": (
-        ["scope", "query", "top_k", "digest", "as_of", "about"],
+        ["scope", "query", "top_k", "digest", "as_of", "known_at", "about"],
         ["scope"],
     ),
     "trace_cause": (
