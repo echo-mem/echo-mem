@@ -83,7 +83,7 @@ class ValidationError(Exception):
 
 def _validate(
     query: str | None, top_k: int, digest: bool, as_of: int | None = None,
-    about: list[str] | None = None,
+    about: list[str] | None = None, known_at: int | None = None,
 ) -> None:
     if not digest and (not query or not query.strip()):
         raise ValidationError("query must not be empty")
@@ -102,6 +102,16 @@ def _validate(
             )
         if as_of < 0:
             raise ValidationError(f"as_of must not be negative, got {as_of}")
+    # Same rules, other axis. `as_of` asks what was true; `known_at` asks
+    # what this store asserted. Giving both is the full bitemporal question
+    # and is allowed.
+    if known_at is not None:
+        if isinstance(known_at, bool) or not isinstance(known_at, int):
+            raise ValidationError(
+                f"known_at must be unix seconds as an integer, got {known_at!r}"
+            )
+        if known_at < 0:
+            raise ValidationError(f"known_at must not be negative, got {known_at}")
     if about is not None:
         if isinstance(about, str) or not isinstance(about, (list, tuple)):
             raise ValidationError(
@@ -144,8 +154,22 @@ def _validate(
 # had not yet been superseded.
 
 
-def live_clause_sql(alias: str, as_of: int | None) -> str:
+def live_clause_sql(
+    alias: str, as_of: int | None, known_at: int | None = None
+) -> str:
     """Is this fact live at this instant, for one `graph_edge` alias.
+
+    A fact has two times and this answers in either, or both. `as_of` asks
+    what was TRUE at an instant: the `t_valid`/`t_invalid` window. `known_at`
+    asks what this store ASSERTED at one: the `t_created`/`t_expired` window.
+
+    The difference is the point. A fact corrected today because it was always
+    wrong leaves valid time saying it was never true and transaction time
+    saying this store believed it for a year. An audit asks the second
+    question, and `as_of` alone could only ever answer the first.
+
+    Both may be given, which is the full bitemporal query: what did we believe
+    on Tuesday about what was true in March.
 
     Two plain `bigint` columns. It used to have an AGE sibling that read the
     same two values out of a property map through `->>`, and the pair were
@@ -171,12 +195,28 @@ def live_clause_sql(alias: str, as_of: int | None) -> str:
     `retrieval/scratchpad.py` holds the named-parameter twin, and says there
     why it is a copy. The two predicates must agree, boundaries included.
     """
-    if as_of is None:
+    if as_of is None and known_at is None:
         return f"{alias}.t_invalid IS NULL"
-    moment = int(as_of)
+    parts = []
+    if as_of is not None:
+        parts.append(_window(alias, "t_valid", "t_invalid", int(as_of)))
+    if known_at is not None:
+        # A fact written before the transaction-time migration has t_created
+        # backfilled from t_valid, so this window is answerable over the whole
+        # store rather than only over facts written since.
+        parts.append(_window(alias, "t_created", "t_expired", int(known_at)))
+    return "(" + " AND ".join(parts) + ")"
+
+
+def _window(alias: str, opened: str, closed: str, moment: int) -> str:
+    """One half-open window over two bigint columns.
+
+    Half open at the close, like the predicate it replaced: a fact whose
+    window closed exactly at `moment` is already gone at `moment`.
+    """
     return (
-        f"({alias}.t_valid <= {moment} "
-        f"AND ({alias}.t_invalid IS NULL OR {alias}.t_invalid > {moment}))"
+        f"({alias}.{opened} <= {moment} "
+        f"AND ({alias}.{closed} IS NULL OR {alias}.{closed} > {moment}))"
     )
 
 
@@ -396,7 +436,9 @@ VECTOR_CANDIDATE_SQL = """
 VECTOR_ONLY_CLAUSE = "AND fe.edge_id::text = ANY(%s)"
 
 
-def vector_candidate_sql(as_of: int | None = None, only: bool = False) -> str:
+def vector_candidate_sql(
+    as_of: int | None = None, only: bool = False, known_at: int | None = None
+) -> str:
     """The shipped vector query, rendered.
 
     One function knows which placeholders this template has, because a
@@ -410,14 +452,15 @@ def vector_candidate_sql(as_of: int | None = None, only: bool = False) -> str:
     fix.
     """
     return VECTOR_CANDIDATE_SQL.format(
-        live=live_clause_sql("f", as_of), only=VECTOR_ONLY_CLAUSE if only else "",
+        live=live_clause_sql("f", as_of, known_at),
+        only=VECTOR_ONLY_CLAUSE if only else "",
     )
 
 
 def _vector_candidates(
     conn, group_id: str, embedding: list[float], limit: int, floor: float | None = None,
     scores: dict[str, float] | None = None, as_of: int | None = None,
-    only: list[str] | None = None,
+    only: list[str] | None = None, known_at: int | None = None,
 ) -> list[str]:
     """Ids, best first. Pass `scores` to also collect the cosine similarity
     this already computed and then threw away - the one number in this system
@@ -472,7 +515,8 @@ def _vector_candidates(
         params.append([str(e) for e in only])
     params += [embedding, limit]
     rows = conn.execute(
-        vector_candidate_sql(as_of=as_of, only=only is not None), params,
+        vector_candidate_sql(as_of=as_of, only=only is not None, known_at=known_at),
+        params,
     ).fetchall()
     # The tiebreak, moved out of SQL. Sorting by (-score, edge_id) reproduces
     # what the old ORDER BY produced - best first, ties resolved by id - on a
@@ -489,7 +533,8 @@ def _vector_candidates(
 
 
 def _graph_candidates(
-    conn, group_id: str, seed_edge_ids: list[str], limit: int, as_of: int | None = None
+    conn, group_id: str, seed_edge_ids: list[str], limit: int,
+    as_of: int | None = None, known_at: int | None = None,
 ) -> list[str]:
     """Facts one hop from the facts a query already found.
 
@@ -544,7 +589,7 @@ def _graph_candidates(
     # still refuse to RETURN the foreign edge, so this was never a leak - but
     # "cannot return it" is a weaker guarantee than "never walks there", and
     # the cost of the stronger one is one indexed predicate.
-    live_n2 = live_clause_sql("n2", as_of)
+    live_n2 = live_clause_sql("n2", as_of, known_at)
     rows = conn.execute(
         f"""WITH seeds AS (
                 SELECT e.edge_id AS seed, e.start_id, e.end_id
@@ -789,7 +834,8 @@ MAX_ABOUT = 2
 
 
 def _about_edge_ids(
-    conn, group_id: str, about: list[str], as_of: int | None = None
+    conn, group_id: str, about: list[str], as_of: int | None = None,
+    known_at: int | None = None,
 ) -> list[str]:
     """The facts that ARE about these entities, structurally.
 
@@ -835,7 +881,7 @@ def _about_edge_ids(
             return []
         per_name.append(ids)
 
-    live = live_clause_sql("e", as_of)
+    live = live_clause_sql("e", as_of, known_at)
     if len(per_name) == 1:
         rows = conn.execute(
             f"""SELECT e.edge_id::text
@@ -862,6 +908,7 @@ def _about_edge_ids(
 def _lexical_any_candidates(
     conn, group_id: str, query: str, limit: int, use_bm25: bool | None = None,
     as_of: int | None = None, only: list[str] | None = None,
+    known_at: int | None = None,
 ) -> list[str]:
     """Lexical retrieval that matches ANY salient term, ranked. Used by the
     prompt-time recall path; the main query path keeps AND semantics, which is
@@ -887,13 +934,13 @@ def _lexical_any_candidates(
     # row per term per instant, which is a different feature with a different
     # cost. ts_rank has no corpus statistics at all, so it is unaffected by
     # this and is the honest ranker for a question about the past.
-    if use_bm25 and as_of is None and bm25.usable(conn, group_id):
+    if use_bm25 and as_of is None and known_at is None and bm25.usable(conn, group_id):
         return [
             edge_id
             for edge_id, _ in bm25.candidates(conn, group_id, terms, limit, only=only)
         ]
     tsquery, params = _any_term_tsquery(terms)
-    live_sql = live_clause_sql("f", as_of)
+    live_sql = live_clause_sql("f", as_of, known_at)
     only_sql = "" if only is None else "AND f.edge_id::text = ANY(%s)"
     tail: list = [] if only is None else [[str(e) for e in only]]
     rows = conn.execute(
@@ -1125,7 +1172,8 @@ def query_memory(
     rerank: bool | None = None,
     expansion_weight: float | None = None, expansion: str | None = None,
     lexical_bm25: bool | None = None, route_expansion: bool | None = None,
-    as_of: int | None = None, use_salience: bool | None = None,
+    as_of: int | None = None, known_at: int | None = None,
+    use_salience: bool | None = None,
     about: list[str] | None = None,
     trust: bool | None = None, lessons: bool | None = None,
 ) -> dict:
@@ -1171,7 +1219,7 @@ def query_memory(
     retrieval and bad."""
     start = time.perf_counter()
     try:
-        _validate(query, top_k, digest, as_of, about)
+        _validate(query, top_k, digest, as_of, about, known_at)
     except ValidationError as e:
         log_query_memory(
             _logger, group_id, 0, 0, 0, (time.perf_counter() - start) * 1000, error=str(e)
@@ -1182,7 +1230,9 @@ def query_memory(
     # indexed lookup rather than an embedding call and two ranked queries.
     only: list[str] | None = None
     if about is not None:
-        only = _about_edge_ids(conn, group_id, list(about), as_of=as_of)
+        only = _about_edge_ids(
+            conn, group_id, list(about), as_of=as_of, known_at=known_at
+        )
         if not only:
             log_query_memory(
                 _logger, group_id, 0, 0, 0, (time.perf_counter() - start) * 1000
@@ -1201,6 +1251,7 @@ def query_memory(
         vector_ids = []
         lexical_ids = _lexical_any_candidates(
             conn, group_id, query, LIST_DEPTH, use_bm25=lexical_bm25, as_of=as_of,
+            known_at=known_at,
             only=only,
         )
         ranked_ids = lexical_ids[:top_k]
@@ -1208,7 +1259,7 @@ def query_memory(
         embedding = query_embedding = embedder.embed(query)
         vector_ids = _vector_candidates(
             conn, group_id, embedding, LIST_DEPTH, floor=floor, scores=similarity,
-            as_of=as_of, only=only,
+            as_of=as_of, only=only, known_at=known_at,
         )
         # ANY-term, not websearch_to_tsquery's implicit AND.
         #
@@ -1227,6 +1278,7 @@ def query_memory(
         # deliberate.
         lexical_ids = [] if vector_only else _lexical_any_candidates(
             conn, group_id, query, LIST_DEPTH, use_bm25=lexical_bm25, as_of=as_of,
+            known_at=known_at,
             only=only,
         )
         k = rrf_k if rrf_k is not None else RRF_K
@@ -1283,11 +1335,11 @@ def query_memory(
                 )
             if walking == EXPANSION_AUTHORED:
                 neighbours = authored.candidates(
-                    conn, group_id, seeds, LIST_DEPTH, as_of=as_of
+                    conn, group_id, seeds, LIST_DEPTH, as_of=as_of, known_at=known_at
                 )
             else:
                 neighbours = _graph_candidates(
-                    conn, group_id, seeds, LIST_DEPTH, as_of=as_of
+                    conn, group_id, seeds, LIST_DEPTH, as_of=as_of, known_at=known_at
                 )
             # Filtered here rather than in the traversal SQL. The hop walks
             # OUTWARD from what the content channels found, so unfiltered it

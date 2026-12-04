@@ -108,6 +108,21 @@ Neither one bypasses an exact name match. Case-insensitive name equality is
 this system's definition of identity, so saying "new" for a name the scope
 already holds resolves to the existing node rather than minting a second one.
 
+## When something became true before you were told
+
+`facts[].valid_from` — optional, unix seconds. Omit it and the fact is taken
+as becoming true now, which is right for almost everything you write.
+
+Pass it when the session told you **when**: "the plan changed on 1 March",
+"this has been broken since the Tuesday deploy". The store then keeps two
+different instants, when the world started matching the fact and when this
+store was told, and `as_of` and `known_at` read them separately. Without it
+a correction and a change in the world produce the same pair of timestamps
+and nothing afterwards can tell them apart.
+
+A future value is refused. Do not guess one either: a backdated fact changes
+what every `as_of` read before that date returns.
+
 ## solo vs shared
 
 - `scope="shared"` — the default choice. Readable by every tool this user runs,
