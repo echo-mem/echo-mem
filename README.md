@@ -7,7 +7,9 @@
 
 **Shared memory for AI agents, as a graph in your own database.** What Claude Code learns,
 Cursor and Codex can recall. Every fact records who wrote it and when, and the server
-never calls a model to store one.
+never calls a model to store one. The graph layer and the vector layer underneath it are
+both ours: no vector database to rent, no embedding API, and nothing of yours sitting in
+an index somebody else runs.
 
 ![Claude Code writes a decision with no model call; Cursor recalls it three days later and the fact still names who wrote it](.github/branding/demo.gif)
 
@@ -477,16 +479,37 @@ not a thing to withhold from the person whose data it is.
 
 ## Architecture
 
-**Storage** PostgreSQL with `pgvector` and Apache AGE, from a single local agent up to an
-organisation wide shared graph, with no forced migration later. The novel work is the
-memory structure and the read/write algorithm on top of it, not a new database engine.
+**The graph layer and the vector layer are both ours, built in house.** Nothing in the
+read or write path is rented: no managed vector database, no graph service, no embedding
+API. Your facts are never held in an index somebody else runs, and no part of a query is
+billed by a third party.
+
+**Graph layer** Entities are nodes and a fact is a typed directed edge between two of
+them, carrying who wrote it, which tool, which project, and when. Supersession retires a
+claim without deleting it, so the old version stays reachable with its history. Entity
+resolution lands two sessions that never met on the same node. All of it is ours, and all
+of it is in this repository.
+
+**Vector layer** Embedding, indexing and similarity, computed on the machine holding the
+store rather than called out to. A self hosted install sends none of your text anywhere,
+to write or to read, which is a privacy property rather than a performance one: there is
+no step at which a fact is handed to a vendor. The embedding model is fetched once, the
+way any dependency is, and then runs locally.
 
 **Retrieval** Hybrid vector and full text search fused by reciprocal rank in v1a, with
-the full text side ranked by BM25 computed in SQL over per scope corpus statistics.
-Personalised PageRank via `networkx` lands in v1b for multi hop associative retrieval.
+the full text side ranked by BM25 computed in SQL over per scope corpus statistics. Every
+stage of that belongs to this project, so an improvement ships as a version bump rather
+than a feature request to somebody else. Personalised PageRank via `networkx` lands in
+v1b for multi hop associative retrieval.
 
 **Interface** [Model Context Protocol](https://modelcontextprotocol.io), so any compliant
 agent reads and writes the same graph.
+
+**What it all sits on** One PostgreSQL instance, with `pgvector` and Apache AGE, from a
+single local agent up to an organisation wide shared graph, with no forced migration
+later. The substrate is deliberately ordinary and is not where the work is: there is
+nothing new for anyone to operate, back up or learn, and no second engine to introduce
+into a stack that already has one.
 
 ## Status
 
