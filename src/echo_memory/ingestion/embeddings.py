@@ -4,7 +4,7 @@ protocol if local quality proves insufficient later."""
 
 import os
 import threading
-from typing import Protocol
+from typing import Final, NamedTuple, Protocol
 
 
 class Embedder(Protocol):
@@ -45,23 +45,89 @@ class Embedder(Protocol):
         ...
 
 
-#: The schema's vector width, from migration 0001. A model of any other size
-#: cannot be stored without a migration, so the choice of model is bounded by
-#: this number until one exists.
+#: The width migration 0001 creates the embedding columns at, and so the width
+#: of every store that has not been moved off it. It is NOT "the schema's
+#: width" any more: `echo-memory embedding set` changes the columns, and
+#: `active_model` reads back what a given store is actually at.
 EMBEDDING_DIM = 384
 
-#: Models known to produce `EMBEDDING_DIM` vectors, so a typo is caught before
-#: a download rather than after an insert. Not a ranking: which is best on
-#: this data is a measurement, and `eval --ablate` is where it is made.
-KNOWN_384 = frozenset({
-    "all-MiniLM-L6-v2",
-    "all-MiniLM-L12-v2",
-    "BAAI/bge-small-en-v1.5",
-    "thenlper/gte-small",
-    "intfloat/e5-small-v2",
-})
+
+class ModelSpec(NamedTuple):
+    """What has to be known about a model before downloading it.
+
+    `dim` decides whether a store can hold its vectors at all. `max_tokens` is
+    the window the model reads and silently stops at, which is a separate
+    failure and a quieter one: an over-long text embeds to its beginning and
+    the rest can never be found by the vector channel. Both are checked
+    against the loaded model, because this table is maintained by hand and the
+    model is the thing that actually decides.
+    """
+
+    dim: int
+    max_tokens: int
+
+
+#: Models this project knows the shape of, so a typo is caught before a few
+#: hundred megabytes are downloaded rather than after an insert fails.
+#:
+#: Not a ranking. Which is best on a given store is a measurement, and
+#: `eval --ablate --embedder` is where it is made. The one thing this table
+#: does assert is the pair of numbers each model has to match at load.
+#:
+#: The 384 group is what a store created by migration 0001 can hold without
+#: moving. Everything below it needs `echo-memory embedding set`, which
+#: rewrites both embedding columns and re-embeds the store.
+KNOWN_MODELS: Final[dict[str, ModelSpec]] = {
+    # 384, drop-in on an unmoved store
+    "all-MiniLM-L6-v2": ModelSpec(384, 256),
+    "all-MiniLM-L12-v2": ModelSpec(384, 256),
+    "BAAI/bge-small-en-v1.5": ModelSpec(384, 512),
+    "thenlper/gte-small": ModelSpec(384, 512),
+    "intfloat/e5-small-v2": ModelSpec(384, 512),
+    # 768
+    "BAAI/bge-base-en-v1.5": ModelSpec(768, 512),
+    "thenlper/gte-base": ModelSpec(768, 512),
+    "intfloat/e5-base-v2": ModelSpec(768, 512),
+    "nomic-ai/nomic-embed-text-v1.5": ModelSpec(768, 8192),
+    "google/embeddinggemma-300m": ModelSpec(768, 2048),
+    # 1024
+    "BAAI/bge-large-en-v1.5": ModelSpec(1024, 512),
+    "Qwen/Qwen3-Embedding-0.6B": ModelSpec(1024, 32768),
+}
+
+#: Kept so that code and tests written against the old name still import. It
+#: says what it always said: which models fit an unmoved store.
+KNOWN_384 = frozenset(n for n, s in KNOWN_MODELS.items() if s.dim == EMBEDDING_DIM)
 
 MODEL_ENV = "ECHO_MEMORY_EMBEDDING_MODEL"
+
+
+def configured_model() -> str:
+    """The model name this process is set to use, without loading anything."""
+    return os.environ.get(MODEL_ENV, "").strip() or LocalEmbedder.DEFAULT_MODEL
+
+
+def spec_for(name: str) -> ModelSpec:
+    """The known shape of `name`, or an error naming what is known.
+
+    Refusing here rather than at the download is the whole point: an unknown
+    name is usually a typo, and a typo should not cost several hundred
+    megabytes and a few minutes before it is reported.
+    """
+    try:
+        return KNOWN_MODELS[name]
+    except KeyError:
+        known = "\n  ".join(
+            f"{n} ({s.dim}d, {s.max_tokens} tokens)"
+            for n, s in sorted(KNOWN_MODELS.items(), key=lambda kv: (kv[1].dim, kv[0]))
+        )
+        raise ValueError(
+            f"{MODEL_ENV}={name!r} is not a model this project knows the shape "
+            f"of. Known:\n  {known}\n"
+            f"A model of a width your store is not at needs "
+            f"`echo-memory embedding set` first, which rewrites both embedding "
+            f"columns and re-embeds every fact."
+        ) from None
 
 
 class LocalEmbedder:
@@ -76,31 +142,54 @@ class LocalEmbedder:
     unrelated facts score as similar, and it is what `recall@1` of 0.087 on
     BEAM's 1M split looks like from the outside.
 
-    So the model is a parameter now, which costs nothing and makes the
-    comparison runnable. It is deliberately **not** a free-form one: the
-    schema stores `vector(384)`, so a 768-dimension model inserts nothing and
-    fails at the database rather than at the choice. `KNOWN_384` is checked
-    first and an unknown name is refused with the list, rather than
-    downloading a few hundred megabytes before finding out.
+    So the model is a parameter, which costs nothing and makes the comparison
+    runnable. It was for a while a parameter bounded to one width, because the
+    embedding columns were `vector(384)` from migration 0001 and a
+    768-dimension model inserted nothing - it failed at the database rather
+    than at the choice. That bound is gone: `echo-memory embedding set`
+    rewrites the columns and re-embeds, and `KNOWN_MODELS` carries every width
+    this project knows how to check.
+
+    What has NOT changed is that the name is not free-form. An unknown name is
+    refused with the list rather than after a few hundred megabytes of
+    download, and the loaded model's real width and window are both checked
+    against the table, because the table is maintained by hand.
 
     Lazy-loads, so importing this module never triggers a download; only
     calling embed() does.
     """
 
     DEFAULT_MODEL = "all-MiniLM-L6-v2"
-    dimension = EMBEDDING_DIM
 
     @property
     def MODEL_NAME(self) -> str:
-        name = os.environ.get(MODEL_ENV, "").strip() or self.DEFAULT_MODEL
-        if name not in KNOWN_384:
-            raise ValueError(
-                f"{MODEL_ENV}={name!r} is not a model this schema can store. "
-                f"The embedding column is vector({EMBEDDING_DIM}), so the "
-                f"model has to produce that width. Known: "
-                f"{', '.join(sorted(KNOWN_384))}."
-            )
+        name = configured_model()
+        spec_for(name)
         return name
+
+    @property
+    def dimension(self) -> int:
+        """The width of this model's vectors, before loading it.
+
+        A property rather than the class attribute it used to be, because the
+        answer now depends on which model is configured. Callers that stored
+        it once at construction still get a correct number; what they no
+        longer get is 384 for a model that does not produce 384.
+        """
+        return spec_for(self.MODEL_NAME).dim
+
+    @property
+    def max_tokens(self) -> int:
+        """Word pieces this model reads before it stops.
+
+        Exposed because the alternative is what happened: a chunk size chosen
+        for `all-MiniLM-L6-v2`'s 256 word pieces, written as a constant
+        somewhere else, and silently wrong for every other model. A text past
+        this window embeds to its beginning, and its tail cannot be reached by
+        the vector channel at all - which is not an error anywhere, just a
+        lower score.
+        """
+        return spec_for(self.MODEL_NAME).max_tokens
 
     def __init__(self):
         self._model = None
@@ -123,16 +212,34 @@ class LocalEmbedder:
                 # default; an MCP stdio server's stderr is meant for structured
                 # JSON logs (see infra/logging.py), not this library's own
                 logging.getLogger("sentence_transformers").setLevel(logging.WARNING)
-                model = SentenceTransformer(self.MODEL_NAME)
+                name = self.MODEL_NAME
+                spec = spec_for(name)
+                model = SentenceTransformer(name)
                 width = model.get_sentence_embedding_dimension()
-                if width != EMBEDDING_DIM:
-                    # Belt and braces: KNOWN_384 is a list somebody maintains
-                    # and the model is the thing that actually decides. A
-                    # mismatch caught here is a clear error; caught by the
-                    # database it is an insert failing on every write.
+                if width != spec.dim:
+                    # Belt and braces: KNOWN_MODELS is a table somebody
+                    # maintains and the model is the thing that actually
+                    # decides. A mismatch caught here is a clear error; caught
+                    # by the database it is an insert failing on every write.
                     raise ValueError(
-                        f"{self.MODEL_NAME} produces {width}-dimension "
-                        f"vectors and the schema stores {EMBEDDING_DIM}"
+                        f"{name} produces {width}-dimension vectors and "
+                        f"KNOWN_MODELS says {spec.dim}. Correct the table "
+                        f"before using it: the width decides what the store "
+                        f"can hold."
+                    )
+                window = getattr(model, "max_seq_length", None)
+                if window is not None and window != spec.max_tokens:
+                    # Not fatal, because an embedder that reads a different
+                    # window than recorded still returns correct vectors for
+                    # whatever it did read. It is loud because the chunking
+                    # derived from this number decides what is reachable, and
+                    # a wrong number there is invisible in every test.
+                    import logging
+
+                    logging.getLogger(__name__).warning(
+                        "%s reads %s word pieces, KNOWN_MODELS says %s; "
+                        "chunking is sized from the table and will be wrong",
+                        name, window, spec.max_tokens,
                     )
                 self._model = model
         return self._model
