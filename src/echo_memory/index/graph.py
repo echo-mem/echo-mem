@@ -95,6 +95,7 @@ import numpy as np
 from echo_memory.index.errors import EchoIndexError, SegmentError
 from echo_memory.index.segment import (
     ALIGN,
+    BOM,
     HEADER_BYTES,
     T_OPEN,
     Section,
@@ -122,8 +123,11 @@ GRAPH_MANIFEST_NAME: Final = "graph.json"
 SEGMENT_GLOB: Final = "graph-*.egr"
 
 # magic, version, reserved, n_nodes, n_edges, byte-order mark, padding to 64.
+#
+# `BOM` is imported rather than defined here. It was defined twice, once in
+# each format, which is two constants that can disagree about endianness while
+# every test passes - the exact failure the shared layout exists to prevent.
 _HEADER_STRUCT: Final = struct.Struct("<8sIIQQQ24x")
-_BOM: Final = 0x0102030405060708
 
 # Local indices are int32 on disk. A scope with two billion nodes is not a
 # scope, it is a tenancy design problem - the index's own scan ceiling calls
@@ -344,7 +348,7 @@ def write_graph_segment(
     write_sections(
         path,
         header=_HEADER_STRUCT.pack(
-            MAGIC, FORMAT_VERSION, 0, n_nodes, n_edges, _BOM
+            MAGIC, FORMAT_VERSION, 0, n_nodes, n_edges, BOM
         ),
         sections=graph_sections(n_nodes, n_edges),
         arrays={
@@ -454,7 +458,7 @@ class GraphSegment:
                 f"{path} is format version {version}, this build reads "
                 f"{FORMAT_VERSION}. Rebuild the segment; it is derived data."
             )
-        if bom != _BOM:
+        if bom != BOM:
             raise SegmentError(
                 f"{path} was written with a different byte order. Segments are "
                 "native-endian and machine-local by design. Rebuild it here."

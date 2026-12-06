@@ -1,26 +1,22 @@
-"""One exception type for "this index is broken, rebuild the scope".
+"""The index's exception names, which are `echo_segment`'s exceptions.
 
-Both failures a caller can get from this package mean the same thing and have
-the same remedy. A corrupt segment and a manifest that disagrees with it are
-not different problems to a caller - the index is derived data, so the answer
-to either is to rebuild it, and the answer to neither is to carry on reading.
+These used to be defined here. They moved to `echo_segment` when the segment
+format became a standalone package, and this module re-exports them rather
+than redefining them, because two classes with the same name are worse than
+one with the wrong name: `except SegmentError` then catches an exception that
+some other module never raises, and the failure looks like the error not
+happening at all.
 
-They were briefly two unrelated exception types, which meant a caller that
-wanted to catch "the index is unusable" had to name both and would silently
-miss one when a third was added. `SegmentError` stays as its own name because
-a corrupt file and an inconsistent manifest are worth telling apart in a log,
-but it is a subclass, so catching `EchoIndexError` catches everything.
+`EchoIndexError` is an alias for `StoreError`, not a subclass of it. A caller
+that writes `except EchoIndexError` is saying "this index cannot answer,
+rebuild it", and that has to keep catching segment corruption, which is the
+contract `cli/index_cmd.py` relies on.
 """
 
 from __future__ import annotations
 
+from echo_segment.errors import SegmentError, StoreError
 
-class EchoIndexError(RuntimeError):
-    """The index cannot answer. It is derived data; rebuild the scope."""
+EchoIndexError = StoreError
 
-
-class SegmentError(EchoIndexError):
-    """A segment file is unreadable, truncated, inconsistent, or not ours."""
-
-
-__all__ = ["EchoIndexError", "SegmentError"]
+__all__ = ["EchoIndexError", "SegmentError", "StoreError"]
