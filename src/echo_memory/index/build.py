@@ -36,8 +36,8 @@ from typing import Final
 
 import numpy as np
 
-from echo_memory.index.segment import T_OPEN
-from echo_memory.index.vector import Manifest, publish
+from echo_index.format import T_OPEN
+from echo_index.search import Manifest, publish
 
 GRAPH: Final = "echo_memory"
 

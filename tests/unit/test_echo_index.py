@@ -18,13 +18,13 @@ import json
 import numpy as np
 import pytest
 
-from echo_memory.index.segment import (
+from echo_index.format import (
     T_OPEN,
     Segment,
     SegmentError,
     write_segment,
 )
-from echo_memory.index.vector import (
+from echo_index.search import (
     EchoIndexError,
     Manifest,
     ScopeIndex,

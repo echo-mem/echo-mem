@@ -28,10 +28,10 @@ from pathlib import Path
 import pytest
 from hash_embedder import HashEmbedder
 
+from echo_graph.csr import ScopeGraph
+from echo_index.format import T_OPEN
 from echo_memory import erasure
-from echo_memory.index.graph import ScopeGraph
 from echo_memory.index.graph_build import build_graph_scope, delta, graph_scopes
-from echo_memory.index.segment import T_OPEN
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 from echo_memory.retrieval import authored, causality, scratchpad

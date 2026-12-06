@@ -50,7 +50,7 @@ from typing import Final
 
 import numpy as np
 
-from echo_memory.index.vector import DEFAULT_MAX_SCAN, EchoIndexError, Hit, ScopeIndex
+from echo_index.search import DEFAULT_MAX_SCAN, EchoIndexError, Hit, ScopeIndex
 
 GRAPH: Final = "echo_memory"
 

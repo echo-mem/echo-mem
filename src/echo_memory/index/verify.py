@@ -44,8 +44,8 @@ from pathlib import Path
 
 import numpy as np
 
+from echo_index.search import ScopeIndex
 from echo_memory.index.reader import scoped_search
-from echo_memory.index.vector import ScopeIndex
 from echo_memory.retrieval.query_memory import vector_candidate_sql
 
 DEFAULT_TRIALS = 50

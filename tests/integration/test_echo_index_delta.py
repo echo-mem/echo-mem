@@ -18,9 +18,9 @@ import time
 import numpy as np
 from hash_embedder import HashEmbedder
 
+from echo_index.search import ScopeIndex
 from echo_memory.index.build import build_scope
 from echo_memory.index.reader import delta_size, scoped_search
-from echo_memory.index.vector import ScopeIndex
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 from echo_memory.retrieval.query_memory import vector_candidate_sql
