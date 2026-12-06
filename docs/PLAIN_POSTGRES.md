@@ -120,11 +120,42 @@ live rows. AGE permitted that; the index does not. It is deterministic rather
 than a race, and `merge.py` has no handler because it could not previously
 happen.
 
-Decision: **supersede the older of the two by `t_valid`**, setting its
-`t_invalid` to the survivor's `t_valid`. That is what supersession already
-means everywhere else here, and refusing the merge would leave the user with
-no way forward and no obvious remedy. `merge.py` will also need the advisory
-lock that `write_episode` already takes and it currently does not.
+Decision: **supersede the older of the two by `t_valid`, setting its
+`t_invalid` to the wall-clock time of the merge.** Refusing the merge would
+leave the user with no way forward and no obvious remedy, and superseding is
+what this engine already means by retiring a claim without deleting it.
+
+The instant matters, and the obvious choice is wrong. Setting `t_invalid` to
+the survivor's `t_valid` fails twice:
+
+- **Zero-width intervals.** `t_valid` is second-granularity and ties are
+  common enough that `query_memory` carries a comment about them. When both
+  edges share a `t_valid`, that rule produces `t_invalid == t_valid`, and the
+  live clause excludes the edge at *every* instant: `t_valid <= as_of` fails
+  below it, `t_invalid > as_of` fails at and above it. The fact does not
+  retire, it becomes retroactively invisible.
+- **It rewrites answers already given.** It asserts the fact stopped being
+  true at a moment nobody decided anything, which changes what an as-of read
+  returns for a moment already recorded in `read_event.returned_fact_ids`.
+
+The merge's own timestamp says the true thing - this stopped being current
+when we merged these entities - and cannot collide with `t_valid`.
+
+Two more things this needs, neither optional:
+
+- **An advisory lock.** `write_episode` takes
+  `pg_advisory_xact_lock(hashtext('episode|' || group_id))` before writing;
+  `merge.py` takes no lock at all, and the unique index makes that
+  observable where AGE did not.
+- **A `fact_superseded` audit entry.** `merge.py` currently writes a single
+  `entity_resolved` row for the whole merge, so a fact retired this way would
+  leave no supersession in the log - the one place somebody would look for it.
+
+Attestation is unaffected, which is worth stating because it is the scary
+part: `canonical()` excludes `t_invalid` precisely so that supersession
+cannot fail verification, and `entity_resolved` is already in
+`REWRITES_A_FACT`, so the endpoint change is explained too. Nothing in the
+chain moves.
 
 ## What does not change
 
