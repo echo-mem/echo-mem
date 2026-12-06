@@ -72,6 +72,7 @@ from echo_index.format import (
 )
 from echo_segment.errors import SegmentError
 from echo_segment.errors import StoreError as EchoIndexError
+from echo_segment.layout import durable_fsync
 
 # The point at which a single scope's flat scan stops being negligible against
 # a query budget measured in milliseconds. Crossing it is not an error - the
@@ -604,14 +605,14 @@ def write_manifest_atomically(d: Path, name: str, body: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(body)
             fh.flush()
-            os.fsync(fh.fileno())
+            durable_fsync(fh.fileno())
         os.replace(tmp, d / name)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
     dir_fd = os.open(d, os.O_RDONLY)
     try:
-        os.fsync(dir_fd)
+        durable_fsync(dir_fd)
     finally:
         os.close(dir_fd)
 
