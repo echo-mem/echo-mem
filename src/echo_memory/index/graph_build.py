@@ -1,10 +1,25 @@
 """Building Echo Graph segments from Postgres.
 
-`public.graph_node` and `public.graph_edge` are the system of record and a CSR
-is a projection of them, exactly as an Echo Index segment is a projection of
-`fact_embedding`. Nothing here is the only copy of anything, which is the
-property that makes the structure safe to adopt: every failure below resolves
-to "rebuild the scope", never to "restore from backup".
+A CSR is a projection of `public.graph_node` and `public.graph_edge`, exactly
+as an Echo Index segment is a projection of `fact_embedding`. Nothing here is
+the only copy of anything, which is the property that makes the structure safe
+to adopt: every failure below resolves to "rebuild the scope", never to
+"restore from backup".
+
+Those two tables are not the system of record yet, and the difference matters
+when reading the rest of this file. Migration 0039 backfills them from AGE
+once and deliberately leaves the write path alone, so a fact written after the
+backfill is in AGE and not in them. AGE remains authoritative until the
+readers have moved one at a time, each with its own parity test, and
+`DROP EXTENSION age` is the migration after all of them.
+
+The practical consequence is upstream of everything here: a CSR built from a
+table that has stopped tracking its source is exact only for reads at or
+before its watermark, and `graph_reader` enforces that by refusing anything
+later. So the structure is correct, and on a live store it is also mostly
+unused - `fresh_as_of` is false for a current time read, and the caller falls
+back to SQL. That is the intended state for this change and not a defect, but
+it does mean a speedup measured here is not yet a speedup a customer sees.
 
 The read is one REPEATABLE READ transaction, so the nodes and the edges come
 from a single consistent snapshot. Mixing snapshots across those two queries
