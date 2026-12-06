@@ -18,6 +18,14 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11"
 dependencies = [
+    # Declared because `echo_segment` imports it directly, and that package is
+    # meant to be installable on its own. It was absent for as long as the
+    # index has existed, and nothing failed, because `sentence-transformers`
+    # pulls numpy in transitively - which works right up until somebody
+    # installs the storage layer without the embedding model, i.e. the exact
+    # case these packages exist to serve. `test_standalone_packages.py` pins
+    # it so the next direct import cannot go undeclared either.
+    "numpy>=1.26,<3",
     "psycopg[binary]>=3.2,<4",
     "psycopg-pool>=3.2,<4",
     "pgvector>=0.3,<1",
