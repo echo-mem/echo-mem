@@ -74,7 +74,7 @@ is the parity oracle: 1,868 tests already encode the behaviour being preserved.
 | B | echo-mem binds to them through an adapter | full suite green, no behaviour change |
 | C | Echo Index over `node_embedding` | entity resolution no longer uses a pgvector operator |
 | D | `graph_node` / `graph_edge` maintained on every write | Echo Graph serves a current-time read |
-| E | 54 Cypher statements become SQL | no `cypher(` left in `src/` |
+| E | 48 Cypher statements become SQL | no `cypher(` left in `src/` |
 | F | 8 `graphid` columns become `bigint` | values unchanged; attestation digests still verify |
 | G | `DROP EXTENSION age` | `graphlock.py` and `graph_gate.py` deleted; stock Postgres image |
 | H | `DROP EXTENSION vector` | embeddings stored as raw bytes; no `<#>` left |
