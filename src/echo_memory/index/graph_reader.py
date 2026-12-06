@@ -21,8 +21,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from echo_graph.csr import ScopeGraph
 from echo_memory.index import config
-from echo_memory.index.graph import ScopeGraph
 from echo_memory.infra.logging import get_logger
 
 _logger = get_logger(__name__)

@@ -62,8 +62,7 @@ from typing import Final
 
 import numpy as np
 
-from echo_memory.index.build import CONFIDENCE_WEIGHT, DEFAULT_CONFIDENCE, WATERMARK_LAG
-from echo_memory.index.graph import (
+from echo_graph.csr import (
     HINT_CODES,
     HINT_NONE,
     GraphBuildError,
@@ -71,7 +70,8 @@ from echo_memory.index.graph import (
     ScopeGraph,
     publish_graph,
 )
-from echo_memory.index.segment import T_OPEN
+from echo_index.format import T_OPEN
+from echo_memory.index.build import CONFIDENCE_WEIGHT, DEFAULT_CONFIDENCE, WATERMARK_LAG
 
 # Rows per fetch. A graph row is a handful of bigints rather than a 1.6 KB
 # vector, so this is larger than the index's batch for the same memory in

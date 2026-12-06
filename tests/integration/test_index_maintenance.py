@@ -14,10 +14,10 @@ import time
 
 from hash_embedder import HashEmbedder
 
+from echo_index.format import FILE_MODE
+from echo_index.search import ScopeIndex
 from echo_memory.index import maintain
 from echo_memory.index.build import build_scope
-from echo_memory.index.segment import FILE_MODE
-from echo_memory.index.vector import ScopeIndex
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 
@@ -251,7 +251,7 @@ def test_a_rebuild_already_underway_is_not_duplicated(
     import fcntl
     import os
 
-    from echo_memory.index.vector import scope_dir
+    from echo_index.search import scope_dir
 
     monkeypatch.setenv("ECHO_MEMORY_INDEX", "1")
     monkeypatch.setenv("ECHO_MEMORY_INDEX_ROOT", str(tmp_path))

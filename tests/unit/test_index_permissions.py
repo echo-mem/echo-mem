@@ -23,8 +23,8 @@ import stat
 import numpy as np
 import pytest
 
-from echo_memory.index.segment import DIR_MODE, FILE_MODE, T_OPEN
-from echo_memory.index.vector import collect, publish, scope_dir
+from echo_index.format import DIR_MODE, FILE_MODE, T_OPEN
+from echo_index.search import collect, publish, scope_dir
 
 DIM = 8
 GROUP = "user:ayush:shared"

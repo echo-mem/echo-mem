@@ -26,8 +26,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from echo_memory.index.errors import EchoIndexError, SegmentError
-from echo_memory.index.graph import (
+from echo_graph.csr import (
     HINT_CODES,
     HINT_NONE,
     GraphSegment,
@@ -35,8 +34,9 @@ from echo_memory.index.graph import (
     graph_sections,
     publish_graph,
 )
-from echo_memory.index.segment import T_OPEN, plan_sections
-from echo_memory.index.vector import scope_dir
+from echo_index.format import T_OPEN, plan_sections
+from echo_index.search import scope_dir
+from echo_memory.index.errors import EchoIndexError, SegmentError
 
 GROUP = "adversarial"
 
@@ -387,7 +387,7 @@ def test_a_tampered_indptr_is_refused_at_open(tmp_path):
 def test_a_graph_segment_is_not_an_index_segment(tmp_path):
     """Both live in the same scope directory. Opening one as the other would
     read a vector block as an indptr."""
-    from echo_memory.index.segment import Segment
+    from echo_index.format import Segment
 
     _graphid_graph(tmp_path)
     path = scope_dir(tmp_path, GROUP) / "graph-000001.egr"

@@ -27,18 +27,18 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from echo_index.search import (
+    DEFAULT_MAX_SCAN,
+    ScopeIndex,
+    collect,
+    scope_dir,
+)
 from echo_memory.index import config as index_config
 from echo_memory.index import maintain
 from echo_memory.index.build import build_scope, scopes
 from echo_memory.index.errors import EchoIndexError
 from echo_memory.index.graph_build import build_graph_scope
 from echo_memory.index.reader import delta_size
-from echo_memory.index.vector import (
-    DEFAULT_MAX_SCAN,
-    ScopeIndex,
-    collect,
-    scope_dir,
-)
 
 # The staleness rule lives in index/maintain.py, which is also what the write
 # path consults. Two definitions of "stale" would let `index status` report a

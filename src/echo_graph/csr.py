@@ -92,8 +92,7 @@ from typing import Final, Self
 
 import numpy as np
 
-from echo_memory.index.errors import EchoIndexError, SegmentError
-from echo_memory.index.segment import (
+from echo_index.format import (
     ALIGN,
     BOM,
     HEADER_BYTES,
@@ -104,12 +103,14 @@ from echo_memory.index.segment import (
     secure_dir,
     write_sections,
 )
-from echo_memory.index.vector import (
+from echo_index.search import (
     collect_generations,
     publish_lock,
     scope_dir,
     write_manifest_atomically,
 )
+from echo_segment.errors import SegmentError
+from echo_segment.errors import StoreError as EchoIndexError
 
 # "ECHOGR" then a format version, parallel to the index's "ECHOIX". A reader
 # that does not recognise the version refuses rather than guessing, because

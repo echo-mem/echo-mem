@@ -63,14 +63,15 @@ from typing import Final, Self
 
 import numpy as np
 
-from echo_memory.index.errors import EchoIndexError, SegmentError
-from echo_memory.index.segment import (
+from echo_index.format import (
     FILE_MODE,
     T_OPEN,
     Segment,
     secure_dir,
     write_segment,
 )
+from echo_segment.errors import SegmentError
+from echo_segment.errors import StoreError as EchoIndexError
 
 # The point at which a single scope's flat scan stops being negligible against
 # a query budget measured in milliseconds. Crossing it is not an error - the

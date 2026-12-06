@@ -24,14 +24,14 @@ from unittest import mock
 import numpy as np
 import pytest
 
-from echo_memory.index import vector as V
-from echo_memory.index.segment import (
+from echo_index import search as V
+from echo_index.format import (
     T_OPEN,
     Segment,
     SegmentError,
     write_segment,
 )
-from echo_memory.index.vector import (
+from echo_index.search import (
     EchoIndexError,
     ScopeIndex,
     collect,
@@ -405,7 +405,7 @@ def test_closing_a_segment_under_a_live_view_segfaults(tmp_path):
         f"""
         import numpy as np
         from pathlib import Path
-        from echo_memory.index.segment import T_OPEN, Segment, write_segment
+        from echo_index.format import T_OPEN, Segment, write_segment
 
         n, dim = 2000, 384
         rng = np.random.default_rng(0)

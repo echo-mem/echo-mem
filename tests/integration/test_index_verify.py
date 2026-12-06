@@ -18,9 +18,9 @@ from __future__ import annotations
 import numpy as np
 from hash_embedder import HashEmbedder
 
+from echo_index.search import ScopeIndex, publish
 from echo_memory.index import verify as index_verify
 from echo_memory.index.build import build_scope
-from echo_memory.index.vector import ScopeIndex, publish
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 

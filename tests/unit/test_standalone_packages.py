@@ -20,7 +20,7 @@ import pytest
 
 # Packages that must stand alone, in dependency order. Each may import the
 # ones before it and nothing else from this repository.
-STANDALONE = ["echo_segment"]
+STANDALONE = ["echo_segment", "echo_index", "echo_graph"]
 
 SRC = Path(__file__).resolve().parents[2] / "src"
 

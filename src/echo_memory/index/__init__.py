@@ -6,8 +6,7 @@ whole approach safe to adopt: a bug in an index here costs a rebuild, never
 data. Nothing in this package is ever the only copy of anything.
 """
 
-from echo_memory.index.errors import EchoIndexError, SegmentError
-from echo_memory.index.graph import (
+from echo_graph.csr import (
     HINT_CODES,
     HINT_NAMES,
     HINT_NONE,
@@ -16,8 +15,8 @@ from echo_memory.index.graph import (
     collect_graphs,
     publish_graph,
 )
-from echo_memory.index.segment import T_OPEN
-from echo_memory.index.vector import (
+from echo_index.format import T_OPEN
+from echo_index.search import (
     DEFAULT_MAX_SCAN,
     Hit,
     Manifest,
@@ -25,6 +24,7 @@ from echo_memory.index.vector import (
     collect,
     publish,
 )
+from echo_memory.index.errors import EchoIndexError, SegmentError
 
 __all__ = [
     "DEFAULT_MAX_SCAN",

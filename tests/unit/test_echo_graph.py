@@ -18,7 +18,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from echo_memory.index.graph import (
+from echo_graph.csr import (
     CAUSE_IS_SOURCE_CODES,
     HINT_CODES,
     HINT_NAMES,
@@ -30,8 +30,8 @@ from echo_memory.index.graph import (
     collect_graphs,
     publish_graph,
 )
-from echo_memory.index.segment import T_OPEN
-from echo_memory.index.vector import scope_dir
+from echo_index.format import T_OPEN
+from echo_index.search import scope_dir
 
 GROUP = "a-scope"
 
