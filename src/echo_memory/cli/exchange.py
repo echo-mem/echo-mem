@@ -309,9 +309,26 @@ def _promote(args, config, conn) -> int:
         print(f"error: {e}")
         return 1
 
+    # What this used to say: "<scope> is now in the list a read for this
+    # memory is given." That was false, and false at the one moment an
+    # operator is deciding whether to trust somebody else's facts.
+    #
+    # `readable_scopes` (exchange/importer.py:848) is the function that would
+    # hand an import scope to a read, and nothing outside the tests calls it.
+    # A read resolves its scopes through `infra/config.group_id`, which
+    # returns solo or shared and raises on anything else. So promotion marks
+    # the registry row and the facts stay unreachable until a reader is
+    # written that consults the list.
+    #
+    # Saying so costs an operator one moment of confusion and saves them
+    # believing a promotion did something it did not.
     print(
         f"\nPromoted {row['bundle_id']} by {row['detail']['promoted_by']}.\n"
-        f"  {row['group_id']} is now in the list a read for this memory is given."
+        f"  {row['group_id']} is marked promoted in the bundle registry.\n"
+        f"\n  It is NOT yet reachable from a query. Retrieval resolves scopes\n"
+        f"  through solo and shared only, and no shipped reader consults the\n"
+        f"  promoted list. The quarantine is lifted in the registry; the\n"
+        f"  retrieval side of this capability is not built."
     )
     return 0
 

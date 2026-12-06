@@ -10,7 +10,11 @@ import os
 import re
 import time
 
+import numpy as np
+
 from echo_memory import erasure
+from echo_memory.index import config as index_config
+from echo_memory.index import reader as index_reader
 from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import agtype_str as _agtype_str
 from echo_memory.infra.logging import get_logger, log_query_memory
@@ -411,6 +415,36 @@ def _vector_candidates(
     this already computed and then threw away - the one number in this system
     a caller can threshold on, because unlike a fusion score it means the same
     thing from one query to the next."""
+    if floor is None:
+        floor = adaptive_cosine_floor(conn, group_id)
+
+    # Echo Index first, when it is switched on and this scope has a segment.
+    #
+    # The fallback below is not an error path, it is the normal path for any
+    # scope that has not been built yet, and it has to stay exactly what it
+    # was: the whole rollout story for replacing the storage engine under a
+    # live read is that turning the flag off puts everything back.
+    if index_config.enabled():
+        hits = index_reader.scoped_search(
+            conn,
+            index_config.root(),
+            group_id,
+            np.asarray(embedding, dtype=np.float32),
+            limit,
+            now=int(time.time()),
+            as_of=as_of,
+            floor=floor,
+            only=(
+                None if only is None
+                else np.asarray([int(e) for e in only], dtype=np.int64)
+            ),
+        )
+        if hits is not None:
+            ranked = [(str(h.edge_id), h.score) for h in hits]
+            if scores is not None:
+                scores.update(dict(ranked))
+            return [edge_id for edge_id, _ in ranked]
+
     # ORDER BY the distance and NOTHING else. pgvector's HNSW index can only
     # answer `ORDER BY <distance> LIMIT n`; a second sort key makes the whole
     # clause unindexable, and the planner falls back to reading every
@@ -432,8 +466,6 @@ def _vector_candidates(
     rows = conn.execute(
         vector_candidate_sql(as_of=as_of, only=only is not None), params,
     ).fetchall()
-    if floor is None:
-        floor = adaptive_cosine_floor(conn, group_id)
     # The tiebreak, moved out of SQL. Sorting by (-score, edge_id) reproduces
     # what the old ORDER BY produced - best first, ties resolved by id - on a
     # list of at most LIST_DEPTH rows, which is free. Python's sort is stable,

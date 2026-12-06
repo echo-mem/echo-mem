@@ -512,6 +512,69 @@ def _add_project_parsers(sub) -> None:
     edit.add_argument("--session-id", required=True)
     edit.add_argument("--project", default=None, help="default: detected from cwd")
 
+    index = sub.add_parser(
+        "index",
+        help=(
+            "build, inspect and prune Echo Index segments (the per-scope "
+            "vector index; derived from Postgres and always rebuildable)"
+        ),
+    )
+    index_sub = index.add_subparsers(dest="index_command", required=True)
+
+    idx_status = index_sub.add_parser(
+        "status",
+        help="every scope: whether it has a segment, and how far it has drifted",
+    )
+    idx_status.add_argument(
+        "--root", default=None, help="index root (default: ECHO_MEMORY_INDEX_ROOT)",
+    )
+
+    idx_build = index_sub.add_parser(
+        "build", help="rebuild segments from Postgres",
+    )
+    idx_build.add_argument(
+        "scope", nargs="*", help="group ids to build (default: every scope)",
+    )
+    idx_build.add_argument(
+        "--stale",
+        action="store_true",
+        help=(
+            "build only scopes whose delta has outgrown their segment, which "
+            "makes this safe to run on a timer: over a quiet store it does "
+            "nothing"
+        ),
+    )
+    idx_build.add_argument("--root", default=None)
+
+    idx_verify = index_sub.add_parser(
+        "verify",
+        help=(
+            "does Echo Index answer what pgvector answers, on THIS store? "
+            "Run it before trusting the index with reads"
+        ),
+    )
+    idx_verify.add_argument("scope", nargs="*")
+    idx_verify.add_argument(
+        "--trials", type=int, default=50, help="queries per scope (default: 50)",
+    )
+    idx_verify.add_argument("--top-k", type=int, default=10)
+    idx_verify.add_argument("--root", default=None)
+
+    idx_prune = index_sub.add_parser(
+        "prune", help="remove superseded segment files, never the live one",
+    )
+    idx_prune.add_argument("scope", nargs="*")
+    idx_prune.add_argument(
+        "--keep",
+        type=int,
+        default=1,
+        help=(
+            "generations to retain behind the current one, for readers that "
+            "opened just before a rebuild (default: 1)"
+        ),
+    )
+    idx_prune.add_argument("--root", default=None)
+
     sub.add_parser(
         "reindex",
         help=(
@@ -1119,6 +1182,56 @@ def main(argv: list[str] | None = None) -> int:
             # went quiet.
             print(f"notice-edit skipped: {e}", file=sys.stderr)
         return 0
+
+    if args.command == "index":
+        from pathlib import Path as _Path
+
+        from echo_memory.cli import index_cmd
+        from echo_memory.index import config as index_config
+
+        root = _Path(args.root).expanduser() if args.root else index_config.root()
+
+        if args.index_command == "status":
+            conn = connect(config.database_url)
+            print(index_cmd.render_status(index_cmd.status(conn, root), root), end="")
+            return 0
+
+        if args.index_command == "build":
+            conn = connect(config.database_url)
+            failed: list[tuple[str, str]] = []
+            built = index_cmd.build(
+                conn, root, list(args.scope), only_stale=args.stale,
+                failed=failed,
+            )
+            print(index_cmd.render_build(built, failed), end="")
+            return 1 if failed else 0
+
+        if args.index_command == "verify":
+            from echo_memory.index import verify as index_verify
+
+            conn = connect(config.database_url)
+            wanted = list(args.scope) or [
+                s.group_id for s in index_cmd.status(conn, root)
+            ]
+            reports = [
+                index_verify.verify_scope(
+                    conn, root, g, trials=args.trials, k=args.top_k,
+                )
+                for g in wanted
+            ]
+            print(index_verify.render(reports, root), end="")
+            return 1 if any(r.missing_rows for r in reports) else 0
+
+        if args.index_command == "prune":
+            conn = connect(config.database_url)
+            wanted = list(args.scope) or [
+                s.group_id for s in index_cmd.status(conn, root)
+            ]
+            removed = index_cmd.prune(root, wanted, keep=args.keep)
+            for line in removed:
+                print(f"removed {line}")
+            print(f"{len(removed)} superseded segment(s) removed")
+            return 0
 
     if args.command == "reindex":
         from echo_memory.cli.reindex import reindex

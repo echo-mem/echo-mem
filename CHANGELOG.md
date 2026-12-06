@@ -7,6 +7,151 @@ and test work do not.
 Versions before 0.4.0 predate this file. Their history is in the git log and in
 the pull requests, which carry the reasoning rather than just the diff.
 
+## Unreleased
+
+**Echo Graph is wired into `trace_cause`.** The CSR had been built and
+parity-proven against every AGE reader and used by nothing. It now serves
+`causality._causal_step`, which `_walk` calls once per hop, so one swap moves
+every hop of every chain.
+
+A traversal is all-or-nothing against the structure. An edge written after the
+watermark *creates* a path rather than reordering one, so there is no delta to
+apply and a stale CSR declines rather than answering short - an absent causal
+chain reads as "nobody asserted a cause", not as a fault.
+
+`index build` now builds both structures together and never separately. A fresh
+vector segment beside a stale CSR would answer a ranking from one instant and a
+traversal from another.
+
+It also found a real defect in the author's store: two live edges whose
+endpoints are nodes in a different scope. The builder refuses such a scope
+rather than papering over it, and `index build` now reports the refusal and
+carries on with the rest, so one bad scope cannot stop a store being indexed.
+
+
+**Index files were world readable.** Every file under the index root is now
+created owner-only, and an existing directory is tightened rather than left.
+A segment is a verbatim projection of your facts, and `open()` creates at
+`0666` and defers to the umask, so an 800 KB segment landed as `-rw-r--r--`.
+CodeQL found the lock files, which carry a literal mode in the source; it
+could not see the segments, which inherit one at runtime, and the segments are
+the half holding the data.
+
+
+**`echo-memory connect` now works for Claude Desktop, which it never did.**
+
+It wrote one MCP entry shape for every client: `{type: http, url, headers}`.
+Claude Code accepts that. Claude Desktop reads it, rejects it, logs
+`Skipped invalid MCP server config entries: [echo-memory]` to
+`~/Library/Logs/Claude/main.log`, and starts with no memory at all - while the
+command printed "replaced Claude Desktop" and read as a success.
+
+A connect that reports success and leaves the agent with nothing is worse than
+one that fails, because nobody has a reason to go and read a log.
+
+Desktop now gets an `mcp-remote` stdio bridge, with the absolute node and
+npx-cli.js paths resolved here rather than left to PATH - Desktop launches
+servers without a login shell, so a node installed by fnm, nvm or Homebrew is
+not on the PATH it inherits. The token goes in `env` rather than inline in
+`args`, because an argument vector is visible to every process through `ps`.
+Cursor is unchanged.
+
+
+**Echo Index: a scoped, exact vector index, replacing a global HNSW graph that
+could not see the filter it was being asked about.**
+
+The shipped index was `USING hnsw (embedding vector_ip_ops)` with no
+`group_id` in it: one global structure answering per-scope questions. That is
+the filtered-ANN problem in its purest form, and at 0.05% selectivity it
+returned 0.633 of what a full scan returned.
+
+Echo Index stores one memory-mapped segment per scope, so the partition *is*
+the predicate and there is no filtered search to get wrong. Within a segment
+the answer is exact: `recall@k` is 1.0 as a property of the code path, not a
+number that has to be re-measured whenever a setting moves.
+
+Measured on the live store, scope of 1,082 vectors, warm cache: HNSW at
+`strict_order` 0.312 ms, at `relaxed_order` 0.290 ms, a Postgres exact scan
+0.307 ms, and the same vectors as a contiguous `float32` block 0.007 ms. The
+index was buying nothing; the 0.3 ms the three Postgres paths share is heap
+tuple deserialisation and executor overhead, paid per row.
+
+Binary quantisation and RaBitQ-style certified top-k were designed, measured
+and dropped before being built. Against 2,093 real embeddings the empirical
+estimator error is 4.3x wider than the theory predicts, a sound bound prunes
+only 52% of a 500-vector scope, and ranking by the estimate alone gives
+recall@10 of 0.740. None of it is in the format.
+
+Postgres remains the system of record. Segments are derived and rebuilt from
+it, so an index bug costs a rebuild and never data.
+
+**It is on by default, and 2.6 to 3.5x faster than the path it replaces.**
+
+It was off while it was not. The search was 0.023ms against pgvector's ~0.3ms,
+but reconciling a segment against later writes cost 1.461ms per read, so end
+to end it was a wash. Three changes, each measured:
+
+- Migration 0040 indexes the two bitemporal columns the reconciliation filters
+  on. Additions 1.164ms -> 0.078ms, suppressions 0.297ms -> 0.027ms.
+- The query vector is no longer sent to the server. It was 384 floats
+  serialised to text, twice, for a score and an ORDER BY; the caller already
+  holds the vector, so the rows are scored in numpy instead.
+- The two delta queries became one. After the index, a network round trip
+  (0.246ms on loopback) cost more than either query's execution.
+
+Measured on the author's store, identical results over 150 queries: 1,082
+facts 3.04ms -> 1.18ms, 512 facts 2.06ms -> 0.62ms, 499 facts 2.00ms ->
+0.57ms.
+
+`ECHO_MEMORY_INDEX=0` switches it off and remains a complete fallback rather
+than a degraded mode. A scope under 5,000 vectors gets its first segment from
+the write path, because "run `echo-memory index build`" is a step nobody
+takes; above that it stays an operator's decision.
+
+`echo-memory index status|build|prune` is the operational surface. `status`
+reports drift per scope rather than age, because the moment to rebuild is a
+number and not a clock interval: a scope nobody writes to never needs one
+however old its segment is. `build --stale` acts on that number, so putting
+it on a timer costs a few counting queries over a quiet store rather than a
+re-projection of everything.
+
+Measured on the author's store: all three scopes, 2,093 facts, rebuild in
+99ms for 3.1MB on disk.
+
+**Echo Graph: a scoped, memory-mapped CSR for the reads that are shaped like
+traversal rather than like lookup.**
+
+The engine already walks variable-length paths; it just does it in Python and
+hand-written SQL rather than in Cypher, one round trip per hop.
+`causality._walk` runs up to six separate queries, each re-reading the edge
+table and re-applying the bitemporal predicate over the whole scope.
+`authored.candidates` is a fixed two hops in one statement, and
+`query_memory._graph_candidates` is the same shape at depth one. All three are
+per-scope and all three start from a bounded seed set.
+
+Echo Graph is one compressed-sparse-row structure per scope, built from the
+`graph_node` and `graph_edge` tables migration 0039 added, holding dense local
+node indices, an undirected incidence list, and per-edge `t_valid`,
+`t_invalid`, `causal_hint` and confidence. A hop is a slice of an array: no
+plan, no join, no predicate the index cannot see, no round trip. The migration
+note for 0039 records the measurement this continues - `claims_of` plans as a
+sequential scan through Cypher at 3.75 ms and as an index-only scan against
+the table at 0.026 ms, 144x on the same question.
+
+Edges carry a slot at both endpoints, because around a dozen statements read
+`start_id = ANY(...) OR end_id = ANY(...)` and a structure indexed one way
+answers half of each. Direction is still stored, because callers project start
+and end and because the causal hop needs to know which end it is standing on:
+`(A)-[led_to]->(B)` and `(B)-[caused_by]->(A)` are one claim written from
+opposite ends, and the hint is in the payload so that fold happens at
+traversal time.
+
+Nothing reads through it yet. The structure and its builder are here with a
+parity suite that runs the real AGE-backed readers against the same seeded
+store; the call sites move later, one at a time, each with its own parity
+test. Postgres stays the system of record, so `erasure.erase()`,
+`inbox.drain()` and `write_episode()` keep their atomicity across both halves.
+
 ## 0.6.2
 
 **Expansion can now follow links somebody asserted, instead of shared
