@@ -74,10 +74,57 @@ is the parity oracle: 1,868 tests already encode the behaviour being preserved.
 | B | echo-mem binds to them through an adapter | full suite green, no behaviour change |
 | C | Echo Index over `node_embedding` | entity resolution no longer uses a pgvector operator |
 | D | `graph_node` / `graph_edge` maintained on every write | Echo Graph serves a current-time read |
-| E | 48 Cypher statements become SQL | no `cypher(` left in `src/` |
-| F | 8 `graphid` columns become `bigint` | values unchanged; attestation digests still verify |
+| E | 8 `graphid` columns become `bigint` | values unchanged; attestation digests still verify |
+| F | 48 Cypher statements become SQL | no `cypher(` left in `src/` |
 | G | `DROP EXTENSION age` | `graphlock.py` and `graph_gate.py` deleted; stock Postgres image |
 | H | `DROP EXTENSION vector` | embeddings stored as raw bytes; no `<#>` left |
+
+### Why the type change comes before the rewrite
+
+These two were the other way round in the first draft. The columns that point
+at a fact - `fact_embedding.edge_id`, `node_embedding.node_id`,
+`fact_attestation.edge_id` and five more - are `graphid`, while
+`graph_edge.edge_id` is `bigint`. Rewrite the readers first and every one of
+them spends a stage joining across that boundary, with a cast that the next
+stage has to take out again. Two edits per reader, and the second one is the
+kind nobody finishes.
+
+The failure is at least loud. Tested directly:
+
+```
+SELECT '844424930131969'::graphid = 844424930131969::bigint;
+ERROR:  operator does not exist: graphid = bigint
+```
+
+So a missed cast in SQL stops the query rather than quietly returning
+nothing. That is not true on the Python side, where comparing a `graphid`
+rendered as a string against an `int` is silently false for every row, and
+has already turned a targeted delete into a full one once.
+
+Changing the type first costs one migration and leaves both sides `bigint`
+before a single reader moves.
+
+### The one decision this ordering does not solve
+
+`cli/merge.py` repoints an edge's endpoints, which AGE cannot do, so it
+recreates the edge and deletes the original. On plain tables that becomes
+`UPDATE graph_edge SET start_id =, end_id =`, which is the headline of 0039:
+the id stops moving, so `fact_attestation`, `fact_evidence`,
+`fact_verification`, `causal_hint_scan` and the two id arrays stop being
+orphaned by every merge.
+
+But `graph_edge_active_uniq` is `UNIQUE (group_id, start_id, end_id,
+relation_type) WHERE t_invalid IS NULL`, and merging B into A when both hold
+a live edge of the same type to the same node C now produces two identical
+live rows. AGE permitted that; the index does not. It is deterministic rather
+than a race, and `merge.py` has no handler because it could not previously
+happen.
+
+Decision: **supersede the older of the two by `t_valid`**, setting its
+`t_invalid` to the survivor's `t_valid`. That is what supersession already
+means everywhere else here, and refusing the merge would leave the user with
+no way forward and no obvious remedy. `merge.py` will also need the advisory
+lock that `write_episode` already takes and it currently does not.
 
 ## What does not change
 
