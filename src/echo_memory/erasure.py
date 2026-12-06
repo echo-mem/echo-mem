@@ -442,12 +442,36 @@ def erase(
             ).rowcount
 
         # The content itself, last of the deletes.
+        #
+        # Twice over, because migration 0039 made a second copy of it.
+        # `graph_edge.fact` is the fact text and `graph_node.name` is the
+        # entity name, so the relational graph holds precisely what an
+        # erasure exists to remove. Nothing on the write path maintains
+        # those tables yet - 0039 backfills them once and stops - which
+        # makes them easy to forget here and is exactly why forgetting
+        # them would be expensive: a frozen copy is still a copy, and an
+        # erasure that leaves one has not happened.
+        #
+        # Edges before nodes, and bigint rather than graphid: these are
+        # plain columns in `public`, and 0039 preserves each id exactly,
+        # so `::text::bigint` is the same round trip the backfill used.
+        # Casting them to graphid instead would not error, it would match
+        # nothing, which is the failure this module warns about above for
+        # eval_judgement.
         if edges:
+            conn.execute(
+                "DELETE FROM public.graph_edge WHERE edge_id = ANY(%s::text[]::bigint[])",
+                (edges,),
+            )
             conn.execute(
                 f"""DELETE FROM {GRAPH}."FACT" WHERE id = ANY(%s::text[]::graphid[])""",
                 (edges,),
             )
         if nodes:
+            conn.execute(
+                "DELETE FROM public.graph_node WHERE node_id = ANY(%s::text[]::bigint[])",
+                (nodes,),
+            )
             conn.execute(
                 f"""DELETE FROM {GRAPH}."Node" WHERE id = ANY(%s::text[]::graphid[])""",
                 (nodes,),
