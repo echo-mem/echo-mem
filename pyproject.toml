@@ -70,7 +70,15 @@ testpaths = ["tests"]
 # that executes every line and only ever takes one side of each `if` reports
 # 100% while half the decisions are unexercised, and the decisions are where
 # the bugs in this codebase have been.
-source = ["echo_memory"]
+#
+# All four packages, not just `echo_memory`. When the storage layer moved out
+# into `echo_segment`, `echo_index` and `echo_graph`, this list did not follow
+# it, and roughly 2,100 lines - the whole vector scanner and the whole CSR -
+# stopped being measured. The suite still passed its floor, because the floor
+# is a ratio and the unmeasured code left both halves of it at once. The
+# visible symptom was the total statement count FALLING from 10,656 to 9,923
+# in a change that only added code.
+source = ["echo_memory", "echo_segment", "echo_index", "echo_graph"]
 branch = true
 
 [tool.coverage.report]
