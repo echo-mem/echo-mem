@@ -20,8 +20,6 @@ this fails naming the one you left out.
 
 from __future__ import annotations
 
-import pytest
-
 from echo_memory.infra.db import connect
 
 # AGE index -> how the relational graph answers the same lookup.
@@ -64,14 +62,16 @@ def _indexes(conn, schema: str) -> set[str]:
     }
 
 
-@pytest.fixture
-def conn(migrated_db):
-    with connect(migrated_db) as c:
-        yield c
+# Each test opens and closes its own connection rather than taking one from a
+# fixture. A connection that outlives the test races `migrated_db`'s teardown,
+# which downgrades to base: the downgrade half-applies, and every later test in
+# the session then fails inside its own migration, looking like a bug in
+# whatever happened to run next. That cost an hour to trace the first time.
 
 
-def test_every_age_index_has_a_decided_counterpart(conn) -> None:
-    age = _indexes(conn, "echo_memory")
+def test_every_age_index_has_a_decided_counterpart(migrated_db) -> None:
+    with connect(migrated_db) as conn:
+        age = _indexes(conn, "echo_memory")
     # AGE creates its own internal indexes on the label tables; only the ones
     # this project added are ours to match, and those all carry our names.
     ours = {n for n in age if n in COVERED_BY or n.endswith(("_idx", "_uniq"))}
@@ -83,8 +83,9 @@ def test_every_age_index_has_a_decided_counterpart(conn) -> None:
     )
 
 
-def test_every_counterpart_actually_exists(conn) -> None:
-    public = _indexes(conn, "public")
+def test_every_counterpart_actually_exists(migrated_db) -> None:
+    with connect(migrated_db) as conn:
+        public = _indexes(conn, "public")
     wanted = {v.removeprefix("prefix:") for v in COVERED_BY.values()}
     missing = sorted(w for w in wanted if w not in public)
     assert not missing, (
@@ -93,9 +94,10 @@ def test_every_counterpart_actually_exists(conn) -> None:
     )
 
 
-def test_the_three_0041_added_are_present(conn) -> None:
+def test_the_0041_indexes_are_present(migrated_db) -> None:
     """Named explicitly, because these are the ones the audit found missing."""
-    public = _indexes(conn, "public")
+    with connect(migrated_db) as conn:
+        public = _indexes(conn, "public")
     for name in (
         "graph_edge_tvalid_idx",
         "graph_edge_tinvalid_idx",
