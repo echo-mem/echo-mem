@@ -17,6 +17,7 @@ of sections. This module supplies the rules they all have to obey.
 
 from __future__ import annotations
 
+import fcntl
 import os
 import struct
 from collections.abc import Mapping, Sequence
@@ -48,6 +49,11 @@ T_OPEN: Final = np.iinfo(np.int64).max
 # header struct: both Echo Index and Echo Graph pack it, and a second copy of
 # the constant is a second thing that can disagree about endianness.
 BOM: Final = 0x0102030405060708
+
+# macOS only. `fsync` there does not flush the drive's write cache; the man
+# page names this fcntl as the one that does. Absent on Linux, where fsync
+# already carries the guarantee.
+_FULLFSYNC: Final = getattr(fcntl, "F_FULLFSYNC", None)
 
 # Owner only, on every file and directory this package creates.
 #
@@ -89,6 +95,39 @@ class SegmentArrays:
     @property
     def dim(self) -> int:
         return int(self.vectors.shape[1])
+
+
+def durable_fsync(fd: int) -> None:
+    """Flush this descriptor all the way to stable storage.
+
+    `os.fsync` is not that on macOS. From `fsync(2)`: the call pushes data to
+    the drive, but "Mac OS X provides the F_FULLFSYNC fcntl" for applications
+    "that require a strict ordering of writes", because fsync alone leaves the
+    data in the drive's own write cache. A database that stops at `os.fsync`
+    on Darwin has a weaker durability guarantee than the same code on Linux,
+    and nothing in the API says so.
+
+    That matters here because a segment publish is a sequence whose ORDER is
+    the correctness argument: the data file must be on disk before the
+    manifest that names it. Lose that ordering to a drive cache and a crash
+    can leave a manifest pointing at a file whose contents never arrived.
+
+    F_FULLFSYNC is not universally supported - network filesystems and some
+    external volumes return ENOTSUP or EINVAL - so a refusal falls back to
+    the plain fsync that every platform has. The fallback is a weaker promise
+    on those filesystems and that is worth knowing rather than hiding, but it
+    is still strictly better than not trying.
+    """
+    if _FULLFSYNC is not None:
+        try:
+            fcntl.fcntl(fd, _FULLFSYNC)
+            return
+        except OSError:
+            # ENOTSUP/EINVAL on filesystems that cannot honour it. Fall
+            # through rather than failing a publish over a durability
+            # upgrade the volume does not offer.
+            pass
+    os.fsync(fd)
 
 
 def secure_dir(path: Path) -> Path:
@@ -206,7 +245,7 @@ def write_sections(
                 fh.write(arrays[name].tobytes(order="C"))
             fh.truncate(total)
             fh.flush()
-            os.fsync(fh.fileno())
+            durable_fsync(fh.fileno())
         os.replace(tmp, path)
     except BaseException:
         tmp.unlink(missing_ok=True)
@@ -214,7 +253,7 @@ def write_sections(
 
     dir_fd = os.open(path.parent, os.O_RDONLY)
     try:
-        os.fsync(dir_fd)
+        durable_fsync(dir_fd)
     finally:
         os.close(dir_fd)
 
