@@ -23,6 +23,7 @@ import stat
 import numpy as np
 import pytest
 
+from echo_graph import HINT_NONE, publish_graph
 from echo_index.format import DIR_MODE, FILE_MODE, T_OPEN
 from echo_index.search import collect, publish, scope_dir
 
@@ -118,3 +119,62 @@ def test_collect_leaves_the_survivors_owner_only(tmp_path, keep):
     collect(tmp_path, GROUP, keep=keep)
     for path in scope_dir(tmp_path, GROUP).iterdir():
         assert _mode(path) == FILE_MODE, path.name
+
+
+def test_nothing_anywhere_under_the_root_is_group_or_world_readable(tmp_path):
+    """Walk the whole root, both formats, every depth.
+
+    The tests above check one scope directory with `iterdir()`, which is a
+    narrower version of the mistake that caused the original bug. That bug was
+    not "we forgot to set a mode" - it was that the thing enumerating the
+    files did not enumerate the segments. CodeQL found the lock files, because
+    those carry a literal mode, and could not see the segments, which inherit
+    the umask; the segments are the half holding the data.
+
+    So this enumerates by walking rather than by naming, under a deliberately
+    hostile umask, and covers Echo Graph as well as Echo Index - a second
+    format is a second chance for a file to be created the wrong way, and
+    `iterdir()` of one index scope would never look at it.
+    """
+    import os
+
+    old = os.umask(0o000)
+    try:
+        rng = np.random.default_rng(7)
+        publish(tmp_path, GROUP, **_scope(rng, 12))
+        publish(tmp_path, "another-scope", **_scope(rng, 5))
+
+        nodes = [10, 11, 12]
+        edges = [(100, 10, 11, None, 1, T_OPEN), (101, 11, 12, None, 2, T_OPEN)]
+        node_ids = np.asarray(sorted(nodes), dtype=np.int64)
+        local = {int(n): i for i, n in enumerate(node_ids)}
+        publish_graph(
+            tmp_path,
+            GROUP,
+            node_ids=node_ids,
+            edge_ids=np.asarray([e[0] for e in edges], dtype=np.int64),
+            src=np.asarray([local[e[1]] for e in edges], dtype=np.int32),
+            dst=np.asarray([local[e[2]] for e in edges], dtype=np.int32),
+            t_valid=np.asarray([e[4] for e in edges], dtype=np.int64),
+            t_invalid=np.asarray([e[5] for e in edges], dtype=np.int64),
+            hint=np.full(len(edges), HINT_NONE, dtype=np.int8),
+            conf=np.full(len(edges), 0.9, dtype=np.float32),
+        )
+    finally:
+        os.umask(old)
+
+    files, dirs = [], []
+    for path in tmp_path.rglob("*"):
+        (dirs if path.is_dir() else files).append(path)
+
+    leaked = [str(p.relative_to(tmp_path)) for p in files + dirs if _mode(p) & 0o077]
+    assert not leaked, (
+        f"these are readable outside the owner under umask 0: {leaked}. Every one of them "
+        "carries somebody's facts or sits beside them."
+    )
+
+    # Vacuous over an empty tree, and a publish that wrote nothing would pass.
+    suffixes = {p.suffix for p in files}
+    assert ".eix" in suffixes, f"no index segment was written: {sorted(suffixes)}"
+    assert ".egr" in suffixes, f"no graph segment was written: {sorted(suffixes)}"
+    assert len(files) >= 4, [str(p.relative_to(tmp_path)) for p in files]
