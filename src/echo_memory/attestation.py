@@ -72,7 +72,6 @@ import json
 import os
 from dataclasses import dataclass, field
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.logging import get_logger
 
 _logger = get_logger("attestation")
@@ -98,8 +97,6 @@ COVERED = (
     "agent_id",
     "project",
 )
-
-_GROUP = """(properties ->> '"group_id"'::agtype)"""
 
 #: Recorded mutations that legitimately rewrite a covered property after the
 #: write. `merge` repoints an edge at the surviving node; the causal passes set
@@ -198,13 +195,19 @@ def _value(raw):
 
 
 def _decoded(raw):
-    """One agtype property as read by `->>`, which hands back raw text.
+    """One property as raw text: from `->>` over agtype, or from a column.
 
     The counterpart to `_value`, and they must agree. `_value` decodes the
     JSON quoted form Cypher returns; this one has the decoded text already and
     only has to turn agtype's `null` into Python's. An absent property comes
-    back as SQL NULL here and as the agtype `null` through Cypher, and a digest
-    that told those apart would depend on which reader saw the fact.
+    back as SQL NULL from a column and as the agtype `null` through Cypher,
+    and a digest that told those apart would depend on which reader saw the
+    fact.
+
+    A fact whose text IS the four characters `null` therefore decodes to None
+    as well. That is arguably wrong, and fixing it would change the digest of
+    every such fact in every store, so it is pinned by
+    `test_attestation_claims_parity.py` rather than tidied away.
     """
     if raw is None or str(raw) == "null":
         return None
@@ -218,66 +221,64 @@ def claims_of(conn, group_id: str, edge_id: str) -> dict:
     another changes its meaning entirely: "billing uses Razorpay" becomes
     "billing uses Stripe" without touching a single covered property.
 
-    ## Why this reads the tables and not Cypher
+    ## This reader has moved twice, and the digest survived both
 
-    It used to ask through Cypher, and the comment then said the per-property
-    projection was "the only form that works on both a map and a scalar". That
-    was half right. `properties::text` on a map is indeed refused, but a
-    NESTED projection is not: `properties -> '"provenance"' ->> '"session_id"'`
-    reaches inside the map and returns the one value this function wants.
+    It first asked through Cypher, where `MATCH (a)-[e:FACT]->(b) WHERE
+    id(e) = $eid` leaves the pattern unbound: AGE expanded every FACT edge in
+    the graph before filtering by id, once per fact written. Measured then,
+    one fact read by id out of a growing graph:
 
-    The cost of asking through Cypher was that `MATCH (a)-[e:FACT]->(b) WHERE
-    id(e) = $eid` leaves the pattern unbound, so AGE expands every FACT edge in
-    the graph before filtering by id. On the write path, once per fact written.
-    Measured on this schema, one fact read by id out of a growing graph:
+        edges in graph    through Cypher    off AGE's tables    speedup
+                   307         0.776 ms            0.409 ms        1.9x
+                 1,807         2.339 ms            0.657 ms        3.6x
+                 5,807         6.785 ms            0.694 ms        9.8x
 
-        edges in graph    through Cypher    off the tables    speedup
-                   307         0.776 ms          0.409 ms        1.9x
-                 1,807         2.339 ms          0.657 ms        3.6x
-                 5,807         6.785 ms          0.694 ms        9.8x
+    Cypher grew linearly and the table read did not, which is the signature of
+    a sequential scan against an index scan - the same defect already fixed
+    twice in `neighbourhood._adjacent` and once in `_graph_candidates`. So it
+    moved to `echo_memory."FACT"` and `"Node"` directly. It now reads
+    `public.graph_edge` and `public.graph_node`, because AGE is going and
+    those tables are where the graph lives.
 
-    Cypher grows linearly and the table read does not, which is the signature
-    of a sequential scan against an index scan. It is the same defect already
-    fixed twice in `neighbourhood._adjacent` and once in `_graph_candidates`,
-    and migration 0024 describes the shape: "write cost rose from 29ms at
-    1,057 nodes to 129ms at 24,054... read as the corpus being large rather
-    than as a defect".
+    ## What has to be re-proved on every such move
 
-    ## Why moving it was dangerous, and what was proven first
+    This function feeds `canonical()`, which feeds the digest, so a reader
+    that returns different BYTES for the same fact reports that fact as
+    altered. The three readers do not agree raw: Cypher returns JSON-quoted
+    agtype (`'"uses"'`), `->>` over agtype returns raw text (`'uses'`), and a
+    text column has no agtype in the path at all. Across seven facts chosen to
+    break a naive decoder - embedded newline, embedded quotes, a backslash
+    path, unicode, text that looks like a JSON object, a tab, and one with no
+    causal_hint - 51 of 63 fields differed in their raw form between the first
+    two readers.
 
-    This function feeds `canonical()`, which feeds the digest. The two reads do
-    NOT return the same bytes: Cypher returns JSON quoted agtype (`'"uses"'`)
-    and `->>` returns raw text (`'uses'`). Measured across seven facts chosen
-    to break a naive decoder - embedded newline, embedded quotes, a backslash
-    path, unicode, text that looks like a JSON object, a tab, and one fact with
-    no causal_hint at all - 51 of 63 fields differed in their raw form.
+    They agree once DECODED, and that is what each move proved before landing:
+    raw text equals `json.loads(quoted)`, with `t_valid` needing an int cast
+    because neither `->>` nor `::text` hands back a number. `_value` decodes
+    the Cypher form and `_decoded` the text form, and `_decoded`'s mapping of
+    the four characters `null` to None survives the move deliberately: the
+    stored digests depend on it, so a fact whose text IS `null` decodes to
+    None on every reader.
 
-    What was proven before the change landed is that they agree once DECODED:
-    raw text equals `json.loads(quoted)` for all 63, with `t_valid` needing an
-    int cast because `->>` hands back a string. So `_value` stays for the
-    Cypher form, `_decoded` is its counterpart here, and the digest over every
-    covered property is unchanged. `tests/integration/test_attestation.py`
-    pins that with a populated store: same claims, same digests, same head,
-    clean report.
+    Two files pin it. `tests/integration/test_attestation.py` checks a
+    populated store end to end - same claims, same digests, same head, clean
+    report. `test_attestation_claims_parity.py` holds the AGE statement
+    verbatim and compares the canonical BYTES, because a test that only
+    asserts verification passes would also pass if the stored digest and the
+    recomputed one moved together.
 
-    If a future change touches either reader, that equivalence is the thing to
-    re-prove. Getting it wrong does not fail a test loudly; it reports every
-    fact in every store as altered.
+    Getting this wrong does not fail a test loudly; it reports every fact in
+    every store as altered.
     """
-    props = ", ".join(
-        f'''(e.properties ->> '"{key}"'::agtype)''' for key in COVERED
-    )
+    props = ", ".join(f"e.{key}::text" for key in COVERED)
     row = conn.execute(
-        f"""SELECT (a.properties ->> '"name"'::agtype),
-                   (b.properties ->> '"name"'::agtype),
-                   {props},
-                   ((e.properties -> '"provenance"'::agtype)
-                        ->> '"session_id"'::agtype)
-              FROM {GRAPH}."FACT" e
-              JOIN {GRAPH}."Node" a ON a.id = e.start_id
-              JOIN {GRAPH}."Node" b ON b.id = e.end_id
-             WHERE e.id = %s::graphid
-               AND {_GROUP.replace("properties", "e.properties")} = %s""",
+        f"""SELECT a.name, b.name, {props},
+                   e.provenance ->> 'session_id'
+              FROM public.graph_edge e
+              JOIN public.graph_node a ON a.node_id = e.start_id
+              JOIN public.graph_node b ON b.node_id = e.end_id
+             WHERE e.edge_id = %s::bigint
+               AND e.group_id = %s""",
         (str(edge_id), group_id),
     ).fetchone()
     if row is None:
@@ -285,9 +286,10 @@ def claims_of(conn, group_id: str, edge_id: str) -> dict:
 
     source, target = _decoded(row[0]), _decoded(row[1])
     covered = dict(zip(COVERED, (_decoded(v) for v in row[2:-1]), strict=True))
-    # t_valid is a number in the digest and a string out of ->>. Cast rather
-    # than left as text: a digest over "1762800000" is not a digest over
-    # 1762800000, and the whole point of this change is that it is.
+    # t_valid is a number in the digest and text out of `::text`. Cast rather
+    # than leave as text: a digest over "1762800000" is not a digest over
+    # 1762800000, and the point of every move this reader has made is that the
+    # digest does not move with it.
     if covered.get("t_valid") is not None:
         covered["t_valid"] = int(covered["t_valid"])
     return {
@@ -557,13 +559,13 @@ def unattested(conn, group_id: str) -> list[str]:
     report that lists thousands of them hides the ones that matter.
     """
     rows = conn.execute(
-        f"""SELECT e.id::text
-              FROM {GRAPH}."FACT" e
-             WHERE {_GROUP.replace("properties", "e.properties")} = %s
+        """SELECT e.edge_id::text
+              FROM public.graph_edge e
+             WHERE e.group_id = %s
                AND NOT EXISTS (
                    SELECT 1 FROM public.fact_attestation a
-                    WHERE a.edge_id = e.id::text::bigint)
-             ORDER BY e.id""",
+                    WHERE a.edge_id = e.edge_id)
+             ORDER BY e.edge_id""",
         (group_id,),
     ).fetchall()
     return [r[0] for r in rows]

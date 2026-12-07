@@ -45,12 +45,31 @@ def _write(conn, fact: str, source: str = "billing", target: str = "Razorpay") -
 
 def _set_property(conn, edge_id: str, key: str, value: str) -> None:
     """Edit a fact the way somebody with SQL access would: straight at the
-    table, with nothing in this package involved."""
+    tables, with nothing in this package involved.
+
+    Both copies, because during the move off AGE there are two. `claims_of`
+    reads `public.graph_edge`, which is also what every retrieval path now
+    serves from, so that is the edit a tamper has to make to change what the
+    store says. The AGE write is kept beside it because AGE is still the
+    system of record until it is dropped, and a fixture that tampered with
+    only one copy would be testing a store nobody runs.
+
+    Worth being explicit about the asymmetry this creates, because it is a
+    real property of the transition and not an artefact of the test: an edit
+    to AGE alone is invisible to attestation AND to every reader, so it
+    changes nothing anyone sees; an edit to `graph_edge` alone changes what
+    readers serve and IS caught. Nothing is served from a copy the digest does
+    not cover.
+    """
     conn.execute(
         f"""UPDATE {GRAPH}."FACT"
                SET properties = properties || ('{{"{key}": "{value}"}}')::agtype
              WHERE id = %s::graphid""",
         (edge_id,),
+    )
+    conn.execute(
+        f"UPDATE public.graph_edge SET {key} = %s WHERE edge_id = %s::bigint",
+        (value, edge_id),
     )
 
 
@@ -171,12 +190,20 @@ def test_moving_an_edge_to_another_entity_is_detected(migrated_db):
         edge_id = _write(conn, "billing uses Razorpay")
         _write(conn, "payments use Stripe", source="payments", target="Stripe")
 
+        # Both copies, for the reason in `_set_property`.
         conn.execute(
             f"""UPDATE {GRAPH}."FACT" SET end_id = (
                     SELECT id FROM {GRAPH}."Node"
                      WHERE (properties ->> '"name"'::agtype) = 'Stripe'
                        AND (properties ->> '"group_id"'::agtype) = %s)
                  WHERE id = %s::graphid""",
+            (GROUP, edge_id),
+        )
+        conn.execute(
+            """UPDATE public.graph_edge SET end_id = (
+                    SELECT node_id FROM public.graph_node
+                     WHERE name = 'Stripe' AND group_id = %s)
+                 WHERE edge_id = %s::bigint""",
             (GROUP, edge_id),
         )
 
@@ -297,6 +324,9 @@ def test_a_fact_that_vanished_with_no_erasure_is_reported(migrated_db):
     with connect(migrated_db) as conn:
         edge_id = _write(conn, "billing uses Razorpay")
         conn.execute(f'DELETE FROM {GRAPH}."FACT" WHERE id = %s::graphid', (edge_id,))
+        conn.execute(
+            "DELETE FROM public.graph_edge WHERE edge_id = %s::bigint", (edge_id,)
+        )
 
         out = attestation.report(conn, GROUP)
 
