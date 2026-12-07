@@ -49,8 +49,6 @@ from __future__ import annotations
 #: cheaper than the context it replaces.
 DEFAULT_FACTS = 40
 
-_GROUP = """(properties ->> '"group_id"'::agtype)"""
-
 
 def scratchpad(
     conn,
@@ -73,7 +71,7 @@ def scratchpad(
     Returns dicts shaped like `query_memory`'s facts, so a caller can put the
     two together without knowing which produced which.
     """
-    # A second copy of query_memory.live_clause, and the only reason it is a
+    # A second copy of query_memory.live_clause_sql, and the only reason it is a
     # copy is the parameter style: that one interpolates the instant as an
     # integer because its statements bind positionally and psycopg allows
     # positional or named in one statement but not both. This statement is

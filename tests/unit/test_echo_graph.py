@@ -199,7 +199,7 @@ def test_ids_may_arrive_as_decimal_strings(tmp_path):
 
 
 def test_live_now_matches_the_sql_which_only_tests_t_invalid(tmp_path):
-    """`live_clause(alias, None)` is `t_invalid IS NULL` and nothing else, so
+    """`live_clause_sql(alias, None)` is `t_invalid IS NULL` and nothing else, so
     a fact whose t_valid is in the future is still "live now". That is
     surprising and it is the shipped behaviour; matching it is the job."""
     _publish(tmp_path, [10, 20], [(100, 10, 20, None, 2_000_000_000, T_OPEN)])

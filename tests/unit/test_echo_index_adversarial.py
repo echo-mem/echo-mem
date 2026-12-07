@@ -180,7 +180,7 @@ def test_the_same_facts_rebuilt_in_another_row_order_answer_differently(tmp_path
 
 
 def test_as_of_at_t_open_hides_every_live_fact_the_sql_would_return(tmp_path):
-    """`live_clause` is:
+    """`live_clause_sql` is:
 
         t_valid <= as_of AND (t_invalid IS NULL OR t_invalid > as_of)
 

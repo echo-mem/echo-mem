@@ -145,17 +145,31 @@ def _validate(
 
 
 def live_clause_sql(alias: str, as_of: int | None) -> str:
-    """`live_clause`, against `graph_edge` rather than AGE's property map.
+    """Is this fact live at this instant, for one `graph_edge` alias.
 
-    Same predicate, same instant semantics, two plain `bigint` columns
-    instead of two agtype extractions. Migration 0041 indexes both, so this
+    Two plain `bigint` columns. It used to have an AGE sibling that read the
+    same two values out of a property map through `->>`, and the pair were
+    kept apart rather than merged behind a flag because passing the wrong
+    alias to either produced SQL that referenced columns the other table does
+    not have - a loud failure, which was the point. The sibling went with the
+    last reader that used it; migration 0041 indexes both columns, so this
     form is reachable by the planner where the agtype one never was.
 
-    It is a separate function rather than a flag on `live_clause` because the
-    two are not interchangeable at a call site: passing an AGE alias to this
-    one produces SQL that references columns the label table does not have,
-    which fails loudly, and that is the right outcome. A flag would make the
-    same mistake silent at the point it is easiest to make.
+    `as_of=None` asks the current-time question, which is every caller that
+    does not time travel.
+
+    The instant is interpolated as an integer rather than bound as a
+    parameter, and that needs saying because interpolating into SQL is
+    normally the wrong answer. These queries mix this clause into statements
+    whose other parameters are positional, and psycopg allows positional or
+    named in one statement but not both; threading a new positional through
+    every call site in the right order is the kind of change that goes wrong
+    quietly. `int()` is a total function onto integers, so nothing that is
+    not a number can reach the statement. The same reasoning and the same
+    coercion are in `infra/db.py` for ef_search.
+
+    `retrieval/scratchpad.py` holds the named-parameter twin, and says there
+    why it is a copy. The two predicates must agree, boundaries included.
     """
     if as_of is None:
         return f"{alias}.t_invalid IS NULL"
@@ -164,32 +178,6 @@ def live_clause_sql(alias: str, as_of: int | None) -> str:
         f"({alias}.t_valid <= {moment} "
         f"AND ({alias}.t_invalid IS NULL OR {alias}.t_invalid > {moment}))"
     )
-
-
-def live_clause(alias: str, as_of: int | None) -> str:
-    """The time predicate for one table alias.
-
-    Returns the "is it current" form when as_of is None, which is every
-    existing caller, so nothing changes shape for them.
-
-    The instant is interpolated as an integer rather than bound as a
-    parameter, and that needs saying because interpolating into SQL is
-    normally the wrong answer. These queries mix this clause into statements
-    whose other parameters are positional, and psycopg allows positional or
-    named in one statement but not both; threading a new positional through
-    every call site in the right order is the kind of change that goes wrong
-    quietly. int() is a total function onto integers, so nothing that is not
-    a number can reach the statement. The same reasoning and the same
-    coercion are in infra/db.py for ef_search.
-    """
-    if as_of is None:
-        return f"""({alias}.properties ->> '"t_invalid"'::agtype) IS NULL"""
-    moment = int(as_of)
-    return f"""(
-        ({alias}.properties ->> '"t_valid"'::agtype)::bigint <= {moment}
-        AND (({alias}.properties ->> '"t_invalid"'::agtype) IS NULL
-             OR ({alias}.properties ->> '"t_invalid"'::agtype)::bigint > {moment})
-    )"""
 
 
 def _mmr_select(conn, group_id: str, ranked_ids: list[str], top_k: int) -> list[str]:
