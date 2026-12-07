@@ -17,6 +17,7 @@ from __future__ import annotations
 import pytest
 from fake_embedder import REFERENCE, VectorEmbedder
 
+from echo_memory.graph import mirror
 from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.neighbourhood import _endpoints
@@ -98,12 +99,17 @@ def test_an_alias_still_resolves(migrated_db):
     as stay inside the scope."""
     with connect(migrated_db) as conn:
         _seed(conn)
-        conn.execute(
+        rows = conn.execute(
             f"""SELECT * FROM cypher('{GRAPH}', $$
                 MATCH (n:Node) WHERE n.name = 'dugout-be'
                 SET n.aliases = ['dugout backend'] RETURN id(n)
             $$) AS (i agtype)"""
         ).fetchall()
+        # Entity resolution reads `graph_node.aliases`, so a raw Cypher write
+        # has to be reconciled to be visible - which is what every real
+        # writer does. Without this the test asserts against a store half the
+        # engine cannot see.
+        mirror.reconcile(conn, GROUP, nodes=[str(r[0]) for r in rows])
 
         assert _exact_match(conn, GROUP, "Dugout Backend")[1] == "dugout-be"
         assert _exact_match(conn, "user:someone-else:shared", "dugout backend") is None
@@ -113,7 +119,7 @@ def test_endpoints_returns_both_entities_in_the_caller_s_order(migrated_db):
     with connect(migrated_db) as conn:
         edge_id = _seed(conn)
 
-        found = _endpoints(conn, [edge_id])
+        found = _endpoints(conn, GROUP, [edge_id])
 
     assert len(found) == 1
     assert found[0]["fact"] == FACT
@@ -124,7 +130,7 @@ def test_endpoints_ignores_an_edge_id_that_does_not_exist(migrated_db):
     with connect(migrated_db) as conn:
         _seed(conn)
 
-        assert _endpoints(conn, ["999999999999"]) == []
+        assert _endpoints(conn, GROUP, ["999999999999"]) == []
 
 
 # ------------------------------------------------------------ the plan

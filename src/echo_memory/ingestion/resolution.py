@@ -14,12 +14,9 @@ node-creation step. A later call mentioning either name will still resolve
 correctly against whichever node was created first. Documented, not silently
 dropped; see MATHS.local.md's open questions."""
 
-import json
 import os
 import re
 from dataclasses import dataclass, field
-
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 
 # Measured against the real embedder (all-MiniLM-L6-v2), not guessed: a true
 # duplicate ("AGE" vs "Apache AGE") scored 0.497, well below the 0.75 this
@@ -163,8 +160,12 @@ class ResolutionOutcome:
 
 # The properties expressions below have to match migration 0016's index
 # definition character for character, or Postgres will not use it.
-_GROUP = """(properties ->> '"group_id"'::agtype)"""
-_NAME = """(properties ->> '"name"'::agtype)"""
+# Plain columns on the relational graph. `graph_node_name_uniq` is
+# (group_id, lower(name)) so the exact lookup below is an index hit, and
+# `graph_node_aliases_idx` is a GIN over the real text[] - the alias scan
+# that this module's docstring calls a scan is now an index lookup too.
+_GROUP = "group_id"
+_NAME = "name"
 
 
 def _exact_match(conn, group_id: str, name: str) -> tuple[str, str] | None:
@@ -187,23 +188,20 @@ def _exact_match(conn, group_id: str, name: str) -> tuple[str, str] | None:
     write cost should not depend on how much everybody else has written.
     """
     row = conn.execute(
-        f"""SELECT id::text, {_NAME}
-            FROM {GRAPH}."Node"
+        f"""SELECT node_id::text, {_NAME}
+            FROM public.graph_node
             WHERE {_GROUP} = %s AND lower({_NAME}) = lower(%s)
             LIMIT 1""",
         (group_id, name),
     ).fetchone()
     if row is None:
         row = conn.execute(
-            f"""SELECT id::text, {_NAME}
-                FROM {GRAPH}."Node"
+            f"""SELECT node_id::text, {_NAME}
+                FROM public.graph_node
                 WHERE {_GROUP} = %s
                   AND EXISTS (
-                      SELECT 1
-                      FROM jsonb_array_elements_text(
-                          COALESCE((properties ->> '"aliases"'::agtype)::jsonb, '[]'::jsonb)
-                      ) AS alias
-                      WHERE lower(alias) = lower(%s)
+                      SELECT 1 FROM unnest(aliases) AS alias
+                       WHERE lower(alias) = lower(%s)
                   )
                 LIMIT 1""",
             (group_id, name),
@@ -235,14 +233,16 @@ def _fuzzy_candidates(conn, group_id: str, embedding: list[float], limit: int = 
     similarity_by_id = {node_id: float(similarity) for node_id, similarity in rows}
 
     name_rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            UNWIND $ids AS nid
-            MATCH (n:Node) WHERE id(n) = nid
-            RETURN id(n), n.name
-        $$, %s) AS (node_id agtype, name agtype)""",
-        (json.dumps({"ids": [int(nid) for nid in node_ids]}),),
+        """SELECT node_id::text, name
+             FROM public.graph_node
+            WHERE group_id = %s
+              AND node_id = ANY(%s::text[]::bigint[])""",
+        (group_id, [str(nid) for nid in node_ids]),
     ).fetchall()
-    name_by_id = {str(node_id): str(name).strip('"') for node_id, name in name_rows}
+    # No `.strip('"')`. That was unwrapping the quotes agtype puts round a
+    # string; `name` is a text column and psycopg hands it back as-is, so
+    # stripping would eat a quote somebody legitimately put in an entity name.
+    name_by_id = {str(node_id): name for node_id, name in name_rows}
 
     return [
         Candidate(node_id=nid, name=name_by_id.get(nid, "?"), similarity=similarity_by_id[nid])
@@ -263,16 +263,17 @@ def _node_identity(conn, group_id: str, node_id: str) -> tuple[str, list[str]] |
     except (TypeError, ValueError):
         return None
     row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node) WHERE id(n) = $nid AND n.group_id = $gid
-            RETURN n.name, n.aliases
-        $$, %s) AS (name agtype, aliases agtype)""",
-        (json.dumps({"nid": wanted, "gid": group_id}),),
+        """SELECT name, aliases
+             FROM public.graph_node
+            WHERE node_id = %s AND group_id = %s""",
+        (wanted, group_id),
     ).fetchone()
     if row is None:
         return None
-    aliases = json.loads(str(row[1])) if row[1] is not None else []
-    return str(row[0]).strip('"'), [str(a) for a in aliases or []]
+    # `aliases` is a real text[], so there is no JSON to parse and no quotes
+    # to strip. Both of those existed only because AGE stored the list inside
+    # an agtype property map.
+    return row[0], [str(a) for a in (row[1] or [])]
 
 
 def _node_in_group(conn, group_id: str, node_id: str) -> bool:

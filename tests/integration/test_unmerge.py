@@ -22,6 +22,7 @@ import pytest
 from fake_embedder import REFERENCE, VectorEmbedder
 
 from echo_memory.cli.unmerge import UnmergeError, foreign_aliases, unmerge
+from echo_memory.graph import mirror
 from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.resolution import _exact_match
@@ -61,7 +62,13 @@ def _node(conn, group, name, fact):
 
 
 def _absorb(conn, node_id, alias):
-    """What a confirmed resolved_to does to the node it points at."""
+    """What a confirmed resolved_to does to the node it points at.
+
+    The reconcile is part of what it does, not scaffolding round it. Entity
+    resolution reads `graph_node.aliases` now, so a helper that writes the
+    alias into AGE alone builds a store the engine cannot see - and would
+    assert that unmerge fixed something the reader never read.
+    """
     conn.execute(
         f"""SELECT * FROM cypher('{GRAPH}', $$
             MATCH (n:Node) WHERE id(n) = $nid
@@ -69,6 +76,7 @@ def _absorb(conn, node_id, alias):
         $$, %s) AS (i agtype)""",
         (json.dumps({"nid": int(node_id), "aliases": [alias]}),),
     ).fetchall()
+    mirror.reconcile(conn, GROUP, nodes=[str(node_id)])
 
 
 def _merged_store(conn):
@@ -113,6 +121,11 @@ def test_unmerging_stops_the_alias_resolving_onto_the_wrong_node(migrated_db):
             $$, %s) AS (i agtype)""",
             (json.dumps({"nid": int(billing)}),),
         ).fetchall()
+        # The rename has to reach the mirror, because that is where
+        # `_exact_match` looks. Left unreconciled the node keeps its old name
+        # there, the name match wins, and the alias landmine this test exists
+        # to expose stays masked - the test would pass for the wrong reason.
+        mirror.reconcile(conn, GROUP, nodes=[str(billing)])
 
         before = _exact_match(conn, GROUP, BILLING)
         assert before is not None and before[0] == table, "the merge was not reproduced"
