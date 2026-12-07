@@ -52,7 +52,6 @@ from __future__ import annotations
 
 import time
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.logging import get_logger
 from echo_memory.retrieval import envelope as context_envelope
 from echo_memory.retrieval.fusion import K as RRF_K
@@ -104,9 +103,9 @@ def _verify_scope(conn, edge_ids: list[str], allowed: list[str]) -> None:
     if not edge_ids:
         return
     rows = conn.execute(
-        f"""SELECT e.id::text, (e.properties ->> '"group_id"'::agtype)
-              FROM {GRAPH}."FACT" e
-             WHERE e.id = ANY(SELECT unnest(%s::text[])::graphid)""",
+        """SELECT e.edge_id::text, e.group_id
+              FROM public.graph_edge e
+             WHERE e.edge_id = ANY(%s::text[]::bigint[])""",
         ([str(i) for i in edge_ids],),
     ).fetchall()
     permitted = set(allowed)

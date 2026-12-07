@@ -15,8 +15,6 @@ import numpy as np
 from echo_memory import erasure
 from echo_memory.index import config as index_config
 from echo_memory.index import reader as index_reader
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
-from echo_memory.infra.db import agtype_str as _agtype_str
 from echo_memory.infra.logging import get_logger, log_query_memory
 from echo_memory.retrieval import authored, bm25, salience
 from echo_memory.retrieval.fusion import LIST_DEPTH, reciprocal_rank_fusion
@@ -558,24 +556,24 @@ def _graph_candidates(
     # still refuse to RETURN the foreign edge, so this was never a leak - but
     # "cannot return it" is a weaker guarantee than "never walks there", and
     # the cost of the stronger one is one indexed predicate.
-    live_n2 = live_clause("n2", as_of)
+    live_n2 = live_clause_sql("n2", as_of)
     rows = conn.execute(
         f"""WITH seeds AS (
-                SELECT e.id AS seed, e.start_id, e.end_id
-                FROM {GRAPH}."FACT" e
-                WHERE e.id = ANY(SELECT unnest(%s::text[])::graphid)
-                  AND (e.properties ->> '"group_id"'::agtype) = %s
+                SELECT e.edge_id AS seed, e.start_id, e.end_id
+                FROM public.graph_edge e
+                WHERE e.edge_id = ANY(%s::text[]::bigint[])
+                  AND e.group_id = %s
             ),
             ends AS (
                 SELECT seed, start_id AS node FROM seeds
                 UNION ALL
                 SELECT seed, end_id AS node FROM seeds
             )
-            SELECT ends.seed::text, n2.id::text
+            SELECT ends.seed::text, n2.edge_id::text
             FROM ends
-            JOIN {GRAPH}."FACT" n2
+            JOIN public.graph_edge n2
               ON (n2.start_id = ends.node OR n2.end_id = ends.node)
-            WHERE (n2.properties ->> '"group_id"'::agtype) = %s
+            WHERE n2.group_id = %s
               AND {live_n2}""",
         ([str(i) for i in seed_edge_ids], group_id, group_id),
     ).fetchall()
@@ -770,12 +768,12 @@ def needs_expansion(conn, group_id: str, query: str) -> bool:
     if len(words) < 2:
         return False
     rows = conn.execute(
-        f"""SELECT n.id
-              FROM {GRAPH}."Node" n
-             WHERE (n.properties ->> '"group_id"'::agtype) = %s
+        """SELECT n.node_id
+              FROM public.graph_node n
+             WHERE n.group_id = %s
                AND EXISTS (
                    SELECT 1 FROM unnest(%s::text[]) AS w
-                    WHERE position(w IN lower(n.properties ->> '"name"'::agtype)) > 0
+                    WHERE position(w IN lower(n.name)) > 0
                )
              LIMIT 8""",
         (group_id, words),
@@ -784,10 +782,10 @@ def needs_expansion(conn, group_id: str, query: str) -> bool:
         return False
     node_ids = [str(r[0]) for r in rows]
     (connected,) = conn.execute(
-        f"""SELECT count(*)
-              FROM {GRAPH}."FACT" e
-             WHERE (e.properties ->> '"group_id"'::agtype) = %s
-               AND (e.properties ->> '"t_invalid"'::agtype) IS NULL
+        """SELECT count(*)
+              FROM public.graph_edge e
+             WHERE e.group_id = %s
+               AND e.t_invalid IS NULL
                AND e.start_id::text = ANY(%s)
                AND e.end_id::text = ANY(%s)""",
         (group_id, node_ids, node_ids),
@@ -835,10 +833,10 @@ def _about_edge_ids(
     per_name: list[list[str]] = []
     for name in about:
         rows = conn.execute(
-            f"""SELECT n.id::text
-                  FROM {GRAPH}."Node" n
-                 WHERE (n.properties ->> '"group_id"'::agtype) = %s
-                   AND lower(n.properties ->> '"name"'::agtype) = lower(%s)""",
+            """SELECT n.node_id::text
+                  FROM public.graph_node n
+                 WHERE n.group_id = %s
+                   AND lower(n.name) = lower(%s)""",
             (group_id, name),
         ).fetchall()
         ids = [str(r[0]) for r in rows]
@@ -849,12 +847,12 @@ def _about_edge_ids(
             return []
         per_name.append(ids)
 
-    live = live_clause("e", as_of)
+    live = live_clause_sql("e", as_of)
     if len(per_name) == 1:
         rows = conn.execute(
-            f"""SELECT e.id::text
-                  FROM {GRAPH}."FACT" e
-                 WHERE (e.properties ->> '"group_id"'::agtype) = %s
+            f"""SELECT e.edge_id::text
+                  FROM public.graph_edge e
+                 WHERE e.group_id = %s
                    AND {live}
                    AND (e.start_id::text = ANY(%s) OR e.end_id::text = ANY(%s))""",
             (group_id, per_name[0], per_name[0]),
@@ -862,9 +860,9 @@ def _about_edge_ids(
     else:
         first, second = per_name[0], per_name[1]
         rows = conn.execute(
-            f"""SELECT e.id::text
-                  FROM {GRAPH}."FACT" e
-                 WHERE (e.properties ->> '"group_id"'::agtype) = %s
+            f"""SELECT e.edge_id::text
+                  FROM public.graph_edge e
+                 WHERE e.group_id = %s
                    AND {live}
                    AND ((e.start_id::text = ANY(%s) AND e.end_id::text = ANY(%s))
                      OR (e.start_id::text = ANY(%s) AND e.end_id::text = ANY(%s)))""",
@@ -907,18 +905,17 @@ def _lexical_any_candidates(
             for edge_id, _ in bm25.candidates(conn, group_id, terms, limit, only=only)
         ]
     tsquery, params = _any_term_tsquery(terms)
-    live_sql = live_clause("f", as_of)
-    only_sql = "" if only is None else "AND f.id::text = ANY(%s)"
+    live_sql = live_clause_sql("f", as_of)
+    only_sql = "" if only is None else "AND f.edge_id::text = ANY(%s)"
     tail: list = [] if only is None else [[str(e) for e in only]]
     rows = conn.execute(
         f"""
-        SELECT f.id::text,
-               ts_rank(to_tsvector('english', f.properties ->> '"fact"'::agtype),
-                        {tsquery}) AS score
-        FROM {GRAPH}."FACT" f
-        WHERE (f.properties ->> '"group_id"'::agtype) = %s
+        SELECT f.edge_id::text,
+               ts_rank(to_tsvector('english', f.fact), {tsquery}) AS score
+        FROM public.graph_edge f
+        WHERE f.group_id = %s
           AND {live_sql}
-          AND to_tsvector('english', f.properties ->> '"fact"'::agtype) @@ {tsquery}
+          AND to_tsvector('english', f.fact) @@ {tsquery}
           {only_sql}
         -- Tie broken by id, arbitrary but fixed. ts_rank has no IDF and no
         -- length normalisation, so scores collapse onto a few values and
@@ -931,7 +928,7 @@ def _lexical_any_candidates(
         -- traversal channel and the audit log had it too - and the same fix:
         -- not a better order, just a stated one, so a rerun scores the thing
         -- it scored last time.
-        ORDER BY score DESC, f.id
+        ORDER BY score DESC, f.edge_id
         LIMIT %s
         """,
         (*params, group_id, *params, *tail, limit),
@@ -950,26 +947,18 @@ def _digest_candidates(
     t_valid is second-granularity, so two facts written within the same
     second tie on it; id(e) DESC breaks the tie deterministically by
     creation order (AGE assigns ids monotonically per label)."""
-    # Cypher rather than SQL, so the clause is written out here instead of
-    # coming from live_clause. Parameterised, because Cypher takes its
-    # arguments as a JSON object and there is no positional collision to
-    # avoid.
-    live = (
-        "e.t_invalid IS NULL" if as_of is None
-        else "e.t_valid <= $as_of AND (e.t_invalid IS NULL OR e.t_invalid > $as_of)"
-    )
-    params = {"gid": group_id, "limit": limit}
-    if as_of is not None:
-        params["as_of"] = int(as_of)
+    # `graph_edge_live_idx` is (group_id, t_valid DESC) WHERE t_invalid IS
+    # NULL, which is this query's ORDER BY and its predicate, so the current
+    # case is an index scan that stops at LIMIT rather than a sort.
+    live = live_clause_sql("e", as_of)
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT {{group_id: $gid}}]->()
-            WHERE {live}
-            RETURN id(e)
-            ORDER BY e.t_valid DESC, id(e) DESC
-            LIMIT $limit
-        $$, %s) AS (edge_id agtype)""",
-        (json.dumps(params),),
+        f"""SELECT e.edge_id::text
+              FROM public.graph_edge e
+             WHERE e.group_id = %s
+               AND {live}
+             ORDER BY e.t_valid DESC, e.edge_id DESC
+             LIMIT %s""",
+        (group_id, limit),
     ).fetchall()
     return [str(edge_id) for (edge_id,) in rows]
 
@@ -989,22 +978,22 @@ def _fetch_facts(conn, edge_ids: list[str]) -> dict[str, dict]:
     if not edge_ids:
         return {}
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            UNWIND $ids AS eid
-            MATCH ()-[e:FACT]->() WHERE id(e) = eid
-            RETURN id(e), e.fact, e.confidence, e.causal_hint, e.provenance,
-                   e.agent_id, e.project
-        $$, %s) AS (edge_id agtype, fact agtype, confidence agtype,
-                     causal_hint agtype, provenance agtype, agent_id agtype,
-                     project agtype)""",
-        (json.dumps({"ids": [int(i) for i in edge_ids]}),),
+        """SELECT e.edge_id::text, e.fact, e.confidence, e.causal_hint,
+                  e.provenance, e.agent_id, e.project
+             FROM public.graph_edge e
+            WHERE e.edge_id = ANY(%s::text[]::bigint[])""",
+        ([str(i) for i in edge_ids],),
     ).fetchall()
+    # No `_agtype_str` here any more. These are text and jsonb columns, so
+    # psycopg hands back str and dict directly; the decoder existed only to
+    # strip the quotes agtype wraps a string in, and 0039 notes it had already
+    # drifted into four copies.
     return {
         str(edge_id): {
             "fact_id": str(edge_id),
-            "fact": _agtype_str(fact),
-            "confidence": _agtype_str(confidence),
-            "causal_hint": _agtype_str(causal_hint),
+            "fact": fact,
+            "confidence": confidence,
+            "causal_hint": causal_hint,
             "provenance": _provenance(provenance, agent_id, project),
         }
         for edge_id, fact, confidence, causal_hint, provenance, agent_id, project in rows
@@ -1015,11 +1004,22 @@ def _provenance(raw, agent_id, project) -> dict | None:
     """Attribution belongs inside `provenance` rather than beside it: session and
     episode already live there, and a caller asking "where did this come from?"
     should find every part of the answer in one place."""
-    out = json.loads(str(raw)) if raw is not None else {}
+    # `graph_edge.provenance` is jsonb, so psycopg has already decoded it to a
+    # dict. The old form was `json.loads(str(raw))`, which was right for an
+    # agtype string and raises on a dict - the same decode appears in three
+    # other modules and each will need this when it moves.
+    if raw is None:
+        out: dict = {}
+    elif isinstance(raw, dict):
+        out = dict(raw)
+    elif isinstance(raw, str):
+        out = json.loads(raw)
+    else:
+        out = json.loads(str(raw))
     if not isinstance(out, dict):
         out = {"episode": out}
-    out["agent_id"] = _agtype_str(agent_id)
-    out["project"] = _agtype_str(project)
+    out["agent_id"] = agent_id
+    out["project"] = project
     return out
 
 
