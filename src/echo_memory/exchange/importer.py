@@ -54,6 +54,7 @@ from datetime import UTC, datetime
 
 from echo_memory.exchange import bundle as bundle_format
 from echo_memory.exchange import sign as signing
+from echo_memory.graph import mirror
 from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.logging import get_logger
 from echo_memory.ingestion.write_episode import (
@@ -640,6 +641,14 @@ def import_bundle(
                 fact.get("t_valid"),
             )
             written.append(edge_id)
+
+    # `write_episode` reconciled each of these when it created them, and
+    # `_set_origin` then rewrote `provenance` in AGE only. Without this the
+    # mirror keeps the provenance the fact was created with, so an imported
+    # fact would claim local origin on one side and foreign origin on the
+    # other - and provenance is what an export reads to decide what may leave.
+    if written:
+        mirror.reconcile(conn, group_id, edges=written)
 
     summary = {
         "bundle_id": manifest.bundle_id,
