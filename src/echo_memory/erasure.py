@@ -54,6 +54,22 @@ KEY_ENV = "ECHO_MEMORY_ERASURE_KEY"
 # description is gone, which is the true statement.
 REDACTED = "[redacted by erasure]"
 
+# These still read AGE, on purpose, while AGE is still the system of record.
+#
+# Every other reader in this engine has moved to `graph_node`/`graph_edge`,
+# and this one is the exception rather than an oversight. Those tables are a
+# DERIVED copy: `mirror.reconcile` keeps them in step on every write path,
+# but a derived structure can lag, and the failure mode of a lagging reader
+# differs by caller. A retrieval that misses a fact returns a shorter answer.
+# An erasure that misses a fact leaves it in the store and reports success.
+#
+# So the asymmetry is deliberate: find what to erase from the authoritative
+# half, delete from both. `erase()` already deletes from `graph_edge` and
+# `graph_node` as well, and `vacuum()` reclaims both.
+#
+# These move when AGE stops being the system of record, in the same change
+# that drops the extension - at which point there is no safer half to prefer
+# and the choice disappears.
 _GROUP = """(properties ->> '"group_id"'::agtype)"""
 _NAME = """(properties ->> '"name"'::agtype)"""
 _RELATION = """(properties ->> '"relation_type"'::agtype)"""
