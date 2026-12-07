@@ -71,7 +71,7 @@ def reindex(conn, group_ids: list[str], embedder, progress=None) -> dict:
         )
         for (edge_id, _, _, _), vector in zip(chunk, vectors, strict=True):
             conn.execute(
-                "UPDATE public.fact_embedding SET embedding = %s WHERE edge_id = %s::graphid",
+                "UPDATE public.fact_embedding SET embedding = %s WHERE edge_id = %s::bigint",
                 (vector, edge_id),
             )
             updated += 1

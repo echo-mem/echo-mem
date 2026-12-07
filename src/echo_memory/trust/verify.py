@@ -97,7 +97,7 @@ def record(conn, group_id: str, edge_id: str, state: str, *,
         """INSERT INTO public.fact_verification
                (edge_id, group_id, state, verifier_kind, verifier_id, method,
                 policy_id, evidence_ids, scope, expires_at, detail)
-           VALUES (%s::graphid, %s, %s, %s, %s, %s, %s, %s, %s::jsonb,
+           VALUES (%s::bigint, %s, %s, %s, %s, %s, %s, %s, %s::jsonb,
                    %s::timestamptz, %s)
            RETURNING id""",
         (edge_id, group_id, state, verifier_kind, verifier_id, method,
@@ -145,7 +145,7 @@ def states_of(conn, group_id: str, edge_ids: Sequence[str], *,
                    AND expires_at <= coalesce(%s::timestamptz, now())) AS lapsed
              FROM public.fact_verification
             WHERE group_id = %s
-              AND edge_id = ANY(%s::text[]::graphid[])
+              AND edge_id = ANY(%s::text[]::bigint[])
             ORDER BY edge_id, id DESC""",
         (states.VERIFIED, now, group_id, list(edge_ids)),
     ).fetchall()

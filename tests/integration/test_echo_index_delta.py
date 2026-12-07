@@ -44,7 +44,7 @@ def _live_ids(conn) -> set[int]:
         int(r[0]) for r in conn.execute(
             """SELECT fe.edge_id::text::bigint
                  FROM public.fact_embedding fe
-                 JOIN echo_memory."FACT" f ON f.id = fe.edge_id
+                 JOIN echo_memory."FACT" f ON f.id = fe.edge_id::text::graphid
                 WHERE fe.group_id = %s
                   AND (f.properties ->> '"t_invalid"'::agtype) IS NULL""",
             (GROUP,),

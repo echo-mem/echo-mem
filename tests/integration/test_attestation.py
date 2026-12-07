@@ -66,7 +66,7 @@ def test_a_written_fact_is_attested_without_being_asked(migrated_db):
 
         row = conn.execute(
             "SELECT seq, prev_digest, digest FROM public.fact_attestation "
-            "WHERE edge_id = %s::graphid",
+            "WHERE edge_id = %s::bigint",
             (edge_id,),
         ).fetchone()
 
@@ -258,7 +258,7 @@ def test_a_recorded_mutation_is_labelled_rather_than_called_tampering(migrated_d
                    (group_id, session_id, writer_version, mutation_type,
                     affected_edge_ids, summary)
                VALUES (%s, 's1', '0.0.0', 'entity_resolved',
-                       %s::text[]::graphid[], 'agent_id corrected by hand')""",
+                       %s::text[]::bigint[], 'agent_id corrected by hand')""",
             (GROUP, [edge_id]),
         )
 

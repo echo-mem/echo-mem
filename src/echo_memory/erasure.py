@@ -304,11 +304,11 @@ def erase(
     with conn.transaction():
         if edges:
             conn.execute(
-                "DELETE FROM public.fact_embedding WHERE edge_id = ANY(%s::text[]::graphid[])",
+                "DELETE FROM public.fact_embedding WHERE edge_id = ANY(%s::text[]::bigint[])",
                 (edges,),
             )
             conn.execute(
-                "DELETE FROM public.causal_hint_scan WHERE edge_id = ANY(%s::text[]::graphid[])",
+                "DELETE FROM public.causal_hint_scan WHERE edge_id = ANY(%s::text[]::bigint[])",
                 (edges,),
             )
             # eval_judgement.edge_id is text, not graphid. The id columns are
@@ -327,7 +327,7 @@ def erase(
             # would take away somebody else's provenance.
             conn.execute(
                 "DELETE FROM public.fact_evidence "
-                "WHERE edge_id = ANY(%s::text[]::graphid[])",
+                "WHERE edge_id = ANY(%s::text[]::bigint[])",
                 (edges,),
             )
             conn.execute(
@@ -352,7 +352,7 @@ def erase(
             conn.execute(
                 """UPDATE public.fact_verification
                        SET method = 'redacted', detail = NULL, scope = NULL
-                     WHERE edge_id = ANY(%s::text[]::graphid[])""",
+                     WHERE edge_id = ANY(%s::text[]::bigint[])""",
                 (edges,),
             )
 
@@ -409,14 +409,14 @@ def erase(
                            summary = %s,
                            affected_edge_ids = COALESCE((
                                SELECT array_agg(x) FROM unnest(affected_edge_ids) x
-                                WHERE NOT x::text = ANY(%s)), '{}'::graphid[])
-                     WHERE affected_edge_ids && %s::text[]::graphid[]""",
+                                WHERE NOT x::text = ANY(%s)), '{}'::bigint[])
+                     WHERE affected_edge_ids && %s::text[]::bigint[]""",
                 (REDACTED, edges, edges),
             ).rowcount
 
         if nodes:
             conn.execute(
-                "DELETE FROM public.node_embedding WHERE node_id = ANY(%s::text[]::graphid[])",
+                "DELETE FROM public.node_embedding WHERE node_id = ANY(%s::text[]::bigint[])",
                 (nodes,),
             )
             # The note is free text an agent wrote and may quote a fact, so it
@@ -437,7 +437,7 @@ def erase(
                            after_fact = NULL,
                            resolution_detail = NULL,
                            summary = %s
-                     WHERE affected_node_id = ANY(%s::text[]::graphid[])""",
+                     WHERE affected_node_id = ANY(%s::text[]::bigint[])""",
                 (REDACTED, nodes),
             ).rowcount
 

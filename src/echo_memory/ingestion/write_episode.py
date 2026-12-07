@@ -268,7 +268,7 @@ def _create_node(conn, group_id: str, name: str, type_: str, embedder) -> str:
     node_id = str(row[0])
     embedding = embedder.embed(name)
     conn.execute(
-        "INSERT INTO public.node_embedding (node_id, group_id, embedding) VALUES (%s::graphid, %s, %s)",
+        "INSERT INTO public.node_embedding (node_id, group_id, embedding) VALUES (%s::bigint, %s, %s)",
         (node_id, group_id, embedding),
     )
     return node_id
@@ -488,7 +488,7 @@ def _create_edge(
         embedding_text(fact.get("source", ""), fact.get("target", ""), fact["fact"])
     )
     conn.execute(
-        "INSERT INTO public.fact_embedding (edge_id, group_id, embedding) VALUES (%s::graphid, %s, %s)",
+        "INSERT INTO public.fact_embedding (edge_id, group_id, embedding) VALUES (%s::bigint, %s, %s)",
         (edge_id, group_id, embedding),
     )
     # Chain this fact's claims into the scope's attestation, so that nothing

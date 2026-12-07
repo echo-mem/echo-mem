@@ -69,14 +69,14 @@ DEFAULT_CONFIDENCE: Final = 0.6
 # from being materialised twice (once in the cursor, once in the array).
 FETCH_BATCH: Final = 4_096
 
-_SCOPE_SQL: Final = f"""
-    SELECT fe.edge_id::text::bigint          AS edge_id,
-           fe.embedding                      AS embedding,
-           (f.properties ->> '"t_valid"'::agtype)::bigint    AS t_valid,
-           (f.properties ->> '"t_invalid"'::agtype)::bigint  AS t_invalid,
-           (f.properties ->> '"confidence"'::agtype)         AS confidence
+_SCOPE_SQL: Final = """
+    SELECT fe.edge_id    AS edge_id,
+           fe.embedding  AS embedding,
+           f.t_valid     AS t_valid,
+           f.t_invalid   AS t_invalid,
+           f.confidence  AS confidence
       FROM public.fact_embedding fe
-      JOIN {GRAPH}."FACT" f ON f.id = fe.edge_id
+      JOIN public.graph_edge f ON f.edge_id = fe.edge_id
      WHERE fe.group_id = %s
      ORDER BY fe.edge_id
 """

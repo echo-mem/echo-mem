@@ -617,7 +617,7 @@ def test_erasure_reaches_the_intelligence_tables(migrated_db):
     )
 
     assert conn.execute(
-        "SELECT count(*) FROM public.fact_evidence WHERE edge_id = %s::graphid",
+        "SELECT count(*) FROM public.fact_evidence WHERE edge_id = %s::bigint",
         (subject_edge,),
     ).fetchone()[0] == 0
 
@@ -631,7 +631,7 @@ def test_erasure_reaches_the_intelligence_tables(migrated_db):
 
     row = conn.execute(
         """SELECT method, detail FROM public.fact_verification
-            WHERE edge_id = %s::graphid""",
+            WHERE edge_id = %s::bigint""",
         (subject_edge,),
     ).fetchone()
     assert row is not None, "deleting the row would break verification_attestation"

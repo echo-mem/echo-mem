@@ -112,7 +112,7 @@ def unmerge(conn, group_id: str, session_id: str, node_id: str, alias: str) -> d
         """INSERT INTO public.audit_entry
                (group_id, session_id, mutation_type, affected_node_id, summary,
                 resolution_detail)
-           VALUES (%s, %s, 'entity_resolved', %s::text::graphid, %s, %s)""",
+           VALUES (%s, %s, 'entity_resolved', %s::bigint, %s, %s)""",
         (
             group_id, session_id, node_id,
             f"unmerged alias {alias!r} from {name!r}",
