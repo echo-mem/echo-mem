@@ -19,9 +19,6 @@ after an interrupted pass.
 
 from __future__ import annotations
 
-import json
-
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.ingestion.write_episode import embedding_text
 
 
@@ -32,17 +29,14 @@ def facts_needing_embedding(conn, group_ids: list[str]) -> list[tuple[str, str, 
     spends model time on rows no query will ever rank.
     """
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a:Node)-[e:FACT]->(b:Node)
-            WHERE e.group_id IN $gids AND e.t_invalid IS NULL
-            RETURN id(e), a.name, b.name, e.fact
-        $$, %s) AS (edge_id agtype, a agtype, b agtype, fact agtype)""",
-        (json.dumps({"gids": list(group_ids)}),),
+        """SELECT e.edge_id::text, a.name, b.name, e.fact
+             FROM public.graph_edge e
+             JOIN public.graph_node a ON a.node_id = e.start_id
+             JOIN public.graph_node b ON b.node_id = e.end_id
+            WHERE e.group_id = ANY(%s) AND e.t_invalid IS NULL""",
+        (list(group_ids),),
     ).fetchall()
-    return [
-        (str(edge_id), str(a).strip('"'), str(b).strip('"'), str(fact).strip('"'))
-        for edge_id, a, b, fact in rows
-    ]
+    return [(edge_id, a, b, fact) for edge_id, a, b, fact in rows]
 
 
 # Facts embedded per batch. The whole scope in one call would be faster still

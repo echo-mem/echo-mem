@@ -147,11 +147,20 @@ def test_retain_enforce_without_confirm_removes_nothing(migrated_db, monkeypatch
     main(["--scope", SCOPE, "retain", "--days", "1",
           "--reason", "the dispute window", "--by", "ayush"])
     with connect(migrated_db) as conn:
+        # Both copies. `retention.due` reads `public.graph_edge`; the AGE
+        # row is backdated beside it because AGE is still the system of
+        # record. See test_attestation._set_property.
         conn.execute(
             f"""UPDATE {GRAPH}."FACT"
                    SET properties = properties || ('{{"t_valid": ' ||
                        (extract(epoch FROM now())::bigint - 864000)::text || '}}')::agtype
                  WHERE (properties ->> '"group_id"'::agtype) LIKE %s""",
+            (f"%{SCOPE}%",),
+        )
+        conn.execute(
+            """UPDATE public.graph_edge
+                  SET t_valid = extract(epoch FROM now())::bigint - 864000
+                WHERE group_id LIKE %s""",
             (f"%{SCOPE}%",),
         )
     before = _facts(migrated_db)
@@ -172,11 +181,20 @@ def test_retain_enforce_with_confirm_removes_what_is_overdue(migrated_db, monkey
     main(["--scope", SCOPE, "retain", "--days", "1",
           "--reason", "the dispute window", "--by", "ayush"])
     with connect(migrated_db) as conn:
+        # Both copies. `retention.due` reads `public.graph_edge`; the AGE
+        # row is backdated beside it because AGE is still the system of
+        # record. See test_attestation._set_property.
         conn.execute(
             f"""UPDATE {GRAPH}."FACT"
                    SET properties = properties || ('{{"t_valid": ' ||
                        (extract(epoch FROM now())::bigint - 864000)::text || '}}')::agtype
                  WHERE (properties ->> '"group_id"'::agtype) LIKE %s""",
+            (f"%{SCOPE}%",),
+        )
+        conn.execute(
+            """UPDATE public.graph_edge
+                  SET t_valid = extract(epoch FROM now())::bigint - 864000
+                WHERE group_id LIKE %s""",
             (f"%{SCOPE}%",),
         )
     capsys.readouterr()

@@ -24,13 +24,11 @@ a thing to withhold from the person whose data it is."""
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
 
 from echo_memory.cli import adopt
 from echo_memory.cli.graph import fetch_graph
 from echo_memory.graph import communities
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.project import UNKNOWN as UNKNOWN_AGENT
 from echo_memory.trial import check as trial_check
 from echo_memory.trial import reads as trial_reads
@@ -72,12 +70,9 @@ def _writers(conn, group_ids: list[str]) -> dict[str, int]:
     """Facts written per agent id, read from the graph rather than from
     `fetch_graph`, whose rows do not carry the author."""
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->()
-            WHERE e.group_id IN $gids AND e.t_invalid IS NULL
-            RETURN e.agent_id
-        $$, %s) AS (agent_id agtype)""",
-        (json.dumps({"gids": list(group_ids)}),),
+        """SELECT agent_id FROM public.graph_edge
+            WHERE group_id = ANY(%s) AND t_invalid IS NULL""",
+        (list(group_ids),),
     ).fetchall()
     counts: dict[str, int] = {}
     for (agent_id,) in rows:
