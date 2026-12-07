@@ -17,6 +17,7 @@ covers both shapes."""
 from fake_embedder import REFERENCE, VectorEmbedder
 
 from echo_memory import server
+from echo_memory.graph import mirror
 from echo_memory.infra.config import Config
 from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.trial.check import unattributed_facts
@@ -54,9 +55,17 @@ def _write_fact(session_id="session-1", subject="probe", fact=FACT):
     return result["edges_created"][0]
 
 
-def _set_agent(conn, edge_id, value):
+def _set_agent(conn, edge_id, value, group_id="user:ayush:shared"):
     """`value=None` removes the key, reproducing what a pre-agent_id server
-    wrote; a string sets it, reproducing the 0003 placeholder."""
+    wrote; a string sets it, reproducing the 0003 placeholder.
+
+    Both shapes have to reach `graph_edge`, which is where
+    `unattributed_facts` counts them now. REMOVE leaves no key in AGE and
+    therefore a real SQL NULL in the mirror, which is the second of the two
+    shapes the counter's one clause covers - so the reconcile is what makes
+    this fixture reproduce the defect rather than a store the counter cannot
+    see.
+    """
     conn.execute("LOAD 'age'")
     conn.execute('SET search_path = ag_catalog, "$user", public')
     clause = "REMOVE e.agent_id" if value is None else f"SET e.agent_id = '{value}'"
@@ -67,6 +76,7 @@ def _set_agent(conn, edge_id, value):
             RETURN id(e)
         $$) AS (n agtype)"""
     )
+    mirror.reconcile(conn, group_id, edges=[str(edge_id)])
 
 
 def test_a_fact_with_no_agent_id_key_is_counted(migrated_db):

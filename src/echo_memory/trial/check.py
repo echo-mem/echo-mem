@@ -19,10 +19,8 @@ mention was folded into an existing node. Exact name matches are excluded by
 default (they're the common case and nearly always right, and drowning the
 review list makes it get skipped); `--all` includes them."""
 
-import json
 from datetime import UTC, date, datetime
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.project import UNKNOWN as UNKNOWN_PROJECT
 from echo_memory.ingestion.resolution import LOW_THRESHOLD, _differing_numeric_tokens
 from echo_memory.trial import observations
@@ -38,22 +36,23 @@ def _unquote(value) -> str:
     return str(value).strip('"')
 
 
-def _names_for(conn, node_ids: list[str]) -> dict[str, str]:
+def _names_for(conn, group_id: str, node_ids: list[str]) -> dict[str, str]:
     if not node_ids:
         return {}
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            UNWIND $ids AS nid
-            MATCH (n:Node) WHERE id(n) = nid
-            RETURN id(n), n.name, n.type
-        $$, %s) AS (node_id agtype, name agtype, type agtype)""",
-        (json.dumps({"ids": [int(nid) for nid in node_ids]}),),
+        """SELECT node_id::text, name, type
+             FROM public.graph_node
+            WHERE group_id = %s
+              AND node_id = ANY(%s::text[]::bigint[])""",
+        (group_id, [str(nid) for nid in node_ids]),
     ).fetchall()
     # Name and type kept apart. The display form carries the type because a
     # reader needs it to judge a pair, and _exact_match does not look at type
     # at all - so a certainty test has to compare what the resolver compares,
     # which is the bare name.
-    return {str(node_id): (_unquote(name), _unquote(type_)) for node_id, name, type_ in rows}
+    # No `_unquote`: these are text columns, so psycopg hands back the real
+    # string. Stripping would eat a quote somebody put in an entity name.
+    return {str(node_id): (name, type_) for node_id, name, type_ in rows}
 
 
 def _display(name_and_type: tuple[str, str] | None) -> str:
@@ -71,16 +70,15 @@ def _projects_by_node(conn, group_id: str) -> dict[str, set[str]]:
     referenced from several (see migration 0003). So a node's projects are
     derived from the facts it takes part in."""
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a)-[e:FACT {{group_id: $gid}}]->(b)
-            WHERE e.t_invalid IS NULL
-            RETURN id(a), id(b), e.project
-        $$, %s) AS (source_id agtype, target_id agtype, project agtype)""",
-        (json.dumps({"gid": group_id}),),
+        """SELECT start_id::text, end_id::text, project
+             FROM public.graph_edge
+            WHERE group_id = %s
+              AND t_invalid IS NULL""",
+        (group_id,),
     ).fetchall()
     by_node: dict[str, set[str]] = {}
     for source_id, target_id, project in rows:
-        name = _unquote(project) or UNKNOWN_PROJECT
+        name = project or UNKNOWN_PROJECT
         by_node.setdefault(str(source_id), set()).add(name)
         by_node.setdefault(str(target_id), set()).add(name)
     return by_node
@@ -140,7 +138,7 @@ def duplicate_candidates(
         return []
 
     projects = _projects_by_node(conn, group_id)
-    names = _names_for(conn, sorted({nid for pair in open_pairs for nid in pair}))
+    names = _names_for(conn, group_id, sorted({nid for pair in open_pairs for nid in pair}))
     candidates = []
     for pair, score in open_pairs.items():
         shared = projects.get(pair[0], set()) & projects.get(pair[1], set())
@@ -219,7 +217,7 @@ def unreviewed_resolutions(conn, group_id: str, include_exact: bool = False) -> 
     sql += ' ORDER BY ae."timestamp", ae.id'
 
     rows = conn.execute(sql, tuple(params)).fetchall()
-    names = _names_for(conn, [r[2] for r in rows if r[2] is not None])
+    names = _names_for(conn, group_id, [r[2] for r in rows if r[2] is not None])
     return [
         {
             "audit_entry_id": r[0],
@@ -297,16 +295,20 @@ def unattributed_facts(conn, group_ids: list[str]) -> int:
     reported "every fact has a recorded author" over a store where thirty had
     none, and the criterion 6 gate's `unattributed == 0` passed the same way -
     a measurement blind spot in the thing built to do the measuring."""
+    # Both shapes in one clause, which is the point the docstring above
+    # makes: migration 0003 backfilled a literal 'unknown', and AGE drops a
+    # null property at CREATE so an older fact carries no key at all. On
+    # `graph_edge` the second shape is a real SQL NULL, so `IS NULL` covers
+    # it for a different reason than it used to - the clause is unchanged and
+    # the reason is not.
     row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->()
-            WHERE (e.agent_id = $unknown OR e.agent_id IS NULL)
-              AND e.group_id IN $gids
-            RETURN count(e)
-        $$, %s) AS (n agtype)""",
-        (json.dumps({"unknown": UNKNOWN_PROJECT, "gids": list(group_ids)}),),
+        """SELECT count(*)
+             FROM public.graph_edge
+            WHERE (agent_id = %s OR agent_id IS NULL)
+              AND group_id = ANY(%s)""",
+        (UNKNOWN_PROJECT, list(group_ids)),
     ).fetchone()
-    return int(str(row[0])) if row and row[0] is not None else 0
+    return int(row[0]) if row and row[0] is not None else 0
 
 
 def build_report(

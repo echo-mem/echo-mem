@@ -26,6 +26,7 @@ from echo_memory.events import envelope as events
 from echo_memory.events import inbox
 from echo_memory.exchange import bundle as bundle_format
 from echo_memory.exchange import importer, redact, sign
+from echo_memory.graph import mirror
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.embeddings import LocalEmbedder
 from echo_memory.ingestion.write_episode import write_episode
@@ -344,7 +345,11 @@ def test_superseding_a_supporting_outcome_weakens_the_lesson(migrated_db):
     assert before, "precondition: a lesson exists before anything is superseded"
     support_before = max(r["support"] for r in before)
 
-    # Supersede one supporting outcome the way the store always does it.
+    # Supersede one supporting outcome the way the store always does it -
+    # including the reconcile, which is part of how the store does it.
+    # `lessons` reads `graph_edge.t_invalid` now, so a Cypher-only
+    # supersession leaves the lesson at full strength and this test fails
+    # claiming the weakening logic is broken when it is the fixture that is.
     conn.execute(
         """SELECT * FROM cypher('echo_memory', $$
                MATCH ()-[e:FACT]->() WHERE id(e) = $eid
@@ -353,6 +358,7 @@ def test_superseding_a_supporting_outcome_weakens_the_lesson(migrated_db):
            $$, %s) AS (id agtype)""",
         (json.dumps({"eid": int(observed[0])}),),
     ).fetchone()
+    mirror.reconcile(conn, PROD, edges=[str(observed[0])])
 
     after = lessons.candidates(conn, PROD)
     support_after = max((r["support"] for r in after), default=0)
