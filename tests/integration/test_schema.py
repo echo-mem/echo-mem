@@ -62,7 +62,7 @@ def test_node_edge_audit_embedding_round_trip(migrated_db):
     conn.execute(
         "INSERT INTO public.audit_entry "
         "(mutation_type, affected_edge_ids, session_id, summary, group_id) "
-        "VALUES ('created', ARRAY[%s]::graphid[], 'sess-1', 'created a fact', 'g1')",
+        "VALUES ('created', ARRAY[%s]::bigint[], 'sess-1', 'created a fact', 'g1')",
         (edge_id,),
     )
     conn.execute(

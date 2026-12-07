@@ -57,7 +57,7 @@ def _seed_embeddings(conn, n, spread, *, group=GROUP):
         vec = _unit([1.0] + [rng.gauss(0, spread) for _ in range(DIM - 1)])
         conn.execute(
             """INSERT INTO public.fact_embedding (edge_id, group_id, embedding)
-               VALUES (%s::graphid, %s, %s)""",
+               VALUES (%s::bigint, %s, %s)""",
             (str(base + i), group, vec),
         )
 

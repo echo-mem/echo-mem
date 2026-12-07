@@ -138,7 +138,7 @@ def test_drain_applies_what_is_pending_and_records_the_edges(migrated_db, embedd
         assert len(edges) == 1
         stored = conn.execute(
             """SELECT count(*) FROM public.fact_embedding
-                WHERE edge_id = %s::text::graphid""",
+                WHERE edge_id = %s::bigint""",
             (edges[0],),
         ).fetchone()[0]
         assert stored == 1, "the edge the row names is not in the graph"
