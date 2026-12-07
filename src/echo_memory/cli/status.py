@@ -9,14 +9,11 @@ automatically, since each of its bars is a human judgement. It is now
 `echo-memory trial` records them (see trial/observations.py). What's left
 genuinely un-auto-checkable is criterion 3, a real hybrid-retrieval win."""
 
-import json
 
 from echo_memory.cli import adopt
 from echo_memory.cli.graph import fetch_graph
 from echo_memory.cli.trial import render_criterion_six
 from echo_memory.infra.project import UNKNOWN as UNKNOWN_AGENT
-
-GRAPH = "echo_memory"
 
 
 def writers(conn, group_id: str) -> dict[str, int]:
@@ -29,12 +26,8 @@ def writers(conn, group_id: str) -> dict[str, int]:
     time, and nobody could tell whether the recall loop was failing or whether
     only one agent had ever written a fact. It was the latter."""
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->()
-            WHERE e.group_id = $gid
-            RETURN e.agent_id
-        $$, %s) AS (agent_id agtype)""",
-        (json.dumps({"gid": group_id}),),
+        """SELECT agent_id FROM public.graph_edge WHERE group_id = %s""",
+        (group_id,),
     ).fetchall()
     counts: dict[str, int] = {}
     for (agent_id,) in rows:

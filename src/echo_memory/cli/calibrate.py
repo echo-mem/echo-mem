@@ -29,7 +29,6 @@ import json
 import math
 import random
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.ingestion.resolution import HIGH_THRESHOLD, LOW_THRESHOLD
 
 # Enough resamples that the interval is stable to the third decimal, which is
@@ -62,12 +61,11 @@ def _embeddings(conn, group_ids: list[str]) -> dict[str, list[float]]:
 
 def _names(conn, group_ids: list[str]) -> dict[str, str]:
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node) WHERE n.group_id IN $gids RETURN id(n), n.name
-        $$, %s) AS (i agtype, n agtype)""",
-        (json.dumps({"gids": group_ids}),),
+        """SELECT node_id::text, name FROM public.graph_node
+            WHERE group_id = ANY(%s)""",
+        (group_ids,),
     ).fetchall()
-    return {str(i): str(n).strip('"') for i, n in rows}
+    return dict(rows)
 
 
 def negatives(conn, group_ids: list[str], embeddings, names) -> list[dict]:
@@ -102,18 +100,14 @@ def positives(conn, group_ids: list[str], embedder) -> list[dict]:
     matters.
     """
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node) WHERE n.group_id IN $gids AND n.aliases IS NOT NULL
-            RETURN n.name, n.aliases
-        $$, %s) AS (n agtype, a agtype)""",
-        (json.dumps({"gids": group_ids}),),
+        """SELECT name, aliases FROM public.graph_node
+            WHERE group_id = ANY(%s) AND aliases <> '{}'""",
+        (group_ids,),
     ).fetchall()
 
     out = []
-    for name, aliases in rows:
-        node_name = str(name).strip('"')
-        for alias in json.loads(str(aliases)) or []:
-            alias = str(alias)
+    for node_name, aliases in rows:
+        for alias in aliases:
             # A node records itself among its aliases; that pair is not
             # evidence of anything.
             if alias.lower() == node_name.lower():

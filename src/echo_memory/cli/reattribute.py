@@ -26,23 +26,20 @@ class ReattributionError(Exception):
 def sessions_by_project(conn, group_id: str) -> list[dict]:
     """Every session that has written to this scope, with its current project
     attribution and fact count, so the operator can see what needs saying."""
+    # A listing and nothing else, so it reads `public.graph_edge` like every
+    # other read. The two statements below it stay on AGE because each is a
+    # read-modify-write against AGE and a read-modify-write reads the half it
+    # writes; see `exchange/importer._record_origin`.
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT {{group_id: $gid}}]->()
-            RETURN e.provenance.session_id, e.project, count(e)
-        $$, %s) AS (session_id agtype, project agtype, n agtype)""",
-        (json.dumps({"gid": group_id}),),
+        """SELECT provenance ->> 'session_id', project, count(*)
+             FROM public.graph_edge
+            WHERE group_id = %s
+            GROUP BY 1, 2""",
+        (group_id,),
     ).fetchall()
     return sorted(
-        (
-            {
-                "session_id": str(s).strip('"'),
-                "project": str(p).strip('"') if p is not None else None,
-                "facts": int(str(n)),
-            }
-            for s, p, n in rows
-        ),
-        key=lambda r: (r["project"] or "", r["session_id"]),
+        ({"session_id": s, "project": p, "facts": n} for s, p, n in rows),
+        key=lambda r: (r["project"] or "", r["session_id"] or ""),
     )
 
 
@@ -102,21 +99,21 @@ def agent_evidence(conn, group_id: str) -> list[dict]:
     """Per session: how many facts lack an author, and what the rest of that
     session says about who wrote them."""
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT {{group_id: $gid}}]->()
-            RETURN e.provenance.session_id, e.agent_id, count(e)
-        $$, %s) AS (session_id agtype, agent_id agtype, n agtype)""",
-        (json.dumps({"gid": group_id}),),
+        """SELECT provenance ->> 'session_id', agent_id, count(*)
+             FROM public.graph_edge
+            WHERE group_id = %s
+            GROUP BY 1, 2""",
+        (group_id,),
     ).fetchall()
 
     by_session: dict[str, dict[str, int]] = {}
     for session, agent, n in rows:
         # An absent agent_id and the literal 'unknown' are the same condition
-        # wearing two hats: AGE drops a property whose value is null at CREATE,
-        # so a writer that passed None left no key, and migration 0011 turned
-        # what it could find into 'unknown'.
-        key = str(agent).strip('"') if agent is not None else UNATTRIBUTED
-        by_session.setdefault(str(session).strip('"'), {})[key] = int(str(n))
+        # wearing two hats: AGE dropped a property whose value was null at
+        # CREATE, so a writer that passed None left no key, and migration 0011
+        # turned what it could find into 'unknown'. On `graph_edge` the first
+        # of those is a real SQL NULL, which is the same test.
+        by_session.setdefault(session, {})[agent or UNATTRIBUTED] = n
 
     evidence = []
     for session, tally in by_session.items():
