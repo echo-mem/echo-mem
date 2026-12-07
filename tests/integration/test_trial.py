@@ -11,6 +11,7 @@ from fake_embedder import REFERENCE, VectorEmbedder, unit_vector_at_angle
 
 from echo_memory import server
 from echo_memory.cli.main import main
+from echo_memory.graph import mirror
 from echo_memory.infra.config import Config
 from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
@@ -143,13 +144,16 @@ def test_unattributed_facts_elsewhere_do_not_invalidate_a_real_save(migrated_db)
 
     # A fact somewhere else in the store that lost its author, exactly as the
     # stale MCP server left thirty of them.
-    conn.execute(
+    touched = conn.execute(
         f"""SELECT * FROM cypher('{GRAPH}', $$
             MATCH ()-[e:FACT {{group_id: $gid}}]->()
             SET e.agent_id = 'unknown' RETURN id(e) LIMIT 1
         $$, %s) AS (i agtype)""",
         (json.dumps({"gid": group_id}),),
     ).fetchall()
+    # `unattributed_facts` counts on `graph_edge` now, so the condition has to
+    # exist there for the test to have created it at all.
+    mirror.reconcile(conn, group_id, edges=[str(r[0]) for r in touched])
 
     for i in range(3):
         observations.record(conn, group_id, observations.RECALL_SAVE, f"real save {i}",
@@ -195,12 +199,22 @@ def test_an_identical_name_is_flagged_as_certain_not_ranked_among_guesses(migrat
     # listing is how those are found, so the index comes off to build the state
     # it exists to describe. The fixture rebuilds the schema regardless.
     conn.execute(f'DROP INDEX {GRAPH}.node_name_per_group_idx')
+    # Migration 0039 gave `graph_node` the same unique index, so the
+    # duplicate-name state has to be unlocked on both sides or the reconcile
+    # inside `_rename` raises instead.
+    conn.execute("DROP INDEX IF EXISTS public.graph_node_name_uniq")
+    # And its counterpart. Migration 0039 gave `graph_node` the same unique
+    # index, so the duplicate-name state this test exists to describe is
+    # forbidden on both sides and has to be unlocked on both. Leaving this one
+    # in place makes the reconcile below raise a UniqueViolation instead.
+    conn.execute("DROP INDEX IF EXISTS public.graph_node_name_uniq")
     conn.execute(
         f"""SELECT * FROM cypher('{GRAPH}', $$
             MATCH (n:Node) WHERE id(n) = $nid SET n.name = 'AGE' RETURN id(n)
         $$, %s) AS (i agtype)""",
         (json.dumps({"nid": int(twin)}),),
     ).fetchall()
+    mirror.reconcile(conn, group_id, nodes=[str(twin)])
     # The rename does not move the stored vector, so give it the one two
     # identical names would actually produce.
     conn.execute(
@@ -585,12 +599,20 @@ def test_starting_again_without_a_reason_changes_nothing(migrated_db):
 
 
 def _rename(conn, group_id, node_id, new_name):
+    """Rename a node the way the store does, mirror included.
+
+    `check._names_for` reads `graph_node.name`, so without the reconcile the
+    rename is invisible to every test below and they assert against the names
+    the fixture started with - which is a pass or a fail for a reason that has
+    nothing to do with the sorting they check.
+    """
     conn.execute(
         f"""SELECT * FROM cypher('{GRAPH}', $$
             MATCH (n:Node) WHERE id(n) = $nid SET n.name = $name RETURN id(n)
         $$, %s) AS (i agtype)""",
         (json.dumps({"nid": int(node_id), "name": new_name}),),
     ).fetchall()
+    mirror.reconcile(conn, group_id, nodes=[str(node_id)])
 
 
 def _node_id(conn, group_id, name):
@@ -661,6 +683,10 @@ def test_an_identical_name_still_leads_even_when_it_carries_a_number(migrated_db
     # Migration 0016 forbids two nodes sharing a name, which is why this has to
     # come off to build the state the listing exists to describe.
     conn.execute(f'DROP INDEX {GRAPH}.node_name_per_group_idx')
+    # Migration 0039 gave `graph_node` the same unique index, so the
+    # duplicate-name state has to be unlocked on both sides or the reconcile
+    # inside `_rename` raises instead.
+    conn.execute("DROP INDEX IF EXISTS public.graph_node_name_uniq")
     _rename(conn, group_id, original, "Release 2026")
     _rename(conn, group_id, twin, "Release 2026")
     conn.execute(
