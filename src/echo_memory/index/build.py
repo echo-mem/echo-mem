@@ -156,15 +156,6 @@ def build_scope(
 
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        # `f.id = fe.edge_id` compares two graphids, and the operator for that
-        # lives in ag_catalog. Without it on the path the join does not fail
-        # as a missing column, it fails as "operator does not exist:
-        # ag_catalog.graphid = ag_catalog.graphid", which reads like a broken
-        # install rather than a missing search_path. This project has been
-        # caught by it twice before, in migrations 0028 and onward, and it is
-        # set here rather than assumed from the session because a builder
-        # invoked from a bare connection has no session to inherit it from.
-        conn.execute('SET LOCAL search_path = ag_catalog, "$user", public')
         cur = conn.execute(_SCOPE_SQL, (group_id,))
         while rows := cur.fetchmany(FETCH_BATCH):
             for edge_id, embedding, tv, ti, confidence in rows:

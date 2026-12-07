@@ -68,10 +68,10 @@ GRAPH: Final = "echo_memory"
 # It does not ORDER BY distance, for the same reason: the ranking happens
 # where the vector already is. The LIMIT still bounds the work.
 #
-# It does not need `search_path`. `OPERATOR(ag_catalog.=)` names the graphid
-# equality operator explicitly, so the join resolves whatever the session is
-# set to - which lets the whole read drop its transaction and its SET LOCAL,
-# together 0.549 ms of round trips on every query.
+# It does not need `search_path`, and no longer needs an operator named
+# explicitly to avoid one. The join is bigint to bigint in `public`, so there
+# is no ag_catalog operator to resolve; dropping the transaction and the
+# SET LOCAL was worth 0.549 ms of round trips on every query.
 _ADDITIONS_SQL: Final = """
     SELECT fe.edge_id, fe.embedding
       FROM public.fact_embedding fe
@@ -161,13 +161,6 @@ def _score(raw: object, query: np.ndarray) -> float:
     else:
         vec = np.asarray(raw, dtype=np.float32)
     return float(vec @ query)
-
-
-def _set_search_path(conn) -> None:
-    """`f.id = fe.edge_id` compares graphids and that operator lives in
-    ag_catalog. Without it the join fails as 'operator does not exist', which
-    reads like a broken install rather than a missing setting."""
-    conn.execute('SET LOCAL search_path = ag_catalog, "$user", public')
 
 
 def scoped_search(
