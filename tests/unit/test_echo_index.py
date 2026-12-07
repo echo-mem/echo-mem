@@ -209,7 +209,7 @@ def test_recall_is_one_at_the_selectivity_that_broke_hnsw(tmp_path):
 
 def test_as_of_matches_the_sql_predicate(tmp_path):
     """`t_valid <= as_of < t_invalid`, and None means t_invalid is open. These
-    are the two predicates `live_clause` emits; an as-of read that is merely
+    are the two predicates `live_clause_sql` emits; an as-of read that is merely
     equivalent to the SQL is a second implementation waiting to drift."""
     rng = np.random.default_rng(8)
     data = _scope(rng, 6)

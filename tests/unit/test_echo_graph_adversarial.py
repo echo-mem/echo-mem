@@ -196,7 +196,7 @@ def test_a_self_loop_appears_once_in_traversal_and_twice_in_degree(tmp_path):
 
 
 def test_a_future_dated_fact_is_live_now_exactly_as_the_sql_says(tmp_path):
-    """`live_clause(alias, None)` is `t_invalid IS NULL` and tests t_valid
+    """`live_clause_sql(alias, None)` is `t_invalid IS NULL` and tests t_valid
     not at all, so a fact stamped in the future is returned by every "live"
     read. That is surprising enough to look like a bug and fixing it here
     would make this layer disagree with every shipped reader - which is the

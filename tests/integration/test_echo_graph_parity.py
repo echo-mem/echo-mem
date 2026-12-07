@@ -448,7 +448,7 @@ def _supersession_moments(conn) -> list[int]:
     # SPELLS the NULL that Postgres stores. `t_invalid > as_of` alone is false
     # for exactly the open rows at this instant, so every live edge would
     # vanish from the CSR arm while the SQL arm, which has an IS NULL clause,
-    # returns all of them. `live_clause` interpolates the instant as an
+    # returns all of them. `live_clause_sql` interpolates the instant as an
     # integer, so the SQL side takes it unchanged.
     moments |= {int(T_OPEN), int(T_OPEN) - 1}
     return sorted(moments)
