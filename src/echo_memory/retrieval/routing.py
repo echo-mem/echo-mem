@@ -55,7 +55,6 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.logging import get_logger
 from echo_memory.retrieval.query_memory import ValidationError, prompt_terms
 
@@ -113,8 +112,10 @@ CHARS_PER_TOKEN = 4
 
 _logger = get_logger("routing")
 
-_NODE_GROUP = """(n.properties ->> '"group_id"'::agtype)"""
-_EDGE_GROUP = """(e.properties ->> '"group_id"'::agtype)"""
+# Plain columns on the relational graph. Kept as names rather than inlined so
+# the three statements below read the same as they did against AGE.
+_NODE_GROUP = "n.group_id"
+_EDGE_GROUP = "e.group_id"
 
 
 @dataclass(frozen=True)
@@ -216,14 +217,12 @@ def score_scopes(
                 -- see the module docstring. node_group_idx covers the scope
                 -- filter, and the cap stops a scope that names everything from
                 -- handing an unbounded id list to the count below.
-                SELECT n.id
-                  FROM {GRAPH}."Node" n
+                SELECT n.node_id AS id
+                  FROM public.graph_node n
                  WHERE {_NODE_GROUP} = %(gid)s
                    AND EXISTS (
                        SELECT 1 FROM unnest(%(terms)s::text[]) AS w
-                        WHERE position(
-                            w IN lower(n.properties ->> '"name"'::agtype)
-                        ) > 0
+                        WHERE position(w IN lower(n.name)) > 0
                    )
                  LIMIT %(cap)s
             )
@@ -241,16 +240,14 @@ def score_scopes(
               -- the answer.
               (SELECT count(*) FROM unnest(%(terms)s::text[]) AS w
                 WHERE EXISTS (
-                    SELECT 1 FROM {GRAPH}."Node" n
+                    SELECT 1 FROM public.graph_node n
                      WHERE {_NODE_GROUP} = %(gid)s
-                       AND position(
-                           w IN lower(n.properties ->> '"name"'::agtype)
-                       ) > 0
+                       AND position(w IN lower(n.name)) > 0
                 )),
               (SELECT count(*)
-                 FROM {GRAPH}."FACT" e
+                 FROM public.graph_edge e
                 WHERE {_EDGE_GROUP} = %(gid)s
-                  AND (e.properties ->> '"t_invalid"'::agtype) IS NULL
+                  AND e.t_invalid IS NULL
                   AND (e.start_id IN (SELECT id FROM named)
                     OR e.end_id IN (SELECT id FROM named)))
             """,

@@ -56,7 +56,6 @@ links in it.
 
 from __future__ import annotations
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 
 #: The property that marks an edge as a link a caller asserted between claims,
 #: rather than a fact that happens to sit next to another one.
@@ -65,7 +64,15 @@ from echo_memory.infra.db import GRAPH_NAME as GRAPH
 #: contradicts what matched is among the most useful things an answer can
 #: carry, and `trace_cause` excludes it only because a contradiction is not a
 #: step in a causal chain. Retrieval is not walking a chain.
-AUTHORED = """(e.properties ->> '"causal_hint"'::agtype) IS NOT NULL"""
+def _authored(alias: str) -> str:
+    """A fact somebody typed a cause onto, for one table alias.
+
+    Was a module constant with `.replace("e.properties", "link.properties")`
+    applied at the call site to re-alias it. On the relational graph the
+    predicate is one column, so a function that takes the alias says the same
+    thing without a string substitution that happens to work.
+    """
+    return f"{alias}.causal_hint IS NOT NULL"
 
 
 def candidates(
@@ -91,10 +98,10 @@ def candidates(
     live_far = _live("far", as_of)
     rows = conn.execute(
         f"""WITH seeds AS (
-                SELECT e.id AS seed, e.start_id, e.end_id
-                FROM {GRAPH}."FACT" e
-                WHERE e.id = ANY(SELECT unnest(%s::text[])::graphid)
-                  AND (e.properties ->> '"group_id"'::agtype) = %s
+                SELECT e.edge_id AS seed, e.start_id, e.end_id
+                FROM public.graph_edge e
+                WHERE e.edge_id = ANY(%s::text[]::bigint[])
+                  AND e.group_id = %s
             ),
             ends AS (
                 SELECT seed, start_id AS node FROM seeds
@@ -102,23 +109,23 @@ def candidates(
                 SELECT seed, end_id AS node FROM seeds
             ),
             links AS (
-                SELECT DISTINCT ends.seed, link.id AS link_id,
+                SELECT DISTINCT ends.seed, link.edge_id AS link_id,
                        CASE WHEN link.start_id = ends.node
                             THEN link.end_id ELSE link.start_id END AS far_node
                 FROM ends
-                JOIN {GRAPH}."FACT" link
+                JOIN public.graph_edge link
                   ON (link.start_id = ends.node OR link.end_id = ends.node)
-                WHERE (link.properties ->> '"group_id"'::agtype) = %s
+                WHERE link.group_id = %s
                   AND {live_link}
-                  AND {AUTHORED.replace("e.properties", "link.properties")}
+                  AND {_authored("link")}
             )
             SELECT seed::text, 1 AS tier, link_id::text FROM links
             UNION ALL
-            SELECT links.seed::text, 2 AS tier, far.id::text
+            SELECT links.seed::text, 2 AS tier, far.edge_id::text
               FROM links
-              JOIN {GRAPH}."FACT" far
+              JOIN public.graph_edge far
                 ON (far.start_id = links.far_node OR far.end_id = links.far_node)
-             WHERE (far.properties ->> '"group_id"'::agtype) = %s
+             WHERE far.group_id = %s
                AND {live_far}""",
         ([str(i) for i in seed_edge_ids], group_id, group_id, group_id),
     ).fetchall()
@@ -143,6 +150,6 @@ def candidates(
 def _live(alias: str, as_of: int | None) -> str:
     # Imported here rather than at module scope: query_memory imports this
     # module's caller, and a top-level import the other way is a cycle.
-    from echo_memory.retrieval.query_memory import live_clause
+    from echo_memory.retrieval.query_memory import live_clause_sql
 
-    return live_clause(alias, as_of)
+    return live_clause_sql(alias, as_of)
