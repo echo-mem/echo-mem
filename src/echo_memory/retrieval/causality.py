@@ -335,7 +335,7 @@ def trace_cause(
     wanted = set(contradicting)
     for chain in causes + effects:
         wanted.update(edge for edge, _ in chain)
-    facts = _fetch_facts(conn, sorted(wanted))
+    facts = _fetch_facts(conn, group_id, sorted(wanted))
 
     result: dict[str, Any] = {
         "anchors": matched,

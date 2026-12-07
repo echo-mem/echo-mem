@@ -529,11 +529,31 @@ def vacuum(conn, group_id: str) -> None:
     for table in (
         f'{GRAPH}."FACT"',
         f'{GRAPH}."Node"',
+        # Migration 0039's copy of the same content. `graph_edge.fact` holds
+        # the fact text and `graph_node.name` the entity name, `erase()`
+        # deletes from both, and this list did not follow - so the rows were
+        # logically erased and physically recoverable from the raw files,
+        # which is the exact condition this function exists to prevent. The
+        # omission was invisible: every erasure test passes on the logical
+        # delete alone.
+        "public.graph_edge",
+        "public.graph_node",
         "public.fact_embedding",
         "public.node_embedding",
         "public.audit_entry",
         "public.causal_hint_scan",
         "public.trial_observation",
+        # Four that this list has always missed, found by a check that reads
+        # both lists out of this file and compares them rather than trusting
+        # either. `lexical_term` is the one that matters most: the comment on
+        # its DELETE above says a surviving lexeme "lingers as evidence of an
+        # erased fact's vocabulary", which is exactly as true of a lexeme in
+        # an unreclaimed page as of one in a live row.
+        "public.lexical_term",
+        "public.lexical_scope",
+        "public.fact_evidence",
+        "public.evidence",
+        "public.eval_judgement",
     ):
         conn.execute(f"VACUUM {table}")
 
