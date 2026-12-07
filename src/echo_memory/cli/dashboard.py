@@ -55,7 +55,7 @@ def _fetch_facts(conn, group_id: str) -> list[dict]:
              JOIN public.graph_node a ON a.node_id = e.start_id
              JOIN public.graph_node b ON b.node_id = e.end_id
             WHERE e.group_id = %s
-            ORDER BY e.t_valid DESC""",
+            ORDER BY e.t_valid DESC, e.edge_id DESC""",
         (group_id,),
     ).fetchall()
     # No `_s`. Every column above is text or bigint, so psycopg hands back a

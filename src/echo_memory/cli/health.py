@@ -115,7 +115,7 @@ def stale_writer(conn, group_ids: list[str]) -> str | None:
             WHERE ae.group_id = ANY(%s)
               AND (ae.writer_version IS NOT NULL
                    OR (m.occurred_at IS NOT NULL AND ae."timestamp" > m.occurred_at))
-            ORDER BY ae."timestamp" DESC LIMIT 1""",
+            ORDER BY ae."timestamp" DESC, ae.id DESC LIMIT 1""",
         (group_ids,),
     ).fetchone()
     if row is None or row[0] == __writer_version__:

@@ -542,7 +542,7 @@ def _explain(conn, group_id: str, edge_id: str, attested_at) -> str | None:
               AND affected_edge_ids && %s::text[]::bigint[]
               AND mutation_type::text = ANY(%s)
               AND "timestamp" >= %s
-            ORDER BY "timestamp" DESC LIMIT 1""",
+            ORDER BY "timestamp" DESC, id DESC LIMIT 1""",
         (group_id, [edge_id], list(REWRITES_A_FACT), attested_at),
     ).fetchone()
     if row is None:
