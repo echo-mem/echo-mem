@@ -220,11 +220,18 @@ def test_verify_exits_nonzero_when_a_fact_was_changed(migrated_db, monkeypatch, 
     config, fact_id = _seed(migrated_db)
     _env(monkeypatch, config)
     with connect(migrated_db) as conn:
+        # Both copies, the way `test_attestation._set_property` explains: the
+        # AGE row because it is still the system of record, and `graph_edge`
+        # because that is what `claims_of` and every retrieval path read.
         conn.execute(
             f"""UPDATE {GRAPH}."FACT"
                    SET properties = properties || '{{"fact": "billing uses Stripe"}}'::agtype
                  WHERE id = %s::graphid""",
             (fact_id,),
+        )
+        conn.execute(
+            "UPDATE public.graph_edge SET fact = %s WHERE edge_id = %s::bigint",
+            ("billing uses Stripe", fact_id),
         )
 
     code = main(["--scope", SCOPE, "verify"])
