@@ -38,7 +38,7 @@ def _unit(vec):
 def _insert(conn, edge_id, vec):
     conn.execute(
         """INSERT INTO public.fact_embedding (edge_id, group_id, embedding)
-           VALUES (%s::graphid, %s, %s)""",
+           VALUES (%s::bigint, %s, %s)""",
         (edge_id, GROUP, _unit(vec)),
     )
 
