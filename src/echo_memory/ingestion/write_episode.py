@@ -491,12 +491,22 @@ def _create_edge(
         "INSERT INTO public.fact_embedding (edge_id, group_id, embedding) VALUES (%s::bigint, %s, %s)",
         (edge_id, group_id, embedding),
     )
-    # Chain this fact's claims into the scope's attestation, so that nothing
-    # can change its text, its endpoints or its author later without that
-    # being visible. Here rather than at the end of write_episode because the
-    # digest covers what was actually stored, read back from the graph, and
-    # this is the only place that knows the fact is in it.
-    attestation.attest(conn, group_id, edge_id)
+    # Not attested here. `attestation.claims_of` reads the fact back out of
+    # `public.graph_edge` and `public.graph_node`, and those rows do not exist
+    # until the mirror is reconciled at the end of the transaction. Attesting
+    # per fact would mean reconciling per fact, and a per-fact reconcile
+    # cannot be correct: a supersession is by definition a second edge with
+    # the same (start, end, relation) tuple as the one it replaces -
+    # `_find_active_edge` looks the original up by exactly that tuple - and
+    # the replacement is created BEFORE the original is retired. Landing the
+    # replacement alone hits `graph_edge_active_uniq`, measured:
+    #
+    #     UniqueViolation: duplicate key value violates unique constraint
+    #     "graph_edge_active_uniq"
+    #
+    # AGE carries no such index, so that failure does not exist on that side.
+    # `write_episode` attests the whole episode after the batch reconcile, in
+    # creation order, which is the same chain order attesting inline produced.
     return edge_id
 
 
@@ -825,6 +835,18 @@ def write_episode(
                 nodes=list(name_to_node_id.values()),
                 edges=[*edges_created, *(s["fact_id"] for s in superseded)],
             )
+
+            # Chain every fact this episode wrote into the scope's
+            # attestation, so nothing can change its text, its endpoints or
+            # its author later without that being visible. In creation order,
+            # because the digests form a chain and the order is part of it.
+            #
+            # After the reconcile above, never before: the digest covers what
+            # was actually stored, read back from the tables every reader
+            # serves from, and those rows do not exist until the reconcile has
+            # run. `_create_edge` says why it cannot be done per fact.
+            for new_edge_id in edges_created:
+                attestation.attest(conn, group_id, new_edge_id)
 
             if call_count == ONBOARDING_NUDGE_AT_COUNT:
                 digest_result = query_memory(conn, group_id, None, 5, embedder, digest=True)
