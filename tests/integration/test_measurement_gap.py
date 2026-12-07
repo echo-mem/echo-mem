@@ -15,6 +15,7 @@ from fake_embedder import REFERENCE, VectorEmbedder, unit_vector_at_angle
 
 from echo_memory import server
 from echo_memory.cli.main import main
+from echo_memory.graph import mirror
 from echo_memory.infra.config import Config
 from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
@@ -215,6 +216,11 @@ def test_other_observation_kinds_still_raise_on_conflict(migrated_db):
             (json.dumps({"gid": group}),),
         ).fetchone()
     ]
+    # `_node_in_group` reads `graph_node` now, so a raw Cypher create has to
+    # be reconciled to exist as far as the engine is concerned - which is
+    # what every real writer does. Without it this raises "not in g" and the
+    # test fails for a reason that has nothing to do with what it checks.
+    mirror.reconcile(conn, group, nodes=ids)
     pair = observations.sort_pair(ids)
     observations.record(conn, group, observations.NOT_DUPLICATE, "distinct", node_ids=pair)
 

@@ -160,10 +160,28 @@ class ResolutionOutcome:
 
 # The properties expressions below have to match migration 0016's index
 # definition character for character, or Postgres will not use it.
-# Plain columns on the relational graph. `graph_node_name_uniq` is
-# (group_id, lower(name)) so the exact lookup below is an index hit, and
-# `graph_node_aliases_idx` is a GIN over the real text[] - the alias scan
-# that this module's docstring calls a scan is now an index lookup too.
+# Plain columns on the relational graph.
+#
+# The exact-name lookup below is an index hit: `graph_node_name_uniq` is
+# (group_id, lower(name)), which is that predicate exactly.
+#
+# The ALIAS branch is NOT. An earlier version of this comment claimed
+# `graph_node_aliases_idx` made it one; measured, it does not:
+#
+#     Bitmap Index Scan on graph_node_name_uniq   Index Cond: (group_id = ...)
+#     Filter: (SubPlan 1)                         Rows Removed by Filter: 3000
+#       ->  Function Scan on unnest a             loops=3000
+#
+# `gin (aliases)` is array_ops and serves @>, <@, && and = ANY. `unnest`
+# with `lower()` applied per element matches no operator it knows, so the
+# predicate can only be a filter. The docstring above is the line that is
+# right: the alias lookup still scans, bounded to the group.
+#
+# What this change did buy is narrower and real - the scan lost an agtype
+# extraction and a JSON parse per row. Making it an index lookup needs
+# `aliases @> ARRAY[%s]`, which is case SENSITIVE and therefore a behaviour
+# change this module cannot take, or a GIN index over a lowered expression,
+# which is a schema change.
 _GROUP = "group_id"
 _NAME = "name"
 
