@@ -79,25 +79,19 @@ def read_corpus(conn, group_id: str) -> list[tuple[str, str, str, str]]:
     actually was at that size, not a random sample of the store as it is now.
     """
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a:Node)-[e:FACT]->(b:Node)
-            WHERE e.group_id = $gid AND e.t_invalid IS NULL
-            RETURN a.name, b.name, e.relation_type, e.fact, e.t_valid
-        $$, %s) AS (a agtype, b agtype, rel agtype, fact agtype, t agtype)""",
-        (json.dumps({"gid": group_id}),),
+        """SELECT a.name, b.name, e.relation_type, e.fact
+             FROM public.graph_edge e
+             JOIN public.graph_node a ON a.node_id = e.start_id
+             JOIN public.graph_node b ON b.node_id = e.end_id
+            WHERE e.group_id = %s AND e.t_invalid IS NULL
+            ORDER BY e.t_valid""",
+        (group_id,),
     ).fetchall()
-    unpacked = [
-        (
-            str(a).strip('"'),
-            str(b).strip('"'),
-            str(rel).strip('"'),
-            str(fact).strip('"'),
-            int(str(t)) if str(t).isdigit() else 0,
-        )
-        for a, b, rel, fact, t in rows
-    ]
-    unpacked.sort(key=lambda r: r[4])
-    return [(a, b, rel, fact) for a, b, rel, fact, _ in unpacked]
+    # Ordered by the database now. The Python sort existed because t_valid
+    # arrived as agtype and had to be parsed with a digit check first; a
+    # bigint column sorts in SQL, which is also stable across the whole set
+    # rather than only within the page the caller got.
+    return [tuple(r) for r in rows]
 
 
 def materialise(conn, scope: str, corpus, embedder) -> None:

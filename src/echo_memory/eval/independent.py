@@ -208,15 +208,10 @@ def coverage(conn, group_id: str, *, judged_by: str | None = None) -> dict:
     2942 of 2850 - more than the grid holds - and reported the bias closed on
     the strength of it.
     """
-    import json as _json
-
-    from echo_memory.infra.db import GRAPH_NAME as GRAPH
-
     active = conn.execute(
-        f"""SELECT count(*) FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->() WHERE e.group_id = $g AND e.t_invalid IS NULL
-            RETURN id(e) $$, %s) AS (i agtype)""",
-        (_json.dumps({"g": group_id}),),
+        """SELECT count(*) FROM public.graph_edge
+            WHERE group_id = %s AND t_invalid IS NULL""",
+        (group_id,),
     ).fetchone()[0]
     n_questions = conn.execute(
         "SELECT count(*) FROM public.eval_question WHERE group_id = %s AND opened_at IS NOT NULL",
