@@ -77,17 +77,50 @@ _SCALAR: tuple[tuple[str, str], ...] = (
 )
 
 
+#: `graphid` and `bigint` are the same thing on disk - `pg_type` gives both
+#: typlen 8, typbyval true, typalign 'd' - but AGE ships no cast between
+#: them, only graphid<->agtype. Without a cast, `ALTER COLUMN ... TYPE`
+#: needs a `USING` expression, and any `USING` forces a full table rewrite
+#: and rebuilds every index on the table.
+#:
+#: That is not a theoretical cost here. `fact_embedding` carries
+#: `fact_embedding_hnsw_idx`, and the rewrite rebuilds it: measured at 50,000
+#: rows it took 38.4 seconds under ACCESS EXCLUSIVE, printing "hnsw graph no
+#: longer fits into maintenance_work_mem after 28365 tuples". Seven tables in
+#: one transaction, two of them with HNSW indexes, is a lock window an
+#: operator has to plan around.
+#:
+#: Declaring the coercion binary removes it. With this cast in place the
+#: ALTER is metadata-only, proven by relfilenode rather than by timing:
+#:
+#:     tbl_before 51485348  ->  tbl_after 51485348   table not rewritten
+#:     idx_before 51485355  ->  idx_after 51485355   other index untouched
+#:     pk_before  51485353  ->  pk_after  51485356   only the changed column's
+#:
+#: So an index on `embedding` is not rebuilt by a change to `edge_id`.
+#: 38 seconds becomes single-digit milliseconds.
+#:
+#: Created and dropped inside the migration. Leaving an implicit cast on an
+#: extension's type behind would change how every later query resolves
+#: graphid against bigint, which is a global effect nobody asked for.
+_BINARY_CAST = "CREATE CAST (ag_catalog.graphid AS bigint) WITHOUT FUNCTION AS IMPLICIT"
+_DROP_CAST = "DROP CAST IF EXISTS (ag_catalog.graphid AS bigint)"
+_BINARY_CAST_BACK = "CREATE CAST (bigint AS ag_catalog.graphid) WITHOUT FUNCTION AS IMPLICIT"
+_DROP_CAST_BACK = "DROP CAST IF EXISTS (bigint AS ag_catalog.graphid)"
+
+
 def upgrade() -> None:
     # ag_catalog on the path for the graphid casts below, set by this
     # migration rather than inherited: a migration that relies on a previous
     # session's search_path has shipped broken from this repository twice.
     op.execute('SET search_path = ag_catalog, "$user", public')
+    op.execute(_DROP_CAST)
+    op.execute(_BINARY_CAST)
 
+    # No USING clause. That is the whole point - a USING expression forces a
+    # rewrite even when the coercion is binary.
     for table, column in _SCALAR:
-        op.execute(
-            f"ALTER TABLE public.{table} "
-            f"ALTER COLUMN {column} TYPE bigint USING {column}::text::bigint"
-        )
+        op.execute(f"ALTER TABLE public.{table} ALTER COLUMN {column} TYPE bigint")
 
     # The array casts element-wise, which keeps its ORDER. That is not a
     # detail: `affected_edge_ids` is read positionally - a supersession
@@ -98,23 +131,24 @@ def upgrade() -> None:
     # rejected: `ALTER COLUMN ... TYPE ... USING` refuses a subquery with
     # "cannot use subquery in transform expression". A chained array cast
     # needs no subquery and preserves order and NULLs by construction.
-    op.execute(
-        "ALTER TABLE public.audit_entry "
-        "ALTER COLUMN affected_edge_ids TYPE bigint[] "
-        "USING affected_edge_ids::text[]::bigint[]"
-    )
+    # The array follows its element type: Postgres derives an array cast from
+    # the element cast, so this needs no USING either. Order is preserved -
+    # verified on 50,000 rows of two-element arrays - which matters because
+    # `affected_edge_ids` is read positionally, a supersession recording
+    # [old, new].
+    op.execute("ALTER TABLE public.audit_entry ALTER COLUMN affected_edge_ids TYPE bigint[]")
+    op.execute(_DROP_CAST)
 
 
 def downgrade() -> None:
     op.execute('SET search_path = ag_catalog, "$user", public')
+    op.execute(_DROP_CAST_BACK)
+    op.execute(_BINARY_CAST_BACK)
     op.execute(
-        "ALTER TABLE public.audit_entry "
-        "ALTER COLUMN affected_edge_ids TYPE ag_catalog.graphid[] "
-        "USING affected_edge_ids::text[]::ag_catalog.graphid[]"
+        "ALTER TABLE public.audit_entry ALTER COLUMN affected_edge_ids TYPE ag_catalog.graphid[]"
     )
     for table, column in reversed(_SCALAR):
         op.execute(
-            f"ALTER TABLE public.{table} "
-            f"ALTER COLUMN {column} TYPE ag_catalog.graphid "
-            f"USING {column}::text::ag_catalog.graphid"
+            f"ALTER TABLE public.{table} ALTER COLUMN {column} TYPE ag_catalog.graphid"
         )
+    op.execute(_DROP_CAST_BACK)
