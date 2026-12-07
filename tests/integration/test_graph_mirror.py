@@ -39,6 +39,11 @@ def _embedder():
             LATER: unit_vector_at_angle(0.2),
             f"{SUBJECT} Migration. {FACT}": REFERENCE,
             f"{SUBJECT} Migration. {LATER}": unit_vector_at_angle(0.2),
+            # For the cross-scope test below.
+            "Foreign": unit_vector_at_angle(0.3),
+            "Thing": unit_vector_at_angle(0.4),
+            "Foreign uses Thing": unit_vector_at_angle(0.5),
+            "Foreign Thing. Foreign uses Thing": unit_vector_at_angle(0.5),
         }
     )
 
@@ -280,3 +285,50 @@ def test_a_supersession_follows_through_the_write_path(migrated_db):
             f"expected one live and one retired edge in the mirror, got {live} live "
             f"and {retired} retired"
         )
+
+
+def test_an_id_from_another_scope_is_ignored(migrated_db):
+    """Scoping is what stops a foreign id desynchronising somebody's epoch.
+
+    Without the scope predicate a foreign id still lands under its true owner
+    - the group_id is copied from AGE, never from the caller - so no row is
+    corrupted. What happens instead is quieter: `reconcile` bumps THIS
+    scope's epoch while the OTHER scope's mirror row moves, so that scope's
+    CSR keeps passing `matches_source` over a mirror that changed underneath
+    it. A stale read nobody can see.
+    """
+    other = "mirror-test-other"
+    with connect(migrated_db) as conn:
+        _seed(conn)
+        write_episode(
+            conn, other, "o1",
+            [{"name": "Foreign", "type": "thing"}, {"name": "Thing", "type": "thing"}],
+            [{"source": "Foreign", "target": "Thing", "relation_type": "uses",
+              "confidence": "extracted", "fact": "Foreign uses Thing"}],
+            None, _embedder(), assume_new=True,
+        )
+        foreign_edges = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT edge_id FROM public.graph_edge WHERE group_id = %s", (other,)
+            ).fetchall()
+        ]
+        assert foreign_edges, "the other scope wrote nothing"
+
+        before_other = mirror.current_epoch(conn, other)
+        before_mine = mirror.current_epoch(conn, GROUP)
+
+        # Hand this scope an id it does not own.
+        mirror.reconcile(conn, GROUP, edges=foreign_edges)
+
+        # The foreign row is untouched and still belongs to its owner.
+        owner = conn.execute(
+            "SELECT group_id FROM public.graph_edge WHERE edge_id = %s",
+            (int(foreign_edges[0]),),
+        ).fetchone()[0]
+        assert owner == other, f"a foreign row was re-owned as {owner!r}"
+
+        # And the other scope's epoch did not move, so its CSR is still
+        # correctly described by its own manifest.
+        assert mirror.current_epoch(conn, other) == before_other
+        assert mirror.current_epoch(conn, GROUP) > before_mine
