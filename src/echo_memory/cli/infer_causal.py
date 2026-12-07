@@ -57,6 +57,7 @@ import re
 from dataclasses import dataclass
 
 from echo_memory.cli.llm import ModelUnavailable, Provider, complete, provider_from_env
+from echo_memory.graph import mirror
 from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.logging import get_logger
 from echo_memory.ingestion.write_episode import VALID_CAUSAL_HINTS
@@ -513,6 +514,10 @@ def apply(conn, group_id: str, proposals: list[Proposal]) -> dict:
                          "hint": hint, "origin": ORIGIN}),),
         ).fetchall()
         changed = [str(edge_id) for (edge_id,) in rows]
+        # A causal hint is an edge column in the relational graph and the kind
+        # code in the CSR, so a hint set only in AGE would leave Echo Graph
+        # traversing by the old typing.
+        mirror.reconcile(conn, group_id, edges=changed)
         for edge_id in changed:
             _audit(
                 conn, group_id, "causal_hint_set", edge_id,
@@ -561,6 +566,7 @@ def clear(conn, group_id: str) -> dict:
         (json.dumps({"gid": group_id, "origin": ORIGIN}),),
     ).fetchall()
     removed = {str(edge_id) for (edge_id,) in rows}
+    mirror.reconcile(conn, group_id, edges=sorted(removed))
 
     cleared = []
     for edge_id, hint in before:

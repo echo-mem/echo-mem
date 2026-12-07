@@ -20,6 +20,7 @@ next person does not have to know that aliases exist to finish the job.
 
 import json
 
+from echo_memory.graph import mirror
 from echo_memory.infra.db import GRAPH_NAME as GRAPH
 
 
@@ -103,6 +104,9 @@ def unmerge(conn, group_id: str, session_id: str, node_id: str, alias: str) -> d
         $$, %s) AS (i agtype)""",
         (json.dumps({"nid": wanted, "gid": group_id, "aliases": remaining}),),
     ).fetchall()
+    # `aliases` is a real text[] column on graph_node and entity resolution
+    # reads it, so an alias removed only in AGE would keep matching here.
+    mirror.reconcile(conn, group_id, nodes=[str(wanted)])
 
     conn.execute(
         """INSERT INTO public.audit_entry

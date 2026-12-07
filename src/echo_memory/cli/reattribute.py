@@ -13,6 +13,7 @@ it's what provenance already records."""
 
 import json
 
+from echo_memory.graph import mirror
 from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.project import UNKNOWN as UNATTRIBUTED
 from echo_memory.infra.project import normalize
@@ -58,6 +59,7 @@ def reattribute(conn, group_id: str, session_id: str, project: str) -> int:
         $$, %s) AS (edge_id agtype)""",
         (json.dumps({"gid": group_id, "sid": session_id, "project": project}),),
     ).fetchall()
+    mirror.reconcile(conn, group_id, edges=[str(e) for (e,) in rows])
     return len(rows)
 
 
@@ -163,6 +165,7 @@ def reattribute_agent(conn, group_id: str, session_id: str) -> int:
             {"gid": group_id, "sid": session_id, "agent": agent, "unknown": UNATTRIBUTED}
         ),),
     ).fetchall()
+    mirror.reconcile(conn, group_id, edges=[str(e) for (e,) in rows])
     return len(rows)
 
 
