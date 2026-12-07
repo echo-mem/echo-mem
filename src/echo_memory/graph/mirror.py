@@ -73,6 +73,7 @@ SELECT n.id::text::bigint,
        '{{}}'::jsonb
   FROM {GRAPH}."Node" n
  WHERE n.id = ANY(%s::text[]::ag_catalog.graphid[])
+   AND n.properties OPERATOR(ag_catalog.->>) '"group_id"'::ag_catalog.agtype = %s
 ON CONFLICT (node_id) DO UPDATE SET
     group_id = EXCLUDED.group_id,
     name     = EXCLUDED.name,
@@ -87,6 +88,7 @@ ON CONFLICT (node_id) DO UPDATE SET
 _NODE_FORGET = f"""
 DELETE FROM public.graph_node
  WHERE node_id = ANY(%s::text[]::bigint[])
+   AND group_id = %s
    AND NOT EXISTS (
        SELECT 1 FROM {GRAPH}."Node" n
         WHERE n.id = graph_node.node_id::text::ag_catalog.graphid)
@@ -115,6 +117,7 @@ SELECT e.id::text::bigint,
        '{{}}'::jsonb
   FROM {GRAPH}."FACT" e
  WHERE e.id = ANY(%s::text[]::ag_catalog.graphid[])
+   AND e.properties OPERATOR(ag_catalog.->>) '"group_id"'::ag_catalog.agtype = %s
    AND (e.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype IS NULL) = %s
 ON CONFLICT (edge_id) DO UPDATE SET
     group_id           = EXCLUDED.group_id,
@@ -135,6 +138,7 @@ ON CONFLICT (edge_id) DO UPDATE SET
 _EDGE_FORGET = f"""
 DELETE FROM public.graph_edge
  WHERE edge_id = ANY(%s::text[]::bigint[])
+   AND group_id = %s
    AND NOT EXISTS (
        SELECT 1 FROM {GRAPH}."FACT" e
         WHERE e.id = graph_edge.edge_id::text::ag_catalog.graphid)
@@ -193,16 +197,26 @@ def current_epoch(conn, group_id: str) -> int:
     return int(row[0]) if row else 0
 
 
-def reconcile_nodes(conn, node_ids: Sequence[object]) -> None:
-    """Make `graph_node` agree with AGE about these node ids."""
+def reconcile_nodes(conn, group_id: str, node_ids: Sequence[object]) -> None:
+    """Make `graph_node` agree with AGE about these node ids, in this scope.
+
+    The scope predicate is not decoration. Without it an id from another
+    tenant would be reconciled here - harmlessly, because the row still lands
+    under its true owner, the group_id being copied from AGE rather than from
+    the caller - but `reconcile` would then bump THIS scope's epoch while the
+    other scope's mirror moved. That scope's CSR would keep passing
+    `matches_source` over a mirror that had changed underneath it, which is a
+    stale read nobody can see. Scoping makes the function do what its name
+    says instead of relying on every caller to pass ids it owns.
+    """
     ids = _ids(node_ids)
     if not ids:
         return
-    conn.execute(_NODE_UPSERT, (ids,))
-    conn.execute(_NODE_FORGET, (ids,))
+    conn.execute(_NODE_UPSERT, (ids, group_id))
+    conn.execute(_NODE_FORGET, (ids, group_id))
 
 
-def reconcile_edges(conn, edge_ids: Sequence[object]) -> None:
+def reconcile_edges(conn, group_id: str, edge_ids: Sequence[object]) -> None:
     """Make `graph_edge` agree with AGE about these edge ids.
 
     Retirements first, then live edges. The order is load-bearing and the
@@ -225,9 +239,9 @@ def reconcile_edges(conn, edge_ids: Sequence[object]) -> None:
     ids = _ids(edge_ids)
     if not ids:
         return
-    conn.execute(_EDGE_UPSERT, (ids, False))  # t_invalid IS NOT NULL: retired
-    conn.execute(_EDGE_UPSERT, (ids, True))  # t_invalid IS NULL: live
-    conn.execute(_EDGE_FORGET, (ids,))
+    conn.execute(_EDGE_UPSERT, (ids, group_id, False))  # retired
+    conn.execute(_EDGE_UPSERT, (ids, group_id, True))  # live
+    conn.execute(_EDGE_FORGET, (ids, group_id))
 
 
 def reconcile(
@@ -249,9 +263,9 @@ def reconcile(
     if not edges and not nodes:
         return
     if edges:
-        reconcile_edges(conn, edges)
+        reconcile_edges(conn, group_id, edges)
     if nodes:
-        reconcile_nodes(conn, nodes)
+        reconcile_nodes(conn, group_id, nodes)
     # After the tables, never before: a reader that saw the new epoch and the
     # old rows would rebuild from a graph that had not finished moving. Both
     # happen in one transaction, so the ordering only matters for the shape of
