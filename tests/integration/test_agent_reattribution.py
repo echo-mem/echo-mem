@@ -59,6 +59,12 @@ def _strip_author(conn, fact):
         $$, %s) AS (i agtype)""",
         (json.dumps({"fact": fact}),),
     ).fetchall()
+    # And from the mirror, which is what `agent_evidence` reads. The absent
+    # AGE key and a SQL NULL are the same condition, which is exactly what
+    # this file is about.
+    conn.execute(
+        "UPDATE public.graph_edge SET agent_id = NULL WHERE fact = %s", (fact,)
+    )
 
 
 def _author_of(conn, fact):
