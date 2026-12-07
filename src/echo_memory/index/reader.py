@@ -72,15 +72,14 @@ GRAPH: Final = "echo_memory"
 # equality operator explicitly, so the join resolves whatever the session is
 # set to - which lets the whole read drop its transaction and its SET LOCAL,
 # together 0.549 ms of round trips on every query.
-_ADDITIONS_SQL: Final = f"""
-    SELECT fe.edge_id::text::bigint, fe.embedding
+_ADDITIONS_SQL: Final = """
+    SELECT fe.edge_id, fe.embedding
       FROM public.fact_embedding fe
-      JOIN {GRAPH}."FACT" f ON f.id OPERATOR(ag_catalog.=) fe.edge_id
+      JOIN public.graph_edge f ON f.edge_id = fe.edge_id
      WHERE fe.group_id = %s
-       AND (f.properties OPERATOR(ag_catalog.->>) '"t_valid"'::ag_catalog.agtype)::bigint > %s
-       AND (f.properties OPERATOR(ag_catalog.->>) '"t_valid"'::ag_catalog.agtype)::bigint <= %s
-       AND ((f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype) IS NULL
-            OR (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype)::bigint > %s)
+       AND f.t_valid > %s
+       AND f.t_valid <= %s
+       AND (f.t_invalid IS NULL OR f.t_invalid > %s)
      LIMIT %s
 """
 
@@ -103,25 +102,24 @@ _ADDITIONS_SQL: Final = f"""
 # rather than a UNION with one LIMIT over the whole thing: bounding the two
 # together would let a burst of retractions crowd out the additions and
 # silently shorten the result.
-_DELTA_SQL: Final = f"""
+_DELTA_SQL: Final = """
     WITH additions AS (
-        SELECT fe.edge_id::text::bigint AS edge_id, fe.embedding AS embedding
+        SELECT fe.edge_id AS edge_id, fe.embedding AS embedding
           FROM public.fact_embedding fe
-          JOIN {GRAPH}."FACT" f ON f.id OPERATOR(ag_catalog.=) fe.edge_id
+          JOIN public.graph_edge f ON f.edge_id = fe.edge_id
          WHERE fe.group_id = %s
-           AND (f.properties OPERATOR(ag_catalog.->>) '"t_valid"'::ag_catalog.agtype)::bigint > %s
-           AND (f.properties OPERATOR(ag_catalog.->>) '"t_valid"'::ag_catalog.agtype)::bigint <= %s
-           AND ((f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype) IS NULL
-                OR (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype)::bigint > %s)
+           AND f.t_valid > %s
+           AND f.t_valid <= %s
+           AND (f.t_invalid IS NULL OR f.t_invalid > %s)
          LIMIT %s
     ), suppressions AS (
-        SELECT fe.edge_id::text::bigint AS edge_id, NULL::public.vector AS embedding
+        SELECT fe.edge_id AS edge_id, NULL::public.vector AS embedding
           FROM public.fact_embedding fe
-          JOIN {GRAPH}."FACT" f ON f.id OPERATOR(ag_catalog.=) fe.edge_id
+          JOIN public.graph_edge f ON f.edge_id = fe.edge_id
          WHERE fe.group_id = %s
-           AND (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype) IS NOT NULL
-           AND (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype)::bigint > %s
-           AND (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype)::bigint <= %s
+           AND f.t_invalid IS NOT NULL
+           AND f.t_invalid > %s
+           AND f.t_invalid <= %s
     )
     SELECT 'a' AS kind, edge_id, embedding FROM additions
     UNION ALL
@@ -129,14 +127,14 @@ _DELTA_SQL: Final = f"""
 """
 
 
-_SUPPRESSIONS_SQL: Final = f"""
-    SELECT fe.edge_id::text::bigint
+_SUPPRESSIONS_SQL: Final = """
+    SELECT fe.edge_id
       FROM public.fact_embedding fe
-      JOIN {GRAPH}."FACT" f ON f.id OPERATOR(ag_catalog.=) fe.edge_id
+      JOIN public.graph_edge f ON f.edge_id = fe.edge_id
      WHERE fe.group_id = %s
-       AND (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype) IS NOT NULL
-       AND (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype)::bigint > %s
-       AND (f.properties OPERATOR(ag_catalog.->>) '"t_invalid"'::ag_catalog.agtype)::bigint <= %s
+       AND f.t_invalid IS NOT NULL
+       AND f.t_invalid > %s
+       AND f.t_invalid <= %s
 """
 
 # How much deeper than `limit` the segment is asked to go before the delta is
@@ -271,19 +269,16 @@ def delta_size(conn, root: Path, group_id: str, *, now: int) -> tuple[int, int]:
     try:
         held = set(idx.edge_ids.tolist())
         with conn.transaction():
-            _set_search_path(conn)
             candidates = conn.execute(
-                f"""SELECT fe.edge_id::text::bigint
+                """SELECT fe.edge_id
                       FROM public.fact_embedding fe
-                      JOIN {GRAPH}."FACT" f ON f.id = fe.edge_id
+                      JOIN public.graph_edge f ON f.edge_id = fe.edge_id
                      WHERE fe.group_id = %s
-                       AND (f.properties ->> '"t_valid"'::agtype)::bigint > %s""",
+                       AND f.t_valid > %s""",
                 (group_id, idx.watermark),
             ).fetchall()
             sups = conn.execute(
-                _SUPPRESSIONS_SQL.replace(
-                    "SELECT fe.edge_id::text::bigint", "SELECT count(*)",
-                ),
+                _SUPPRESSIONS_SQL.replace("SELECT fe.edge_id", "SELECT count(*)"),
                 (group_id, idx.watermark, now),
             ).fetchone()[0]
         adds = sum(1 for (e,) in candidates if int(e) not in held)

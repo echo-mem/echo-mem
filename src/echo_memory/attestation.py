@@ -331,7 +331,7 @@ def attest(conn, group_id: str, edge_id: str) -> str:
     conn.execute(
         """INSERT INTO public.fact_attestation
                (edge_id, group_id, seq, prev_digest, digest, keyed)
-           VALUES (%s::graphid, %s, %s, %s, %s, %s)""",
+           VALUES (%s::bigint, %s, %s, %s, %s, %s)""",
         (edge_id, group_id, seq + 1, prev, value, keyed()),
     )
     return value
@@ -537,7 +537,7 @@ def _explain(conn, group_id: str, edge_id: str, attested_at) -> str | None:
         """SELECT mutation_type, to_char("timestamp", 'YYYY-MM-DD'), summary
              FROM public.audit_entry
             WHERE group_id = %s
-              AND affected_edge_ids && %s::text[]::graphid[]
+              AND affected_edge_ids && %s::text[]::bigint[]
               AND mutation_type::text = ANY(%s)
               AND "timestamp" >= %s
             ORDER BY "timestamp" DESC LIMIT 1""",
@@ -562,7 +562,7 @@ def unattested(conn, group_id: str) -> list[str]:
              WHERE {_GROUP.replace("properties", "e.properties")} = %s
                AND NOT EXISTS (
                    SELECT 1 FROM public.fact_attestation a
-                    WHERE a.edge_id = e.id)
+                    WHERE a.edge_id = e.id::text::bigint)
              ORDER BY e.id""",
         (group_id,),
     ).fetchall()

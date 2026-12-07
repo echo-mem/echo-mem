@@ -217,7 +217,7 @@ def merge(conn, group_id: str, session_id: str, keep_id: str, drop_id: str) -> d
         # the graph and silently stops being retrievable, which is the worst of
         # both outcomes.
         conn.execute(
-            """UPDATE public.fact_embedding SET edge_id = %s::text::graphid
+            """UPDATE public.fact_embedding SET edge_id = %s::bigint
                 WHERE edge_id::text = %s""",
             (new_edge, fact["edge_id"]),
         )
@@ -272,7 +272,7 @@ def merge(conn, group_id: str, session_id: str, keep_id: str, drop_id: str) -> d
         """INSERT INTO public.audit_entry
                (group_id, session_id, mutation_type, affected_node_id, summary,
                 resolution_detail)
-           VALUES (%s, %s, 'entity_resolved', %s::text::graphid, %s, %s)""",
+           VALUES (%s, %s, 'entity_resolved', %s::bigint, %s, %s)""",
         (
             group_id, session_id, str(keep_id),
             f"merged {drop_name!r} into {keep_name!r}",

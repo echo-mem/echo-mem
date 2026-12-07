@@ -146,6 +146,28 @@ def _validate(
 # had not yet been superseded.
 
 
+def live_clause_sql(alias: str, as_of: int | None) -> str:
+    """`live_clause`, against `graph_edge` rather than AGE's property map.
+
+    Same predicate, same instant semantics, two plain `bigint` columns
+    instead of two agtype extractions. Migration 0041 indexes both, so this
+    form is reachable by the planner where the agtype one never was.
+
+    It is a separate function rather than a flag on `live_clause` because the
+    two are not interchangeable at a call site: passing an AGE alias to this
+    one produces SQL that references columns the label table does not have,
+    which fails loudly, and that is the right outcome. A flag would make the
+    same mistake silent at the point it is easiest to make.
+    """
+    if as_of is None:
+        return f"{alias}.t_invalid IS NULL"
+    moment = int(as_of)
+    return (
+        f"({alias}.t_valid <= {moment} "
+        f"AND ({alias}.t_invalid IS NULL OR {alias}.t_invalid > {moment}))"
+    )
+
+
 def live_clause(alias: str, as_of: int | None) -> str:
     """The time predicate for one table alias.
 
@@ -373,13 +395,13 @@ def adaptive_cosine_floor(conn, group_id: str) -> float:
 # Held as a constant so the test that checks this query is still indexable
 # runs EXPLAIN on the same text the function executes, rather than on a copy
 # that can drift away from it. See tests/integration/test_vector_index.py.
-VECTOR_CANDIDATE_SQL = f"""
+VECTOR_CANDIDATE_SQL = """
         SELECT fe.edge_id::text, -(fe.embedding <#> %s::vector) AS score
         FROM public.fact_embedding fe
-        JOIN {GRAPH}."FACT" f ON f.id = fe.edge_id
+        JOIN public.graph_edge f ON f.edge_id = fe.edge_id
         WHERE fe.group_id = %s
-          AND {{live}}
-          {{only}}
+          AND {live}
+          {only}
         ORDER BY fe.embedding <#> %s::vector
         LIMIT %s
         """
@@ -402,7 +424,7 @@ def vector_candidate_sql(as_of: int | None = None, only: bool = False) -> str:
     fix.
     """
     return VECTOR_CANDIDATE_SQL.format(
-        live=live_clause("f", as_of), only=VECTOR_ONLY_CLAUSE if only else "",
+        live=live_clause_sql("f", as_of), only=VECTOR_ONLY_CLAUSE if only else "",
     )
 
 
@@ -1019,7 +1041,7 @@ def _missing_similarity(
         """SELECT fe.edge_id::text, -(fe.embedding <#> %s::vector)
              FROM public.fact_embedding fe
             WHERE fe.group_id = %s
-              AND fe.edge_id = ANY(SELECT unnest(%s::text[])::graphid)""",
+              AND fe.edge_id = ANY(SELECT unnest(%s::text[])::bigint)""",
         (embedding, group_id, list(edge_ids)),
     ).fetchall()
     return {str(edge_id): float(score) for edge_id, score in rows}

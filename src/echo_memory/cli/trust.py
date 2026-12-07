@@ -164,7 +164,7 @@ def _history(conn, group_id: str, edge_id: str) -> list[dict]:
         """SELECT id, state, verifier_kind, verifier_id, method, policy_id,
                   evidence_ids, expires_at, detail, verified_at
              FROM public.fact_verification
-            WHERE group_id = %s AND edge_id = %s::graphid
+            WHERE group_id = %s AND edge_id = %s::bigint
             ORDER BY id""",
         (group_id, edge_id),
     ).fetchall()

@@ -215,7 +215,7 @@ _CANDIDATE_SELECT = f"""
       FROM {GRAPH}."FACT" e
       JOIN {GRAPH}."Node" s ON s.id = e.start_id
       JOIN {GRAPH}."Node" t ON t.id = e.end_id
-      LEFT JOIN public.causal_hint_scan cs ON cs.edge_id = e.id
+      LEFT JOIN public.causal_hint_scan cs ON cs.edge_id = e.id::text::bigint
      WHERE (e.properties ->> '"group_id"'::agtype) = %s
        AND (e.properties ->> '"t_invalid"'::agtype) IS NULL
        AND (e.properties ->> '"causal_hint"'::agtype) IS NULL
@@ -247,7 +247,7 @@ def unexamined(conn, group_id: str) -> int:
     row = conn.execute(
         f"""SELECT count(*)
               FROM {GRAPH}."FACT" e
-              LEFT JOIN public.causal_hint_scan cs ON cs.edge_id = e.id
+              LEFT JOIN public.causal_hint_scan cs ON cs.edge_id = e.id::text::bigint
              WHERE (e.properties ->> '"group_id"'::agtype) = %s
                AND (e.properties ->> '"t_invalid"'::agtype) IS NULL
                AND (e.properties ->> '"causal_hint"'::agtype) IS NULL
@@ -269,7 +269,7 @@ def record(conn, group_id: str, edge_id: str, verdict: str, *,
     conn.execute(
         """INSERT INTO public.causal_hint_scan
                (edge_id, group_id, verdict, hint, quote, model)
-           VALUES (%s::text::graphid, %s, %s, %s, %s, %s)
+           VALUES (%s::bigint, %s, %s, %s, %s, %s)
            ON CONFLICT (edge_id) DO UPDATE
                SET group_id = EXCLUDED.group_id, verdict = EXCLUDED.verdict,
                    hint = EXCLUDED.hint, quote = EXCLUDED.quote,
@@ -470,7 +470,7 @@ def _audit(conn, group_id: str, mutation_type: str, edge_id: str, summary: str,
                (group_id, session_id, writer_version, mutation_type,
                 affected_edge_ids, summary, resolution_detail)
            VALUES (%s, %s, %s, %s::public.audit_mutation_type,
-                   %s::text[]::graphid[], %s, %s)""",
+                   %s::text[]::bigint[], %s, %s)""",
         (group_id, SESSION_ID, __writer_version__, mutation_type, [edge_id], summary, detail),
     )
 
@@ -526,7 +526,7 @@ def apply(conn, group_id: str, proposals: list[Proposal]) -> dict:
             )
             conn.execute(
                 """UPDATE public.causal_hint_scan SET applied_at = now()
-                    WHERE edge_id = %s::text::graphid""",
+                    WHERE edge_id = %s::bigint""",
                 (edge_id,),
             )
         applied += changed
@@ -579,7 +579,7 @@ def clear(conn, group_id: str) -> dict:
         conn.execute(
             """UPDATE public.causal_hint_scan
                   SET verdict = %s, applied_at = NULL
-                WHERE edge_id = %s::text::graphid""",
+                WHERE edge_id = %s::bigint""",
             (CLEARED, edge_id),
         )
         cleared.append((edge_id, hint))
