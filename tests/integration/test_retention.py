@@ -40,6 +40,12 @@ def _write(conn, fact: str = FACT, age_days: int = 0) -> str:
         # measures from. Backdating it is how a test reaches an age without
         # waiting, and it is also the real case: a fact can be recorded today
         # about something that happened last year.
+        #
+        # Both copies. `retention.due` reads `public.graph_edge`, which is
+        # what every reader now serves from; the AGE row is updated beside it
+        # because AGE is still the system of record until it is dropped. A
+        # fixture that backdated one copy would be describing a store that
+        # cannot exist.
         conn.execute(
             f"""UPDATE "echo_memory"."FACT"
                    SET properties = properties || (
@@ -48,6 +54,12 @@ def _write(conn, fact: str = FACT, age_days: int = 0) -> str:
                        || '}}')::agtype
                  WHERE id = %s::graphid""",
             (edge_id,),
+        )
+        conn.execute(
+            """UPDATE public.graph_edge
+                  SET t_valid = extract(epoch FROM now())::bigint - %s
+                WHERE edge_id = %s::bigint""",
+            (age_days * 86400, edge_id),
         )
     return edge_id
 
