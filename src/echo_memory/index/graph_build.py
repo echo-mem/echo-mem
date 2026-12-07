@@ -31,11 +31,12 @@ race rather than over a defect.
 What is NOT needed here, and is worth noticing
 ----------------------------------------------
 No `LOAD 'age'`, no `SET search_path = ag_catalog, ...`, no `::text::bigint`
-round trip through `graphid`. `build.py` needs all three, and says why: the
-join `f.id = fe.edge_id` compares two graphids and that operator lives in
-ag_catalog, a hazard this project has been caught by twice in migrations.
-These are plain bigint columns in `public`, so the whole class is absent. That
-is one of the quieter arguments for 0039.
+round trip through `graphid`. `build.py` needed all three when it joined AGE's
+label table: `f.id = fe.edge_id` compared two graphids and that operator lives
+in ag_catalog, a hazard this project has been caught by twice in migrations.
+These are plain bigint columns in `public`, so the whole class is absent -
+which is one of the quieter arguments for 0039, and `build.py` has since lost
+its SET LOCAL to the same move.
 
 Staleness, and why it is not patched
 ------------------------------------
