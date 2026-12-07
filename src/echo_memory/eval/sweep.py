@@ -84,13 +84,21 @@ def read_corpus(conn, group_id: str) -> list[tuple[str, str, str, str]]:
              JOIN public.graph_node a ON a.node_id = e.start_id
              JOIN public.graph_node b ON b.node_id = e.end_id
             WHERE e.group_id = %s AND e.t_invalid IS NULL
-            ORDER BY e.t_valid""",
+            ORDER BY e.t_valid, e.edge_id""",
         (group_id,),
     ).fetchall()
-    # Ordered by the database now. The Python sort existed because t_valid
-    # arrived as agtype and had to be parsed with a digit check first; a
-    # bigint column sorts in SQL, which is also stable across the whole set
-    # rather than only within the page the caller got.
+    # Ordered by the database now, and `edge_id` is not decoration. t_valid
+    # is a whole second, so a seeded corpus or a busy minute puts several
+    # facts on the same instant and the order among them is whatever the
+    # plan happens to produce. The Python sort this replaced was stable, so
+    # ties kept the order AGE returned them in - which is itself unspecified,
+    # so that was luck rather than a guarantee. Edge ids ascend with
+    # insertion, so this is the tiebreak that makes "oldest first" mean what
+    # the docstring above says it means.
+    #
+    # The old form also scored an unparseable instant as 0 with
+    # `int(str(t)) if str(t).isdigit() else 0`, sorting it to the front of a
+    # prefix. A bigint column cannot be unparseable.
     return [tuple(r) for r in rows]
 
 

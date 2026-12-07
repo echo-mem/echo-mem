@@ -55,6 +55,13 @@ def _strip_agent_id(conn, edge_id):
             RETURN id(e)
         $$) AS (n agtype)"""
     )
+    # And from the mirror, which is what `server._agent_of` reads. AGE has
+    # no key; `graph_edge.agent_id` is a nullable column, and a SQL NULL is
+    # the same condition - see `reattribute.agent_evidence`.
+    conn.execute(
+        "UPDATE public.graph_edge SET agent_id = NULL WHERE edge_id = %s::bigint",
+        (edge_id,),
+    )
 
 
 def test_an_unattributed_fact_is_not_reported_as_missing(migrated_db):
