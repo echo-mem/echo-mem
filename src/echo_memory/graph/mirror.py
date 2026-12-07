@@ -152,6 +152,47 @@ def _ids(values: Iterable[object]) -> list[str]:
     return [str(v) for v in values if v is not None]
 
 
+_BUMP_EPOCH = """
+INSERT INTO public.group_state (group_id, graph_epoch)
+VALUES (%s, 1)
+ON CONFLICT (group_id) DO UPDATE
+    SET graph_epoch = group_state.graph_epoch + 1
+RETURNING graph_epoch
+"""
+
+
+def bump_epoch(conn, group_id: str) -> int:
+    """Record that this scope's graph has moved.
+
+    Echo Graph cannot patch a stale CSR the way Echo Index patches a stale
+    ranking - one edge added since the build can join two components, and no
+    post-filter invents a path. So the reader needs an exact answer to "has
+    anything changed since the build", and this is it.
+
+    It lives here, in the one function every change to `graph_node` and
+    `graph_edge` passes through, rather than in each caller. Anything that
+    does not bump it also did not change the tables, so the counter cannot
+    drift from the thing it describes, and a writer added later gets this
+    without knowing it exists.
+
+    Deliberately NOT `write_episode_count`, which already exists and already
+    counts: it counts `write_episode` alone, so a merge or a reattribution
+    would leave the epoch unchanged and a stale CSR testing fresh. A structure
+    that is never used is a missed optimisation; one that is used while stale
+    is a wrong answer.
+    """
+    row = conn.execute(_BUMP_EPOCH, (group_id,)).fetchone()
+    return int(row[0])
+
+
+def current_epoch(conn, group_id: str) -> int:
+    """This scope's epoch, or 0 for a scope nothing has written."""
+    row = conn.execute(
+        "SELECT graph_epoch FROM public.group_state WHERE group_id = %s", (group_id,)
+    ).fetchone()
+    return int(row[0]) if row else 0
+
+
 def reconcile_nodes(conn, node_ids: Sequence[object]) -> None:
     """Make `graph_node` agree with AGE about these node ids."""
     ids = _ids(node_ids)
@@ -190,7 +231,11 @@ def reconcile_edges(conn, edge_ids: Sequence[object]) -> None:
 
 
 def reconcile(
-    conn, *, nodes: Sequence[object] = (), edges: Sequence[object] = ()
+    conn,
+    group_id: str,
+    *,
+    nodes: Sequence[object] = (),
+    edges: Sequence[object] = (),
 ) -> None:
     """Both, in the order a delete needs.
 
@@ -201,10 +246,23 @@ def reconcile(
     cannot get the order wrong by calling the two functions the other way
     round.
     """
+    if not edges and not nodes:
+        return
     if edges:
         reconcile_edges(conn, edges)
     if nodes:
         reconcile_nodes(conn, nodes)
+    # After the tables, never before: a reader that saw the new epoch and the
+    # old rows would rebuild from a graph that had not finished moving. Both
+    # happen in one transaction, so the ordering only matters for the shape of
+    # the argument, but the argument is the reason this is correct.
+    bump_epoch(conn, group_id)
 
 
-__all__ = ["reconcile", "reconcile_edges", "reconcile_nodes"]
+__all__ = [
+    "bump_epoch",
+    "current_epoch",
+    "reconcile",
+    "reconcile_edges",
+    "reconcile_nodes",
+]

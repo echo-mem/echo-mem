@@ -821,6 +821,7 @@ def write_episode(
             # performance structure into a wrong answer.
             mirror.reconcile(
                 conn,
+                group_id,
                 nodes=list(name_to_node_id.values()),
                 edges=[*edges_created, *(s["fact_id"] for s in superseded)],
             )

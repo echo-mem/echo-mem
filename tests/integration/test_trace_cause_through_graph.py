@@ -82,7 +82,7 @@ def _counting_csr():
         graph_reader.causal_step = original
 
 
-def _both(conn, embedder, tmp_path, monkeypatch, subject, *, expect_csr=False, **kw):
+def _both(conn, embedder, tmp_path, monkeypatch, subject, *, expect_csr=True, **kw):
     """The same call with the CSR off, then on.
 
     `expect_csr` is the part that makes this file mean anything. Comparing the
@@ -96,12 +96,11 @@ def _both(conn, embedder, tmp_path, monkeypatch, subject, *, expect_csr=False, *
     and `_causal_step` asks about `now`, so `fresh_as_of(now)` is false by
     construction. Sixteen green tests comparing SQL against SQL.
 
-    So the CSR path is now counted. It defaults to NOT requiring a hit,
-    because today there are none and these tests still usefully assert that
-    the two paths agree whenever the CSR does run. The current state is
-    pinned once, in `test_the_csr_serves_nothing_at_current_time` below, which
-    fails the day it starts working and forces this default to be revisited
-    rather than left as a permanent excuse.
+    So the CSR path is counted, and requiring a hit is the default. It was
+    briefly the opposite, with a pin recording that the CSR served 0 of 94;
+    migration 0042 and the epoch closed that, the pin failed as it was built
+    to, and this default was inverted as the pin instructed. Leaving it False
+    would have turned a temporary fact into a permanent excuse.
     """
     monkeypatch.setenv("ECHO_MEMORY_INDEX", "0")
     assert not index_config.enabled()
@@ -214,6 +213,17 @@ def test_a_write_since_the_build_falls_back_rather_than_answering_short(
         build_graph_scope(conn, tmp_path, GROUP)
         time.sleep(1.1)
 
+        # The index is switched off across this write so that it does NOT
+        # auto-rebuild, which is what leaves the segment stale. That is not a
+        # contrivance: `maintain.AUTO_BUILD_MAX` is 5,000, and a scope larger
+        # than that does not project on the write path at all - "spending six
+        # seconds projecting a 132,000-row scope inside somebody's
+        # write_episode is not a trade to make on their behalf". Both of the
+        # real scopes this engine serves are above that line, so a stale
+        # segment is their normal state between operator builds, and this is
+        # the case worth testing.
+        monkeypatch.setenv("ECHO_MEMORY_INDEX", "0")
+
         # A new link extending the chain one hop further back.
         write_episode(
             conn, GROUP, "tc-late",
@@ -227,9 +237,11 @@ def test_a_write_since_the_build_falls_back_rather_than_answering_short(
             {}, embedder, assume_new=True,
         )
 
+        # The whole point of this test is that the CSR declines, so it is the
+        # one place `expect_csr=False` is a statement rather than an excuse.
         sql, csr = _both(
             conn, embedder, tmp_path, monkeypatch, "the Friday revenue dip",
-            direction="upstream", max_hops=6,
+            direction="upstream", max_hops=6, expect_csr=False,
         )
 
     # The stale CSR declined, so both arms ran the same SQL and both see it.
@@ -243,27 +255,15 @@ def test_a_write_since_the_build_falls_back_rather_than_answering_short(
     )
 
 
-def test_the_csr_serves_nothing_at_current_time(migrated_db, tmp_path, monkeypatch):
-    """A pin on a known gap, written to fail when the gap closes.
+def test_the_csr_serves_a_current_time_read(migrated_db, tmp_path, monkeypatch):
+    """The inverse of the pin this replaces.
 
-    Measured 2026-12-07: across this file the CSR was consulted 94 times and
-    served 0. The cause is not a missing segment and is no longer a missing
-    writer - `write_episode` maintains `graph_edge` now. It is the freshness
-    contract. `build_graph_scope` records its watermark `WATERMARK_LAG`
-    seconds BEHIND the snapshot, `_causal_step` asks about `int(time.time())`,
-    and `fresh_as_of(moment)` is `moment <= watermark`, so a current-time read
-    is stale by at least sixty seconds by construction and always will be.
-
-    Backdating is right for Echo Index: it makes the segment and the delta
-    overlap rather than abut, so a transaction that commits after the snapshot
-    with an earlier `t_valid` lands in one half or the other. A traversal has
-    no delta to overlap with, so the same backdating buys nothing and costs
-    every current-time read.
-
-    This is a bare assert rather than an xfail. An xfail silently flips to
-    passing and nobody notices the day it is fixed; this fails loudly, names
-    the number, and makes whoever fixes it come back and invert the default on
-    `_both`.
+    Before migration 0042 the CSR was consulted 94 times across this file and
+    served 0, because freshness was `moment <= watermark` and the watermark is
+    recorded behind the snapshot - so a read about `now` was stale by
+    construction and always would be. Freshness is now the scope's epoch,
+    which answers "has anything changed since the build" exactly, and when
+    nothing has the structure is exact for any moment including now.
     """
     with connect(migrated_db) as conn:
         embedder = _seed(conn)
@@ -274,9 +274,81 @@ def test_the_csr_serves_nothing_at_current_time(migrated_db, tmp_path, monkeypat
         with _counting_csr() as served:
             causality.trace_cause(conn, GROUP, CHAIN[0][0], embedder)
 
-    assert served.calls > 0, "the CSR was not even consulted; this pin is measuring nothing"
-    assert served.hits == 0, (
-        f"the CSR served {served.hits} of {served.calls} reads at current time. If that is "
-        "intended, the freshness contract has been fixed - flip `_both`'s `expect_csr` "
-        "default back to True and delete this pin."
+    assert served.calls > 0, "the CSR was not consulted; this test is measuring nothing"
+    assert served.hits == served.calls, (
+        f"the CSR served only {served.hits} of {served.calls} current-time reads. "
+        "Freshness is the epoch now, so every one of them should have been served."
     )
+
+
+def test_a_write_after_the_build_makes_the_csr_refuse(migrated_db, tmp_path, monkeypatch):
+    """The epoch has to refuse as readily as it admits.
+
+    A traversal cannot be patched: one edge written since the build can join
+    two components and create a path no post-filter invents. So the whole
+    value of the epoch is that it goes stale the instant anything changes, and
+    a freshness test that only ever says yes is worse than the watermark it
+    replaced.
+    """
+    with connect(migrated_db) as conn:
+        embedder = _seed(conn)
+        build_graph_scope(conn, tmp_path, GROUP)
+        monkeypatch.setenv("ECHO_MEMORY_INDEX", "1")
+        monkeypatch.setenv("ECHO_MEMORY_INDEX_ROOT", str(tmp_path))
+
+        with _counting_csr() as before:
+            causality.trace_cause(conn, GROUP, CHAIN[0][0], embedder)
+        assert before.hits == before.calls and before.calls > 0
+
+        # Off across the write, so nothing auto-rebuilds and the segment is
+        # genuinely left behind. See the note in the test above: every scope
+        # over AUTO_BUILD_MAX lives this way between operator builds.
+        monkeypatch.setenv("ECHO_MEMORY_INDEX", "0")
+        write_episode(
+            conn, GROUP, "tc-late",
+            [{"name": "Late", "type": "event"}, {"name": "Thing", "type": "outcome"}],
+            [{"source": "Late", "target": "Thing", "relation_type": "caused",
+              "confidence": "extracted", "causal_hint": "led_to",
+              "fact": "Late -> Thing"}],
+            {}, embedder, assume_new=True,
+        )
+        monkeypatch.setenv("ECHO_MEMORY_INDEX", "1")
+
+        with _counting_csr() as after:
+            causality.trace_cause(conn, GROUP, CHAIN[0][0], embedder)
+
+    assert after.calls > 0, "the CSR was not consulted after the write"
+    assert after.hits == 0, (
+        f"the CSR served {after.hits} of {after.calls} reads from a segment built before "
+        "a write. A stale traversal invents paths; it must refuse."
+    )
+
+
+def test_a_segment_without_an_epoch_still_uses_the_watermark(migrated_db, tmp_path):
+    """Old segments fail closed, not open.
+
+    A segment written before 0042 carries no `source_version`. Treating an
+    unknown version as a match is how a stale graph starts answering, so the
+    reader falls back to the watermark for those - which refuses a
+    current-time read, exactly as it did before.
+    """
+    from echo_graph import ScopeGraph
+
+    with connect(migrated_db) as conn:
+        _seed(conn)
+        build_graph_scope(conn, tmp_path, GROUP)
+
+    g = ScopeGraph.open(tmp_path, GROUP)
+    assert g is not None
+    with g:
+        assert g.manifest.source_version is not None, "0042 should record one"
+        assert g.matches_source(g.manifest.source_version) is True
+        assert g.matches_source(g.manifest.source_version + 1) is False
+
+    from echo_graph.csr import GraphManifest
+
+    legacy = GraphManifest(
+        group_id=GROUP, generation=1, segment="x", n_nodes=1, n_edges=1, watermark=1
+    )
+    assert legacy.source_version is None
+    assert GraphManifest.from_json(legacy.to_json()).source_version is None

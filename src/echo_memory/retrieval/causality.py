@@ -154,7 +154,7 @@ def _causal_step(conn, group_id: str, nodes: list[str], upstream: bool) -> list[
     # tests that compare this function against the CSR cover the walk above it
     # by construction.
     from_csr = graph_reader.causal_step(
-        None, group_id, nodes, upstream=upstream, moment=int(time.time()),
+        conn, None, group_id, nodes, upstream=upstream, moment=int(time.time()),
     )
     if from_csr is not None:
         return from_csr
@@ -190,7 +190,7 @@ def _contradictions(conn, group_id: str, nodes: list[str]) -> list[str]:
     if not nodes:
         return []
     from_csr = graph_reader.contradictions(
-        None, group_id, nodes, moment=int(time.time()),
+        conn, None, group_id, nodes, moment=int(time.time()),
     )
     if from_csr is not None:
         return from_csr
