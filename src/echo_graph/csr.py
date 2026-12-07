@@ -198,6 +198,22 @@ class GraphManifest:
     n_nodes: int
     n_edges: int
     watermark: int
+    #: An opaque version of the SOURCE this CSR was projected from, supplied
+    #: by the caller and never interpreted here. A caller that can answer
+    #: "has the source changed since this was built" exactly - a row counter,
+    #: a transaction id, a content hash - should pass it, because `watermark`
+    #: cannot answer that question for a traversal.
+    #:
+    #: `watermark` is a moment, and a reader asking about NOW is always after
+    #: it. That is correct for a ranking, which patches the difference, and
+    #: useless for a traversal, which cannot: one edge added since the build
+    #: can join two components and create a path no post-filter invents, so
+    #: the reader has to refuse rather than patch, and a moment-based test
+    #: refuses every current-time read forever.
+    #:
+    #: None means the segment predates this field. `matches_source` then
+    #: returns False, because an unknown version has to mean "rebuild".
+    source_version: int | None = None
 
     def to_json(self) -> str:
         return json.dumps(
@@ -208,6 +224,7 @@ class GraphManifest:
                 "n_nodes": self.n_nodes,
                 "n_edges": self.n_edges,
                 "watermark": self.watermark,
+                "source_version": self.source_version,
             },
             indent=2,
             sort_keys=True,
@@ -227,6 +244,12 @@ class GraphManifest:
                 n_nodes=int(d["n_nodes"]),
                 n_edges=int(d["n_edges"]),
                 watermark=int(d["watermark"]),
+                # Absent in a segment written before this field existed. Read
+                # as None rather than defaulted to anything, so the reader
+                # fails closed instead of matching by accident.
+                source_version=(
+                    None if d.get("source_version") is None else int(d["source_version"])
+                ),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise EchoIndexError(f"unreadable graph manifest: {exc}") from exc
@@ -613,6 +636,23 @@ class ScopeGraph:
         reorder one. The honest responses are to rebuild or to fall back.
         """
         return moment <= self.manifest.watermark
+
+    def matches_source(self, version: int) -> bool:
+        """Whether the source is still exactly what this was projected from.
+
+        True means nothing has changed since the build, so the structure is
+        exact for ANY moment, including now - which `fresh_as_of` can never
+        say, because a moment-based test is always behind the clock.
+
+        False when the versions differ, and False when this segment carries
+        no version at all. The second case is a segment written before the
+        field existed, and treating an unknown version as a match is how a
+        stale graph starts answering.
+        """
+        return (
+            self.manifest.source_version is not None
+            and self.manifest.source_version == version
+        )
 
     # ---- identity --------------------------------------------------------
 
@@ -1185,6 +1225,7 @@ def publish_graph(
     hint: np.ndarray,
     conf: np.ndarray,
     watermark: int | None = None,
+    source_version: int | None = None,
 ) -> GraphManifest:
     """Build the CSR for one scope, write it, and make it current.
 
@@ -1240,6 +1281,7 @@ def publish_graph(
             n_nodes=int(node_ids.shape[0]),
             n_edges=int(edge_ids.shape[0]),
             watermark=int(time.time()) if watermark is None else int(watermark),
+            source_version=None if source_version is None else int(source_version),
         )
         write_manifest_atomically(d, GRAPH_MANIFEST_NAME, manifest.to_json())
     return manifest

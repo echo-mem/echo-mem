@@ -124,7 +124,7 @@ def test_reconcile_copies_every_column_a_create_wrote(migrated_db):
     with connect(migrated_db) as conn:
         _seed(conn)
         nodes, edges = _age_ids(conn)
-        mirror.reconcile(conn, nodes=nodes, edges=edges)
+        mirror.reconcile(conn, GROUP, nodes=nodes, edges=edges)
         assert _mirror_counts(conn) == (2, 1)
 
         row = conn.execute(
@@ -150,9 +150,9 @@ def test_reconcile_is_idempotent(migrated_db):
     with connect(migrated_db) as conn:
         _seed(conn)
         nodes, edges = _age_ids(conn)
-        mirror.reconcile(conn, nodes=nodes, edges=edges)
-        mirror.reconcile(conn, nodes=nodes, edges=edges)
-        mirror.reconcile(conn, nodes=nodes, edges=edges)
+        mirror.reconcile(conn, GROUP, nodes=nodes, edges=edges)
+        mirror.reconcile(conn, GROUP, nodes=nodes, edges=edges)
+        mirror.reconcile(conn, GROUP, nodes=nodes, edges=edges)
         assert _mirror_counts(conn) == (2, 1)
 
 
@@ -161,7 +161,7 @@ def test_reconcile_carries_a_change_across(migrated_db):
     with connect(migrated_db) as conn:
         _seed(conn)
         nodes, edges = _age_ids(conn)
-        mirror.reconcile(conn, nodes=nodes, edges=edges)
+        mirror.reconcile(conn, GROUP, nodes=nodes, edges=edges)
 
         conn.execute(
             f"""SELECT * FROM cypher('{GRAPH}', $$
@@ -170,7 +170,7 @@ def test_reconcile_carries_a_change_across(migrated_db):
             $$, %s) AS (r agtype)""",
             (f'{{"eid": {int(edges[0])}}}',),
         )
-        mirror.reconcile(conn, edges=edges)
+        mirror.reconcile(conn, GROUP, edges=edges)
 
         got = conn.execute(
             "SELECT t_invalid FROM public.graph_edge WHERE edge_id = %s",
@@ -185,21 +185,21 @@ def test_reconcile_removes_what_age_no_longer_has(migrated_db):
     with connect(migrated_db) as conn:
         _seed(conn)
         nodes, edges = _age_ids(conn)
-        mirror.reconcile(conn, nodes=nodes, edges=edges)
+        mirror.reconcile(conn, GROUP, nodes=nodes, edges=edges)
         assert _mirror_counts(conn) == (2, 1)
 
         conn.execute(
             f"""DELETE FROM {GRAPH}."FACT" WHERE id = ANY(%s::text[]::ag_catalog.graphid[])""",
             (edges,),
         )
-        mirror.reconcile(conn, edges=edges)
+        mirror.reconcile(conn, GROUP, edges=edges)
         assert _mirror_counts(conn) == (2, 0)
 
         conn.execute(
             f"""DELETE FROM {GRAPH}."Node" WHERE id = ANY(%s::text[]::ag_catalog.graphid[])""",
             (nodes,),
         )
-        mirror.reconcile(conn, nodes=nodes)
+        mirror.reconcile(conn, GROUP, nodes=nodes)
         assert _mirror_counts(conn) == (0, 0)
 
 
@@ -207,7 +207,7 @@ def test_an_unknown_id_is_harmless(migrated_db):
     with connect(migrated_db) as conn:
         _seed(conn)
         before = _mirror_counts(conn)
-        mirror.reconcile(conn, nodes=["999999999"], edges=["999999998"])
+        mirror.reconcile(conn, GROUP, nodes=["999999999"], edges=["999999998"])
         assert _mirror_counts(conn) == before, "an id AGE never had must change nothing"
 
 
@@ -218,7 +218,7 @@ def test_it_works_with_no_search_path_set(migrated_db):
         _seed(conn)
         nodes, edges = _age_ids(conn)
         conn.execute("SET LOCAL search_path = pg_catalog")
-        mirror.reconcile(conn, nodes=nodes, edges=edges)
+        mirror.reconcile(conn, GROUP, nodes=nodes, edges=edges)
         conn.execute('SET LOCAL search_path = ag_catalog, "$user", public')
         assert _mirror_counts(conn) == (2, 1)
 

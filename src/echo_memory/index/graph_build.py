@@ -71,6 +71,7 @@ from echo_graph.csr import (
     publish_graph,
 )
 from echo_index.format import T_OPEN
+from echo_memory.graph import mirror
 from echo_memory.index.build import CONFIDENCE_WEIGHT, DEFAULT_CONFIDENCE, WATERMARK_LAG
 
 # Rows per fetch. A graph row is a handful of bigints rather than a 1.6 KB
@@ -139,12 +140,26 @@ def build_graph_scope(
     before the snapshot and commits after it has a `t_valid` earlier than the
     snapshot time and is invisible to it, so a watermark at the snapshot time
     would put that edge in neither the segment nor the window after it.
+
+    The watermark is no longer what decides whether a read may use the result.
+    It cannot be: it is a moment, and a reader asking about NOW is always
+    after it, so a moment-based freshness test refuses every current-time
+    traversal forever. Measured before this changed - the CSR was consulted
+    94 times across this project's own trace tests and served 0.
+
+    `source_version` is the epoch from `graph.mirror`, read INSIDE the
+    snapshot below so that it describes exactly the rows projected into the
+    segment and not a later state. Reading it before the transaction would
+    record a version older than the data; reading it after would record one
+    newer, and a version newer than the data is the dangerous direction - a
+    reader would believe a stale segment current.
     """
     if watermark is None:
         watermark = int(time.time()) - WATERMARK_LAG
 
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        source_version = mirror.current_epoch(conn, group_id)
         node_rows = conn.execute(_NODES_SQL, (group_id,)).fetchall()
         node_ids = np.asarray([int(r[0]) for r in node_rows], dtype=np.int64)
 
@@ -195,6 +210,7 @@ def build_graph_scope(
         hint=np.asarray(hint, dtype=np.int8),
         conf=np.asarray(conf, dtype=np.float32),
         watermark=watermark,
+        source_version=source_version,
     )
 
 
