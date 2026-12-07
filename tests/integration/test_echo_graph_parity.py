@@ -61,7 +61,13 @@ def _rebackfill(url: str) -> None:
     test_relational_graph_backfill.py proves is faithful.
     """
     _alembic(url, "downgrade", "0038")
-    _alembic(url, "upgrade", "0039")
+    # Forward to HEAD, not to 0039. Stopping at 0039 replays the backfill but
+    # leaves the database a schema that no deployment ever runs: without 0041
+    # the relational graph is missing seven of AGE's indexes, and without 0042
+    # `group_state.graph_epoch` does not exist, so anything reading the epoch
+    # fails with UndefinedColumn. That was harmless only while nothing read
+    # it, which is exactly the kind of latency a fixture builds into a suite.
+    _alembic(url, "upgrade", "head")
 
 
 def _fact(source, target, text, *, hint=None, relation="relates_to"):
