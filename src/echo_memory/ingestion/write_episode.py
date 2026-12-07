@@ -9,6 +9,7 @@ import uuid
 import psycopg
 
 from echo_memory import attestation
+from echo_memory.graph import mirror
 from echo_memory.index import maintain as index_maintain
 from echo_memory.infra import graph_gate
 from echo_memory.infra.db import GRAPH_NAME as GRAPH
@@ -798,6 +799,31 @@ def write_episode(
                         affected_edge_ids=[new_edge_id],
                         summary=f"created: {fact['fact']}",
                     )
+
+            # Both halves of the graph, inside the same transaction that wrote
+            # the first one. Migration 0039 created `public.graph_node` and
+            # `public.graph_edge` and deliberately left this path alone, so
+            # the copy froze at migration time: Echo Graph projected a CSR
+            # from a table that had stopped tracking its source, every
+            # current-time read failed `fresh_as_of` and fell back, and the
+            # structure was correct and never used. This is where it stops
+            # being frozen.
+            #
+            # Reconciled by id rather than dual-written by value. The column
+            # mapping lives once, in `graph/mirror.py`, copied from 0039's own
+            # backfill; a caller cannot get the columns wrong because a caller
+            # never names them. It also makes the call idempotent and correct
+            # for a delete, where there are no values left to copy.
+            #
+            # Superseded edges are included: `_invalidate_edge` set `t_invalid`
+            # in AGE, and a mirror that missed it would keep answering with a
+            # fact the store has retired - the one divergence that turns a
+            # performance structure into a wrong answer.
+            mirror.reconcile(
+                conn,
+                nodes=list(name_to_node_id.values()),
+                edges=[*edges_created, *(s["fact_id"] for s in superseded)],
+            )
 
             if call_count == ONBOARDING_NUDGE_AT_COUNT:
                 digest_result = query_memory(conn, group_id, None, 5, embedder, digest=True)
