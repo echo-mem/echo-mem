@@ -57,7 +57,6 @@ from datetime import UTC, datetime
 from echo_memory import attestation
 from echo_memory.exchange import redact
 from echo_memory.exchange.redact import Policy
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.logging import get_logger
 
 _logger = get_logger("exchange.bundle")
@@ -279,51 +278,39 @@ def _check_version(version) -> None:
         )
 
 
-def _value(raw):
-    """One agtype property as a plain Python value.
-
-    An absent AGE property comes back as the agtype `null` rather than SQL
-    NULL, and the two have to read the same or the exported bytes would depend
-    on which code path produced them. `attestation._value` makes the same
-    conversion for the same reason; see the note there.
-    """
-    if raw is None or str(raw) == "null":
-        return None
-    return json.loads(str(raw))
-
-
 def live_facts(conn, group_id: str) -> list[dict]:
     """Every active fact in this scope, in the export row shape.
 
-    Read through Cypher rather than off the edge table, because `provenance`
-    is an agtype map and an agtype map cannot be cast to text - the
-    per-property projection is the only form that works. `attestation.claims_of`
-    reads facts the same way and for the same reason.
+    It used to go through Cypher, and the docstring then said the
+    per-property projection was "the only form that works" because an agtype
+    map cannot be cast to text. True of agtype; irrelevant to a jsonb column,
+    which psycopg hands back as a dict with nothing to decode. The reason is
+    gone and so is the cost that came with it: AGE expanded the MATCH before
+    filtering, so this walked every FACT edge in the database.
 
-    The cost that comes with that: AGE expands the MATCH before filtering, so
-    this walks every FACT edge in the database rather than using the
-    (group_id, ...) indexes migration 0013 created. Acceptable here and
-    nowhere on a read path - an export is one operator-invoked pass over one
-    scope, not something a query does.
+    The exported bytes must not change, because a manifest digest covers
+    them. `tests/integration/test_bundle_facts_parity.py` holds the Cypher
+    statement verbatim and compares the rows, for the same reason
+    `test_attestation_claims_parity.py` exists: an oracle that imported this
+    function would compare the new query against itself.
     """
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a)-[e:FACT]->(b)
-            WHERE e.group_id = $gid AND e.t_invalid IS NULL
-            RETURN id(e), e.relation_type, e.fact, e.confidence, e.causal_hint,
-                   e.t_valid, a.name, b.name, a.type, b.type, e.provenance,
-                   e.agent_id
-        $$, %s) AS (origin_fact_id agtype, relation_type agtype, fact agtype,
-                     confidence agtype, causal_hint agtype, t_valid agtype,
-                     source agtype, target agtype, source_type agtype,
-                     target_type agtype, provenance agtype, agent_id agtype)""",
-        (json.dumps({"gid": group_id}),),
+        """SELECT e.edge_id, e.relation_type, e.fact, e.confidence,
+                  e.causal_hint, e.t_valid, a.name, b.name, a.type, b.type,
+                  e.provenance, e.agent_id
+             FROM public.graph_edge e
+             JOIN public.graph_node a ON a.node_id = e.start_id
+             JOIN public.graph_node b ON b.node_id = e.end_id
+            WHERE e.group_id = %s AND e.t_invalid IS NULL""",
+        (group_id,),
     ).fetchall()
 
     out = []
     for row in rows:
-        values = [_value(x) for x in row]
-        fact = dict(zip((*FACT_FIELDS, "agent_id"), values, strict=True))
+        # No `_value`. Every column is a scalar psycopg types for us, and
+        # `provenance` is jsonb, which arrives as a dict - which is exactly
+        # what json.loads(str(agtype_map)) produced before.
+        fact = dict(zip((*FACT_FIELDS, "agent_id"), row, strict=True))
         # A graphid arrives as a number and leaves as a string. It is an
         # opaque label on the other side of the boundary, not an integer the
         # recipient does arithmetic on, and a JSON number large enough to lose
