@@ -18,6 +18,15 @@ Deliberately not automatic. It runs on two ids a human has confirmed, because
 the calibration says name similarity cannot make this call - confirmed-same and
 confirmed-distinct pairs overlap across the whole usable range - and merging is
 the direction that loses information.
+
+Still on AGE, reads and writes both, and that pairing is the reason. Every
+statement here is part of a read-modify-write: it reads ids or values out of
+the graph and writes them back in the same transaction. A read from
+`public.graph_edge` feeding a write to AGE would act on whatever the mirror
+last saw, so anything written to AGE since the last reconcile would be
+decided against stale input. A read-modify-write reads the half it writes.
+These move when the writes do, in the change that drops the extension. See
+`exchange/importer._record_origin` for the same note at the smallest case.
 """
 
 from __future__ import annotations

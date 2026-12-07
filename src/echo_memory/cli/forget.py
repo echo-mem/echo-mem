@@ -21,6 +21,17 @@ PREVIEW = 10
 
 
 def _preview(conn, group_id: str, edge_ids: list[str]) -> list[str]:
+    """What erasure is about to delete, read from the same half erasure read.
+
+    AGE, deliberately, and the only CLI read left on it. `erasure` finds its
+    targets in AGE because it is still the system of record and the cost of a
+    miss there is a fact that survives a deletion the store reported as done.
+    A preview that read `public.graph_edge` instead could show fewer facts
+    than the command is about to remove, which is the one direction a
+    confirmation prompt must never be wrong in.
+
+    It moves when erasure's reads move, in the change that drops AGE.
+    """
     if not edge_ids:
         return []
     rows = conn.execute(

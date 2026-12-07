@@ -431,6 +431,12 @@ def _set_origin(conn, edge_id: str, origin: str, origin_t_valid) -> None:
     origin's time. Keeping the origin's value in provenance means a reader can
     still ask when the exporter believed it, and nothing is lost.
     """
+    # Both halves stay on AGE until AGE goes, and the pairing is the reason.
+    # This is a read-modify-write: it reads `provenance`, adds keys and writes
+    # the map back. A read from `public.graph_edge` feeding a write to AGE
+    # would merge into whatever the mirror last saw, so any key written to AGE
+    # since the last reconcile would be silently dropped on the way back. A
+    # read-modify-write reads the half it writes.
     row = conn.execute(
         f"""SELECT * FROM cypher('{GRAPH}', $$
             MATCH ()-[e:FACT]->() WHERE id(e) = $eid RETURN e.provenance
