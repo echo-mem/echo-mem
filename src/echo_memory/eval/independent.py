@@ -549,7 +549,7 @@ def export_pool(conn, group_id: str, *, only: int | None = None,
         ids = pool(conn, q["id"], judged_by=judged_by)
         if not ids:
             continue
-        facts = _fetch_facts(conn, ids)
+        facts = _fetch_facts(conn, group_id, ids)
         lines += ["", "=" * 78, f"Q{q['id']}: {q['text']}", f"{len(ids)} fact(s)", ""]
         for edge_id in ids:
             fact = facts.get(edge_id)

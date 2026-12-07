@@ -963,7 +963,7 @@ def _digest_candidates(
     return [str(edge_id) for (edge_id,) in rows]
 
 
-def _fetch_facts(conn, edge_ids: list[str]) -> dict[str, dict]:
+def _fetch_facts(conn, group_id: str, edge_ids: list[str]) -> dict[str, dict]:
     """Batch-fetch fact/confidence/causal_hint/provenance/agent_id/project for a
     set of edge ids via one Cypher UNWIND query, not N+1 lookups.
 
@@ -978,11 +978,19 @@ def _fetch_facts(conn, edge_ids: list[str]) -> dict[str, dict]:
     if not edge_ids:
         return {}
     rows = conn.execute(
+        # Scoped, although every caller already derives its id list from a
+        # scoped query. This is the final hydration step for query_memory,
+        # trace_cause, judge and the eval pool, so it is the one read where a
+        # wrong id list becomes another tenant's fact text verbatim - and the
+        # predicate costs nothing, because `graph_edge_start_idx` leads with
+        # group_id. Defence in depth at the last door rather than trust in
+        # four callers.
         """SELECT e.edge_id::text, e.fact, e.confidence, e.causal_hint,
                   e.provenance, e.agent_id, e.project
              FROM public.graph_edge e
-            WHERE e.edge_id = ANY(%s::text[]::bigint[])""",
-        ([str(i) for i in edge_ids],),
+            WHERE e.group_id = %s
+              AND e.edge_id = ANY(%s::text[]::bigint[])""",
+        (group_id, [str(i) for i in edge_ids]),
     ).fetchall()
     # No `_agtype_str` here any more. These are text and jsonb columns, so
     # psycopg hands back str and dict directly; the decoder existed only to
@@ -1393,7 +1401,7 @@ def query_memory(
             if use_mmr else by_score[:top_k]
         )
 
-    facts_by_id = _fetch_facts(conn, ranked_ids)
+    facts_by_id = _fetch_facts(conn, group_id, ranked_ids)
     facts = [facts_by_id[edge_id] for edge_id in ranked_ids if edge_id in facts_by_id]
     # Score whatever the vector channel did not, so every returned fact has
     # one. Only on the query path: a digest ranks nothing and has no query to

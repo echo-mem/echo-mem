@@ -37,10 +37,10 @@ CONFIGURATIONS = {
 }
 
 
-def _facts(conn, edge_ids: list[str]) -> dict[str, dict]:
+def _facts(conn, group_id: str, edge_ids: list[str]) -> dict[str, dict]:
     from echo_memory.retrieval.query_memory import _fetch_facts
 
-    return _fetch_facts(conn, edge_ids)
+    return _fetch_facts(conn, group_id, edge_ids)
 
 
 def run(args, config, conn) -> int:
@@ -218,7 +218,7 @@ def _pool(conn, group_id: str, only: int | None, judged_by: str) -> int:
         pool = independent.pool(conn, q["id"], judged_by=judged_by)
         if not pool:
             continue
-        facts = _facts(conn, pool)
+        facts = _facts(conn, group_id, pool)
         print(f"\n\033[1mQ{q['id']}: {q['text']}\033[0m")
         print(f"  {len(pool)} fact(s) to judge. y = answers it, n = does not, s = skip, q = stop.\n")
         for edge_id in pool:
