@@ -276,7 +276,7 @@ def listing(conn, *, state: str | None = None, limit: int = 100) -> list[dict]:
                   created_at, promoted_at, revoked_at, detail
              FROM public.bundle_registry
             WHERE (%s::text IS NULL OR state = %s)
-            ORDER BY created_at DESC LIMIT %s""",
+            ORDER BY created_at DESC, bundle_id DESC LIMIT %s""",
         (state, state, limit),
     ).fetchall()
     keys = (

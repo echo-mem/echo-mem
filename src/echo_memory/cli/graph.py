@@ -28,7 +28,7 @@ def _fetch_active_facts(conn, group_id: str) -> list[dict]:
              JOIN public.graph_node a ON a.node_id = e.start_id
              JOIN public.graph_node b ON b.node_id = e.end_id
             WHERE e.group_id = %s AND e.t_invalid IS NULL
-            ORDER BY e.t_valid DESC""",
+            ORDER BY e.t_valid DESC, e.edge_id DESC""",
         (group_id,),
     ).fetchall()
     return [
