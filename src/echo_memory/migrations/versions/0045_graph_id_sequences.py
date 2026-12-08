@@ -1,14 +1,20 @@
-"""two sequences that mint graph ids, so AGE no longer has to
+"""re-seed the graph id sequences against AGE's counter, not just the rows
 
 Revision ID: 0045
 Revises: 0044
 Create Date: 2026-12-08
 
+0039 created `public.graph_node_id_seq` and `public.graph_edge_id_seq` and
+seeded each from `max(id)` of the table it had just backfilled. That is
+correct for every row that exists and wrong for one that does not, which is
+the case this migration exists for.
+
 Every node and every fact in every store carries an id AGE minted. Dropping
-the extension takes that away, and eleven columns across nine tables point at
-those values - `fact_embedding.edge_id`, `fact_attestation.edge_id`,
+the extension takes that minting away, and eleven columns across nine tables
+point at those values - `fact_embedding.edge_id`, `fact_attestation.edge_id`,
 `audit_entry.affected_edge_ids`, `node_embedding.node_id` and the rest - so
-whatever mints the next id has to agree with what minted the last one.
+whatever mints the next id has to agree with what minted the last one, and
+`max(id)` is not enough to know what that was.
 
 ## The encoding is kept, deliberately
 
@@ -36,16 +42,20 @@ facts in one deployment.
 
 ## Seeding
 
-`setval` takes the greatest of three numbers, because any one of them alone
-can be wrong:
+The sequences already exist on any store that ran 0039, so the CREATE here is
+a no-op and the `setval` is the whole content. `setval` takes the greatest of
+three numbers, because any one of them alone can be wrong:
 
 - the largest id in the relational table, which is the authority once the
   writers move, but is empty on a store that has not reconciled;
 - the largest id in AGE's label table, which covers rows the mirror never
   saw;
 - AGE's own counter, which is ahead of both when a transaction took an id and
-  rolled back. Reusing such an id would be a collision with a row that may
-  still be referenced from `audit_entry`.
+  rolled back. **This is the one 0039 missed.** AGE's counter is not
+  transactional, so a write that took an id and rolled back leaves the
+  counter advanced with no row behind it. Seeding from the rows alone hands
+  that id out again - to a different fact, while `audit_entry` is
+  append-only and may already name it.
 
 This runs while AGE is still installed, on purpose: it reads AGE's counter.
 A later migration drops the extension and cannot recover these numbers.

@@ -536,11 +536,12 @@ one hop graph expansion that was measured ships off, because it scored worse.
 **Interface** [Model Context Protocol](https://modelcontextprotocol.io), so any compliant
 agent reads and writes the same graph.
 
-**What it all sits on** One PostgreSQL instance, with `pgvector` and Apache AGE, from a
-single local agent up to an organisation wide shared graph, with no forced migration
-later. The substrate is deliberately ordinary and is not where the work is: there is
-nothing new for anyone to operate, back up or learn, and no second engine to introduce
-into a stack that already has one.
+**What it all sits on** One PostgreSQL instance, with `pgvector`, from a single local
+agent up to an organisation wide shared graph, with no forced migration later. The
+substrate is deliberately ordinary and is not where the work is: there is nothing new for
+anyone to operate, back up or learn, and no second engine to introduce into a stack that
+already has one. The graph is two ordinary tables rather than a graph extension, which is
+what lets a managed Postgres host it.
 
 ## Status
 
@@ -597,9 +598,12 @@ already had.
 
 The reasoning, since a project that changes its licence twice owes you one: the restriction
 was protecting the wrong thing. What makes this hard to run is not the source, it is a
-Postgres with Apache AGE and pgvector that somebody has to operate, back up and upgrade.
+Postgres with `pgvector` that somebody has to operate, back up and upgrade.
 [The hosted plan](https://echo-mem.com) sells exactly that and is unaffected by the
-licence. Meanwhile the restriction was costing the thing the project most needs, which is
+licence. That burden is smaller than it was - dropping Apache AGE removed the custom
+Postgres image, so a managed database can run this now - and the argument is weaker for
+it, which is worth saying plainly rather than leaving a sentence standing that was
+written when the answer was harder. Meanwhile the restriction was costing the thing the project most needs, which is
 for people to be able to use it without reading a grant first.
 
 What is not Apache 2.0 is the hosted service itself: the metering, billing and tenancy that
