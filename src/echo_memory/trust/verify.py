@@ -83,40 +83,48 @@ def record(conn, group_id: str, edge_id: str, state: str, *,
     is attested in a second step is attested for the rows nobody is
     suspicious about.
     """
-    if state not in states.ALL_STATES:
-        raise VerificationError(
-            f"unknown trust state {state!r}; one of {list(states.ALL_STATES)}"
-        )
-    if verifier_kind not in states.VERIFIER_KINDS:
-        raise VerificationError(
-            f"unknown verifier kind {verifier_kind!r}; one of "
-            f"{list(states.VERIFIER_KINDS)}"
-        )
+    # One transaction, and the advisory lock inside is the reason.
+    # `pg_advisory_xact_lock` is transaction scoped and these connections are
+    # autocommit, so without this the lock is released by the statement that
+    # takes it and two concurrent callers can read the same chain head. The
+    # unique index on (group_id, seq) still refuses the fork, so the failure
+    # is loud rather than silent - but a caller waiting is better than a
+    # caller erroring, and that is what the lock was for.
+    with conn.transaction():
+        if state not in states.ALL_STATES:
+            raise VerificationError(
+                f"unknown trust state {state!r}; one of {list(states.ALL_STATES)}"
+            )
+        if verifier_kind not in states.VERIFIER_KINDS:
+            raise VerificationError(
+                f"unknown verifier kind {verifier_kind!r}; one of "
+                f"{list(states.VERIFIER_KINDS)}"
+            )
 
-    row = conn.execute(
-        """INSERT INTO public.fact_verification
-               (edge_id, group_id, state, verifier_kind, verifier_id, method,
-                policy_id, evidence_ids, scope, expires_at, detail)
-           VALUES (%s::bigint, %s, %s, %s, %s, %s, %s, %s, %s::jsonb,
-                   %s::timestamptz, %s)
-           RETURNING id""",
-        (edge_id, group_id, state, verifier_kind, verifier_id, method,
-         policy_id, list(evidence_ids),
-         json.dumps(scope) if scope is not None else None,
-         expires_at, detail),
-    ).fetchone()
-    verification_id = int(row[0])
-    vattest.attest(conn, group_id, verification_id)
-    _logger.info(
-        "verification_recorded",
-        extra={"fields": {
-            "group_id": group_id, "edge_id": edge_id, "state": state,
-            "verifier_kind": verifier_kind, "verifier_id": verifier_id,
-            "verification_id": verification_id,
-            "n_evidence": len(list(evidence_ids)),
-        }},
-    )
-    return verification_id
+        row = conn.execute(
+            """INSERT INTO public.fact_verification
+                   (edge_id, group_id, state, verifier_kind, verifier_id, method,
+                    policy_id, evidence_ids, scope, expires_at, detail)
+               VALUES (%s::bigint, %s, %s, %s, %s, %s, %s, %s, %s::jsonb,
+                       %s::timestamptz, %s)
+               RETURNING id""",
+            (edge_id, group_id, state, verifier_kind, verifier_id, method,
+             policy_id, list(evidence_ids),
+             json.dumps(scope) if scope is not None else None,
+             expires_at, detail),
+        ).fetchone()
+        verification_id = int(row[0])
+        vattest.attest(conn, group_id, verification_id)
+        _logger.info(
+            "verification_recorded",
+            extra={"fields": {
+                "group_id": group_id, "edge_id": edge_id, "state": state,
+                "verifier_kind": verifier_kind, "verifier_id": verifier_id,
+                "verification_id": verification_id,
+                "n_evidence": len(list(evidence_ids)),
+            }},
+        )
+        return verification_id
 
 
 def states_of(conn, group_id: str, edge_ids: Sequence[str], *,

@@ -4,22 +4,23 @@ The review queue could say "these two are the same entity" and nothing could
 act on it, so a confirmed duplicate stayed two nodes and every later mention had
 to pick between them. This is the missing half of `unmerge`.
 
-The part that needs testing is not the graph edit. Apache AGE cannot move a
-relationship's endpoints, so each fact is recreated and the original deleted,
-which changes its edge id - and `fact_embedding` is keyed by edge id. Miss that
-and the fact still exists in the graph and silently stops being retrievable,
-which is worse than losing it outright.
+The part that needs testing is not the graph edit. A merge repoints each
+fact's endpoint with an UPDATE, so the edge id is stable and `fact_embedding`,
+which is keyed by edge id, follows it for free. That is new: a Cypher
+relationship's endpoints are not assignable, so through Apache AGE each fact
+had to be recreated and the original deleted, and the vector carried across by
+hand. Miss that and the fact still existed in the graph and silently stopped
+being retrievable, which is worse than losing it outright. The invariant is
+asserted here either way, because it is the invariant and not the mechanism
+that matters.
 """
 
 from __future__ import annotations
-
-import json
 
 import pytest
 from fake_embedder import REFERENCE, VectorEmbedder
 
 from echo_memory.cli.merge import MergeError, merge
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.resolution import _exact_match
 from echo_memory.ingestion.write_episode import write_episode
@@ -53,12 +54,11 @@ def _write(conn, group, source, target, fact, session="s1"):
 
 def _id(conn, group, name):
     row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node {{group_id: $gid}}) WHERE n.name = $name RETURN id(n)
-        $$, %s) AS (i agtype)""",
-        (json.dumps({"gid": group, "name": name}),),
+        """SELECT node_id::text FROM public.graph_node
+            WHERE group_id = %s AND name = %s""",
+        (group, name),
     ).fetchone()
-    return str(row[0]) if row else None
+    return row[0] if row else None
 
 
 def _split_store(conn):
@@ -71,12 +71,11 @@ def _split_store(conn):
 
 def _facts_on(conn, node_id):
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a)-[e:FACT]->(b) WHERE id(a) = $nid OR id(b) = $nid RETURN e.fact
-        $$, %s) AS (f agtype)""",
-        (json.dumps({"nid": int(node_id)}),),
+        """SELECT fact FROM public.graph_edge
+            WHERE start_id = %s::bigint OR end_id = %s::bigint""",
+        (node_id, node_id),
     ).fetchall()
-    return {str(r[0]).strip('"') for r in rows}
+    return {r[0] for r in rows}
 
 
 def test_every_fact_follows_the_entity(migrated_db):
@@ -91,26 +90,26 @@ def test_every_fact_follows_the_entity(migrated_db):
 
 
 def test_the_vectors_follow_the_facts(migrated_db):
-    """The failure this is really guarding. A recreated edge has a new id, and
-    fact_embedding is keyed by edge id - leave it behind and the fact is in the
-    graph, invisible to retrieval, with nothing to show anything is wrong."""
+    """The failure this is really guarding, and the one repointing removed. A
+    recreated edge had a new id, and fact_embedding is keyed by edge id - leave
+    it behind and the fact is in the graph, invisible to retrieval, with
+    nothing to show anything is wrong. An UPDATE keeps the id, so holding this
+    is now free; it is still asserted, because a later change to how a merge
+    moves a fact would break it silently."""
     with connect(migrated_db) as conn:
         keep, drop = _split_store(conn)
         merge(conn, GROUP, "s-merge", keep, drop)
 
         orphaned = conn.execute(
-            f"""SELECT count(*) FROM public.fact_embedding fe
+            """SELECT count(*) FROM public.fact_embedding fe
                  WHERE NOT EXISTS (
-                     SELECT 1 FROM cypher('{GRAPH}', $$
-                         MATCH ()-[e:FACT]->() RETURN id(e) $$) AS t(i agtype)
-                     WHERE t.i::text = fe.edge_id::text)"""
+                     SELECT 1 FROM public.graph_edge e
+                      WHERE e.edge_id = fe.edge_id)"""
         ).fetchone()[0]
         assert orphaned == 0, "a vector was left pointing at a deleted edge"
 
         edges = conn.execute(
-            f"""SELECT count(*) FROM cypher('{GRAPH}', $$
-                MATCH ()-[e:FACT {{group_id: '{GROUP}'}}]->() RETURN id(e)
-            $$) AS (i agtype)"""
+            "SELECT count(*) FROM public.graph_edge WHERE group_id = %s", (GROUP,)
         ).fetchone()[0]
         vectors = conn.execute(
             "SELECT count(*) FROM public.fact_embedding WHERE group_id = %s", (GROUP,)
@@ -131,17 +130,51 @@ def test_the_dropped_name_still_resolves_to_the_survivor(migrated_db):
 
 
 def test_the_merge_is_in_the_audit_log(migrated_db):
+    """One `entity_resolved` for the merge itself, plus one `fact_superseded`
+    for each fact the merge retired.
+
+    `_split_store` leaves KEEP->KEEP and DROP->DROP, which become the same
+    (start, end, relation) tuple once DROP is folded in, so exactly one fact
+    is retired by `graph_edge_active_uniq`. That retirement is a supersession
+    and the log is the only place anybody would look for it: a merge that
+    recorded only "entities merged" would leave a claim's disappearance
+    unexplained in the record that exists to explain it.
+    """
     with connect(migrated_db) as conn:
         keep, drop = _split_store(conn)
         merge(conn, GROUP, "s-merge", keep, drop)
 
-        rows = conn.execute(
-            """SELECT mutation_type::text, summary FROM public.audit_entry
-                WHERE session_id = 's-merge'"""
-        ).fetchall()
+        rows = dict(
+            conn.execute(
+                """SELECT mutation_type::text, summary FROM public.audit_entry
+                    WHERE session_id = 's-merge'"""
+            ).fetchall()
+        )
 
-    assert len(rows) == 1
-    assert DROP in rows[0][1] and KEEP in rows[0][1]
+    assert set(rows) == {"entity_resolved", "fact_superseded"}, rows
+    assert DROP in rows["entity_resolved"] and KEEP in rows["entity_resolved"]
+    assert DROP in rows["fact_superseded"] and KEEP in rows["fact_superseded"]
+
+
+def test_a_retired_fact_keeps_its_text_in_the_audit_entry(migrated_db):
+    """`before_fact`, because after the retirement the row still exists but
+    `attestation._explain` and a human reading the log both want to know WHAT
+    was retired, and an id alone does not say."""
+    with connect(migrated_db) as conn:
+        keep, drop = _split_store(conn)
+        merge(conn, GROUP, "s-merge", keep, drop)
+
+        before, edge_ids = conn.execute(
+            """SELECT before_fact, affected_edge_ids FROM public.audit_entry
+                WHERE session_id = 's-merge' AND mutation_type = 'fact_superseded'"""
+        ).fetchone()
+        retired = conn.execute(
+            "SELECT t_invalid FROM public.graph_edge WHERE edge_id = %s",
+            (edge_ids[0],),
+        ).fetchone()[0]
+
+    assert before, "the entry names no fact text"
+    assert retired is not None, "the entry names a fact that is still live"
 
 
 def test_a_node_cannot_be_merged_into_itself(migrated_db):
@@ -169,19 +202,20 @@ def test_another_scopes_node_is_refused(migrated_db):
 
 
 def test_facts_keep_their_provenance(migrated_db):
-    """A recreated edge is the same fact. Losing who wrote it, when, or in what
-    project would make a repair look like a rewrite."""
+    """A repointed edge is the same fact. Losing who wrote it, when, or in what
+    project would make a repair look like a rewrite. A merge used to rebuild
+    the property map key by key, so this guarded against the rebuild dropping
+    one; it now guards against the UPDATE touching anything but the
+    endpoints."""
     with connect(migrated_db) as conn:
         keep, drop = _split_store(conn)
         merge(conn, GROUP, "s-merge", keep, drop)
 
         rows = conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH ()-[e:FACT {{group_id: $gid}}]->()
-                WHERE e.fact = $fact
-                RETURN e.agent_id, e.project, e.provenance.session_id, e.confidence
-            $$, %s) AS (a agtype, p agtype, s agtype, c agtype)""",
-            (json.dumps({"gid": GROUP, "fact": DROP_FACT}),),
+            """SELECT agent_id, project, provenance ->> 'session_id', confidence
+                 FROM public.graph_edge
+                WHERE group_id = %s AND fact = %s""",
+            (GROUP, DROP_FACT),
         ).fetchone()
 
-    assert [str(x).strip('"') for x in rows] == ["claude-code", "echo-mem", "s1", "extracted"]
+    assert list(rows) == ["claude-code", "echo-mem", "s1", "extracted"]

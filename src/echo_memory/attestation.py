@@ -72,6 +72,7 @@ import json
 import os
 from dataclasses import dataclass, field
 
+from echo_memory.infra.graphlock import require_transaction
 from echo_memory.infra.logging import get_logger
 
 _logger = get_logger("attestation")
@@ -326,6 +327,7 @@ def attest(conn, group_id: str, edge_id: str) -> str:
     because scopes are tenants, and one account's writes must not be able to
     block another's.
     """
+    require_transaction(conn, "attestation.attest")
     conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (group_id,))
     seq, prev = head(conn, group_id)
     body = canonical(claims_of(conn, group_id, edge_id))
@@ -580,7 +582,15 @@ def backfill(conn, group_id: str) -> int:
     `init-db` does quietly, where it would look like the facts had been
     attested all along.
     """
-    ids = unattested(conn, group_id)
-    for edge_id in ids:
-        attest(conn, group_id, edge_id)
-    return len(ids)
+    # One transaction, and the advisory lock inside is the reason.
+    # `pg_advisory_xact_lock` is transaction scoped and these connections are
+    # autocommit, so without this the lock is released by the statement that
+    # takes it and two concurrent callers can read the same chain head. The
+    # unique index on (group_id, seq) still refuses the fork, so the failure
+    # is loud rather than silent - but a caller waiting is better than a
+    # caller erroring, and that is what the lock was for.
+    with conn.transaction():
+        ids = unattested(conn, group_id)
+        for edge_id in ids:
+            attest(conn, group_id, edge_id)
+        return len(ids)

@@ -58,6 +58,7 @@ import os
 from dataclasses import dataclass, field
 
 from echo_memory.infra import graphlock
+from echo_memory.infra.graphlock import require_transaction
 from echo_memory.infra.logging import get_logger
 
 _logger = get_logger("vattest")
@@ -267,6 +268,7 @@ def attest(conn, group_id: str, verification_id: int) -> str:
     # ordinary latency. This chain is new, so nothing deployed holds the old
     # key and there is no transition to manage. The two older locks in this
     # package deliberately stay on hashtext; see graphlock.lock_key.
+    require_transaction(conn, "vattest.attest")
     conn.execute(
         "SELECT pg_advisory_xact_lock(%s::bigint)",
         (graphlock.lock_key("verify", group_id),),
