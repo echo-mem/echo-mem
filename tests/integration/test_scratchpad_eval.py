@@ -22,7 +22,6 @@ import pytest
 
 from echo_memory.eval import scratchpad_eval
 from echo_memory.eval.retrieval import SHAPE_ENTITY_PAIR, SHAPE_PROSE, build_cases
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.embeddings import LocalEmbedder
 from echo_memory.ingestion.write_episode import write_episode
@@ -143,11 +142,10 @@ def seeded(migrated_db):
 def test_the_corpus_is_what_it_claims_to_be(seeded):
     conn, _ = seeded
     total, live = conn.execute(
-        f"""SELECT count(*),
-                   count(*) FILTER (
-                       WHERE (e.properties ->> '"t_invalid"'::agtype) IS NULL)
-              FROM {GRAPH}."FACT" e
-             WHERE (e.properties ->> '"group_id"'::agtype) = %s""",
+        """SELECT count(*),
+                  count(*) FILTER (WHERE e.t_invalid IS NULL)
+             FROM public.graph_edge e
+            WHERE e.group_id = %s""",
         (GROUP,),
     ).fetchone()
 

@@ -21,24 +21,21 @@ PREVIEW = 10
 
 
 def _preview(conn, group_id: str, edge_ids: list[str]) -> list[str]:
-    """What erasure is about to delete, read from the same half erasure read.
+    """What erasure is about to delete, read from where erasure reads it.
 
-    AGE, deliberately, and the only CLI read left on it. `erasure` finds its
-    targets in AGE because it is still the system of record and the cost of a
-    miss there is a fact that survives a deletion the store reported as done.
-    A preview that read `public.graph_edge` instead could show fewer facts
-    than the command is about to remove, which is the one direction a
-    confirmation prompt must never be wrong in.
-
-    It moves when erasure's reads move, in the change that drops AGE.
+    This was the last read in the CLI still on AGE, and it was there because
+    erasure was: a preview that could show FEWER facts than the command is
+    about to remove is wrong in the one direction a confirmation prompt may
+    not be. Both read `public.graph_edge` now, which is the same guarantee
+    with one copy instead of two.
     """
     if not edge_ids:
         return []
     rows = conn.execute(
-        f"""SELECT (properties ->> '"fact"'::agtype)
-              FROM {erasure.GRAPH}."FACT"
-             WHERE id = ANY(%s::text[]::graphid[])
-             ORDER BY id
+        """SELECT fact
+              FROM public.graph_edge
+             WHERE edge_id = ANY(%s::text[]::bigint[])
+             ORDER BY edge_id
              LIMIT %s""",
         (edge_ids, PREVIEW),
     ).fetchall()

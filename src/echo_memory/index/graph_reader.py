@@ -22,7 +22,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from echo_graph.csr import ScopeGraph
-from echo_memory.graph import mirror
+from echo_memory.graph import epoch as graph_epoch
 from echo_memory.index import config
 from echo_memory.infra.logging import get_logger
 
@@ -58,7 +58,7 @@ def _open(conn, root: Path | None, group_id: str, moment: int) -> ScopeGraph | N
     if g.manifest.source_version is None:
         fresh = g.fresh_as_of(moment)
     else:
-        fresh = g.matches_source(mirror.current_epoch(conn, group_id))
+        fresh = g.matches_source(graph_epoch.current_epoch(conn, group_id))
     if not fresh:
         g.close()
         return None

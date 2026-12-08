@@ -23,7 +23,6 @@ be the thing retrieval runs against in production.
 
 from __future__ import annotations
 
-import json
 import uuid
 from dataclasses import dataclass
 
@@ -34,7 +33,6 @@ from echo_memory.eval.retrieval import (
     corpus_tokens,
     run,
 )
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.ingestion.write_episode import write_episode
 
 # Halving down from the full store rather than fixed absolute sizes: the
@@ -164,10 +162,12 @@ SCOPE_TABLES = (
     "fact_attestation",
     "fact_embedding",
     "fact_verification",
-    # Migration 0039's relational graph. Edges before nodes - there is no
-    # foreign key between them today, but the ordering is the same one the
-    # Cypher wipe above relies on `DETACH` for, and a list that happens to be
-    # safe is worse documentation than a list that is deliberately ordered.
+    # The graph itself. Edges before nodes: there is no foreign key between
+    # them today, but `graph_build` refuses to project a CSR over an edge
+    # whose endpoint is missing rather than inventing a node, and a list that
+    # happens to be safe is worse documentation than one deliberately
+    # ordered. This used to be preceded by a Cypher DETACH DELETE over AGE,
+    # which is where the ordering requirement came from.
     "graph_edge",
     "graph_node",
     "group_state",
@@ -194,15 +194,9 @@ def drop_scope(conn, scope: str) -> None:
             f"(SELECT id FROM public.eval_question WHERE group_id = %s)",
             (scope,),
         )
-    # The graph before the tables that describe it, so a failure part way
-    # through cannot leave rows pointing at nodes that are already gone.
-    conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node) WHERE n.group_id = $gid
-            DETACH DELETE n RETURN 1
-        $$, %s) AS (x agtype)""",
-        (json.dumps({"gid": scope}),),
-    ).fetchall()
+    # `graph_edge` before `graph_node`, which SCOPE_TABLES already orders,
+    # so a failure part way through cannot leave an edge pointing at a node
+    # that is already gone.
     for table in SCOPE_TABLES:
         conn.execute(f"DELETE FROM public.{table} WHERE group_id = %s", (scope,))
 

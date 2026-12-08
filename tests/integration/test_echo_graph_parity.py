@@ -51,25 +51,6 @@ def _alembic(url: str, *argv: str) -> None:
     )
 
 
-def _rebackfill(url: str) -> None:
-    """Re-run migration 0039 over data that now exists.
-
-    `migrated_db` takes the database to head before anything is written, so
-    0039's backfill runs over an empty graph. Stepping back to 0038 and
-    forward again runs the same SQL over the seeded store - which is the
-    transformation a real deployment performs, and the one
-    test_relational_graph_backfill.py proves is faithful.
-    """
-    _alembic(url, "downgrade", "0038")
-    # Forward to HEAD, not to 0039. Stopping at 0039 replays the backfill but
-    # leaves the database a schema that no deployment ever runs: without 0041
-    # the relational graph is missing seven of AGE's indexes, and without 0042
-    # `group_state.graph_epoch` does not exist, so anything reading the epoch
-    # fails with UndefinedColumn. That was harmless only while nothing read
-    # it, which is exactly the kind of latency a fixture builds into a suite.
-    _alembic(url, "upgrade", "head")
-
-
 def _fact(source, target, text, *, hint=None, relation="relates_to"):
     f = {
         "source": source, "target": target, "relation_type": relation,
@@ -134,18 +115,21 @@ def _seed(conn, group: str) -> HashEmbedder:
 
 @pytest.fixture
 def seeded(migrated_db, tmp_path):
-    """A seeded store, backfilled into 0039's tables, with its CSR built.
+    """A seeded store with its CSR built.
 
-    One fixture rather than one per test: the rebackfill is two alembic runs
-    and the seed is eleven episodes, so sharing it keeps the file's runtime
-    in seconds rather than minutes.
+    One fixture rather than one per test: the seed is eleven episodes, so
+    sharing it keeps the file's runtime in seconds rather than minutes.
+
+    This used to re-run migration 0039's backfill, by stepping back to 0038
+    and forward again, because the write path wrote AGE only and 0039's
+    backfill was how facts reached `graph_node` and `graph_edge`. Doing that
+    now DESTROYS the store: downgrading past 0039 drops both tables, and they
+    are the only copy. The seed writes them directly, so there is nothing
+    left to backfill.
     """
     with connect(migrated_db) as conn:
         _seed(conn, GROUP)
         _seed(conn, OTHER)
-    _rebackfill(migrated_db)
-    with connect(migrated_db) as conn:
-        conn.execute('SET search_path = ag_catalog, "$user", public')
         build_graph_scope(conn, tmp_path, GROUP)
         build_graph_scope(conn, tmp_path, OTHER)
         yield conn, tmp_path
@@ -215,53 +199,10 @@ def test_a_fact_written_after_the_build_shows_up_as_a_delta(seeded):
         [_fact("outage", "pager", "the outage woke the pager", hint="led_to")],
         {}, HashEmbedder(), assume_new=True,
     )
-    _rebackfill_inline(conn)
     d = delta(conn, root, GROUP, now=int(time.time()))
     assert d.added == 1 and d.removed == 0
     with ScopeGraph.open(root, GROUP) as g:
         assert not g.fresh_as_of(int(time.time()))
-
-
-def _rebackfill_inline(conn) -> None:
-    """Copy any AGE edge missing from `graph_edge` across, by hand.
-
-    The write path still writes to AGE only - 0039 deliberately changed
-    nothing about it - so a fact written after the backfill exists in one
-    half and not the other. Re-running alembic here would need the
-    connection closed; this is the same three columns the delta looks at.
-    """
-    conn.execute(
-        """
-        INSERT INTO public.graph_node (node_id, group_id, name, type)
-        SELECT n.id::text::bigint,
-               n.properties ->> '"group_id"'::agtype,
-               n.properties ->> '"name"'::agtype,
-               COALESCE(n.properties ->> '"type"'::agtype, 'thing')
-          FROM echo_memory."Node" n
-        ON CONFLICT (node_id) DO NOTHING
-        """
-    )
-    conn.execute(
-        """
-        INSERT INTO public.graph_edge (
-            edge_id, group_id, start_id, end_id, relation_type, fact,
-            confidence, causal_hint, t_valid, t_invalid, project, agent_id)
-        SELECT e.id::text::bigint,
-               e.properties ->> '"group_id"'::agtype,
-               e.start_id::text::bigint,
-               e.end_id::text::bigint,
-               COALESCE(e.properties ->> '"relation_type"'::agtype, 'relates_to'),
-               COALESCE(e.properties ->> '"fact"'::agtype, ''),
-               COALESCE(e.properties ->> '"confidence"'::agtype, 'extracted'),
-               e.properties ->> '"causal_hint"'::agtype,
-               COALESCE((e.properties ->> '"t_valid"'::agtype)::bigint, 0),
-               (e.properties ->> '"t_invalid"'::agtype)::bigint,
-               e.properties ->> '"project"'::agtype,
-               e.properties ->> '"agent_id"'::agtype
-          FROM echo_memory."FACT" e
-        ON CONFLICT (edge_id) DO NOTHING
-        """
-    )
 
 
 # --- causality.py --------------------------------------------------------

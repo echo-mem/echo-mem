@@ -102,26 +102,39 @@ def test_the_seed_clears_every_id_already_in_the_store(migrated_db):
 def test_the_seed_clears_an_id_age_minted_but_never_committed(migrated_db):
     """The case a max(id) seed cannot see.
 
-    AGE's counter is not transactional: a write that takes an id and rolls
-    back leaves the counter advanced and no row behind. Seeding from the
-    rows alone would hand that id out again - to a different fact, while
-    `audit_entry` may already name it.
+    This models a store being MIGRATED, not a store being written. New ids
+    come from `public.graph_edge_id_seq` now, so AGE's counter can no longer
+    run ahead of anything here - but every store that upgrades carries one
+    that already did. AGE's counter is not transactional: a write that took
+    an id and rolled back left the counter advanced with no row behind it,
+    and `audit_entry` is append-only, so a row may still name that id.
+    Handing it out again attaches one fact's embedding, digest and history
+    to another.
+
+    So the fixture puts AGE's counter where an upgrading store would have
+    it: past every row, with no row at that value.
     """
     with connect(migrated_db) as conn:
         _write(conn, "a committed fact", "alpha", "beta")
-        burnt = conn.execute(
-            f"""SELECT nextval('{GRAPH}."FACT_id_seq"')"""
+        label = conn.execute(
+            "SELECT id FROM ag_catalog.ag_label WHERE name = 'FACT'"
         ).fetchone()[0]
-        packed = (
-            conn.execute(
-                "SELECT id FROM ag_catalog.ag_label WHERE name = 'FACT'"
-            ).fetchone()[0]
-            << 48
-        ) | burnt
+        highest = conn.execute(
+            "SELECT max(edge_id) FROM public.graph_edge"
+        ).fetchone()[0]
+
+        # Four past the highest row, which is the shape of a rolled-back
+        # write: the counter moved, nothing was stored.
+        ahead = (highest & ((1 << 48) - 1)) + 4
+        conn.execute(
+            f"""SELECT setval('{GRAPH}."FACT_id_seq"', %s, true)""", (ahead,)
+        )
+        packed = (label << 48) | ahead
         rows = conn.execute(
             "SELECT count(*) FROM public.graph_edge WHERE edge_id = %s", (packed,)
         ).fetchone()[0]
         assert rows == 0, "the fixture's burnt id belongs to a real row"
+        assert packed > highest, "the fixture did not put the counter ahead"
 
         _reseed(conn)
 

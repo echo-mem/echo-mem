@@ -72,7 +72,7 @@ from echo_graph.csr import (
     publish_graph,
 )
 from echo_index.format import T_OPEN
-from echo_memory.graph import mirror
+from echo_memory.graph import epoch as graph_epoch
 from echo_memory.index.build import CONFIDENCE_WEIGHT, DEFAULT_CONFIDENCE, WATERMARK_LAG
 
 # Rows per fetch. A graph row is a handful of bigints rather than a 1.6 KB
@@ -160,7 +160,7 @@ def build_graph_scope(
 
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-        source_version = mirror.current_epoch(conn, group_id)
+        source_version = graph_epoch.current_epoch(conn, group_id)
         node_rows = conn.execute(_NODES_SQL, (group_id,)).fetchall()
         node_ids = np.asarray([int(r[0]) for r in node_rows], dtype=np.int64)
 

@@ -136,6 +136,22 @@ anyway, so no lock taken in one database can serialise another's DDL. See
 ECHO_MEMORY_CONCURRENCY_SOAK=1 raises the load from 4x40 to 8x500, which takes
 about two minutes instead of about three seconds. The default is small on
 purpose: a regression guard everybody skips because it is slow guards nothing.
+
+## What the removal of AGE from the write path changed here
+
+The graph is `public.graph_node` and `public.graph_edge` now, and nothing
+`write_episode` does reaches a Cypher statement or an AGE label table. The
+account above is therefore history: these writers can no longer poison a
+backend's label cache, because they no longer ask AGE anything.
+
+Two consequences, stated rather than left to be noticed. The overlap, write
+count and read-back assertions still measure what they always did - concurrent
+writers in different scopes of one store, now contending on ordinary tables and
+on `graph_edge_active_uniq` instead of on AGE. The label catalogue assertions
+do NOT: migration 0001 still creates the graph, so the four labels are still
+there and still match, but no writer below can damage them. Those three
+`_labels(conn) == EXPECTED_LABELS` checks are vacuous until `DROP EXTENSION
+age` lands and removes them.
 """
 
 from __future__ import annotations
@@ -164,8 +180,11 @@ N_WRITERS = 8 if SOAK else 4
 N_EPISODES = 500 if SOAK else 40
 
 #: The labels migration 0001 creates, and the only ones this package ever has.
-#: The corruption signature is a relation name built from garbage, so the
-#: catalogue is worth checking directly rather than inferring from "no error".
+#: The corruption signature was a relation name built from garbage, so the
+#: catalogue was worth checking directly rather than inferring from "no error".
+#: It still exists - 0001 is unchanged - but nothing in the write path writes
+#: it any more, so the checks against it no longer cover the writers below.
+#: See the module docstring's last section.
 EXPECTED_LABELS = {
     "_ag_label_vertex": f"{GRAPH}._ag_label_vertex",
     "_ag_label_edge": f"{GRAPH}._ag_label_edge",
@@ -329,13 +348,11 @@ def _labels(conn) -> dict[str, str]:
 
 def _active_facts(conn, group: str) -> int:
     row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->()
-            WHERE e.group_id = '{group}' AND e.t_invalid IS NULL
-            RETURN count(e)
-        $$) AS (n agtype)"""
+        """SELECT count(*) FROM public.graph_edge
+            WHERE group_id = %s AND t_invalid IS NULL""",
+        (group,),
     ).fetchone()
-    return int(str(row[0]))
+    return int(row[0])
 
 
 # --- the premise --------------------------------------------------------

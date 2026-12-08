@@ -1,4 +1,4 @@
-"""End-to-end tests for write_episode against a real Postgres+AGE+pgvector
+"""End-to-end tests for write_episode against a real Postgres+pgvector
 database. See conftest.py for the migrated_db fixture and DB-reachability
 skip.
 
@@ -10,7 +10,7 @@ similarity for arbitrary strings isn't controllable enough for that.
 
 from fake_embedder import REFERENCE, VectorEmbedder, unit_vector_at_angle
 
-from echo_memory.infra.db import GRAPH_NAME, connect
+from echo_memory.infra.db import connect
 from echo_memory.ingestion.embeddings import LocalEmbedder
 from echo_memory.ingestion.write_episode import write_episode
 
@@ -99,9 +99,7 @@ def test_exact_match_reuses_existing_node_case_insensitive(migrated_db):
     assert resolved_count == 2  # both entities in the second call matched exactly
 
     (postgres_node_id,) = conn.execute(
-        """SELECT * FROM cypher('echo_memory', $$
-            MATCH (n:Node {name: 'Postgres'}) RETURN id(n)
-        $$) AS (id agtype)"""
+        "SELECT node_id FROM public.graph_node WHERE name = 'Postgres'"
     ).fetchone()
     (affected_node_id,) = conn.execute(
         "SELECT affected_node_id FROM public.audit_entry "
@@ -135,10 +133,8 @@ def test_fact_superseded_invalidates_old_edge(migrated_db):
     assert old_edge_id != new_edge_id
 
     (t_invalid,) = conn.execute(
-        f"""SELECT * FROM cypher('echo_memory', $$
-            MATCH ()-[e:FACT]->() WHERE id(e) = {old_edge_id}
-            RETURN e.t_invalid
-        $$) AS (t_invalid agtype)"""
+        "SELECT t_invalid FROM public.graph_edge WHERE edge_id = %s::bigint",
+        (old_edge_id,),
     ).fetchone()
     assert t_invalid is not None
 
@@ -253,11 +249,9 @@ def test_a_confirmed_match_merges_and_appends_the_alias(migrated_db):
     assert node_count == 1, "a confirmed match must not create a new node"
 
     (aliases,) = conn.execute(
-        """SELECT * FROM cypher('echo_memory', $$
-            MATCH (n:Node {name: 'Postgres'}) RETURN n.aliases
-        $$) AS (aliases agtype)"""
+        "SELECT aliases FROM public.graph_node WHERE name = 'Postgres'"
     ).fetchone()
-    assert "postgres-db" in str(aliases)
+    assert "postgres-db" in aliases
 
 
 def test_entity_resolutions_confirms_ambiguous_match(migrated_db):
@@ -497,25 +491,21 @@ def test_two_agents_writing_one_triple_leave_one_active_edge(migrated_db):
 
     assert not errors, f"writer raised: {errors}"
     conn = connect(migrated_db)
-    conn.execute("LOAD 'age'")
-    conn.execute('SET search_path = ag_catalog, "$user", public')
     row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH_NAME}', $$
-            MATCH ()-[e:FACT]->()
-            WHERE e.group_id = 'g-race' AND e.t_invalid IS NULL
-            RETURN count(e)
-        $$) AS (n agtype)"""
+        """SELECT count(*) FROM public.graph_edge
+            WHERE group_id = 'g-race' AND t_invalid IS NULL"""
     ).fetchone()
-    assert int(str(row[0])) == 1, "two concurrent writers left two active edges"
+    assert row[0] == 1, "two concurrent writers left two active edges"
 
 
 def test_the_existing_edge_lookup_uses_an_index(migrated_db):
     """Every fact written checks whether this triple already has an active edge,
     to supersede rather than duplicate. Asked through Cypher as
-    `MATCH (a)-[e:FACT]->(b) WHERE id(a) = $sid AND id(b) = $tid`, that cannot
-    use an index - AGE expands the match and filters afterwards - so it walked
-    every FACT edge in the scope on every fact. At 776 facts it cost 651 ms per
-    call and 93% of a six-fact write.
+    `MATCH (a)-[e:FACT]->(b) WHERE id(a) = $sid AND id(b) = $tid`, that could
+    not use an index - AGE expanded the match and filtered afterwards - so it
+    walked every FACT edge in the scope on every fact. At 776 facts it cost
+    651 ms per call and 93% of a six-fact write. `graph_edge_start_idx
+    (group_id, start_id)` is the index that answers it instead.
 
     Pins the plan, because the answer was never wrong; only the way it was
     reached was."""
@@ -530,16 +520,17 @@ def test_the_existing_edge_lookup_uses_an_index(migrated_db):
     )
 
     ends = conn.execute(
-        f"""SELECT start_id::text, end_id::text FROM {GRAPH_NAME}."FACT" LIMIT 1"""
+        """SELECT start_id::text, end_id::text FROM public.graph_edge
+            WHERE group_id = 'g-plan' LIMIT 1"""
     ).fetchone()
     assert ends, "the episode wrote no edge"
 
     plan = "\n".join(
         r[0] for r in conn.execute(
-            f"""EXPLAIN SELECT id::text FROM {GRAPH_NAME}."FACT"
-                WHERE (properties ->> '"group_id"'::agtype) = %s
-                  AND start_id = %s::text::graphid
-                  AND end_id = %s::text::graphid""",
+            """EXPLAIN SELECT edge_id::text FROM public.graph_edge
+                WHERE group_id = %s
+                  AND start_id = %s::bigint
+                  AND end_id = %s::bigint""",
             ("g-plan", ends[0], ends[1]),
         ).fetchall()
     )
@@ -568,9 +559,8 @@ def test_writing_the_same_triple_twice_still_supersedes(migrated_db):
 
     assert second["superseded"], "the second write did not supersede the first"
     active = conn.execute(
-        f"""SELECT count(*) FROM {GRAPH_NAME}."FACT"
-            WHERE (properties ->> '"group_id"'::agtype) = 'g-sup'
-              AND (properties ->> '"t_invalid"'::agtype) IS NULL"""
+        """SELECT count(*) FROM public.graph_edge
+            WHERE group_id = 'g-sup' AND t_invalid IS NULL"""
     ).fetchone()[0]
     assert active == 1, "superseding left two active edges for one triple"
 

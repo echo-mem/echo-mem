@@ -143,22 +143,19 @@ def test_the_advice_never_changes_what_was_written(conn):
 
 
 def test_adjacency_is_read_from_the_indexed_edge_table(conn):
-    """Not through Cypher. `MATCH (n)-[:FACT]-(m) WHERE id(n) = nid` cannot use
-    an index - AGE expands the match and filters afterwards - so it walked every
-    FACT edge in the database, in every scope, once per id. Four node ids cost
-    2.34 seconds, which was 98% of the time write_episode spent, for advice the
-    write does not depend on. This pins the query plan, not only the answer."""
-    import json
-
-    from echo_memory.infra.db import GRAPH_NAME as GRAPH
+    """Not through Cypher. `MATCH (n)-[:FACT]-(m) WHERE id(n) = nid` could not
+    use an index - AGE expanded the match and filtered afterwards - so it walked
+    every FACT edge in the database, in every scope, once per id. Four node ids
+    cost 2.34 seconds, which was 98% of the time write_episode spent, for advice
+    the write does not depend on. `graph_edge_start_idx (group_id, start_id)` is
+    the index that answers it instead. This pins the query plan, not only the
+    answer."""
     from echo_memory.ingestion.neighbourhood import _adjacent
 
     _write(conn, _embedder(), "retry policy", "payment gateway", OLD_FACT)
     node_ids = [
         str(r[0]) for r in conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH (n) WHERE n.group_id = $g RETURN id(n) $$, %s) AS (i agtype)""",
-            (json.dumps({"g": GROUP}),),
+            "SELECT node_id FROM public.graph_node WHERE group_id = %s", (GROUP,)
         ).fetchall()
     ]
     assert node_ids, "the fixture wrote no nodes"
@@ -167,9 +164,9 @@ def test_adjacency_is_read_from_the_indexed_edge_table(conn):
 
     plan = "\n".join(
         r[0] for r in conn.execute(
-            f"""EXPLAIN SELECT end_id::text FROM {GRAPH}."FACT"
-                WHERE (properties ->> '"group_id"'::agtype) = %s
-                  AND start_id = ANY(SELECT unnest(%s::text[])::graphid)""",
+            """EXPLAIN SELECT end_id::text FROM public.graph_edge
+                WHERE group_id = %s
+                  AND start_id = ANY(%s::text[]::bigint[])""",
             (GROUP, node_ids),
         ).fetchall()
     )
@@ -180,17 +177,12 @@ def test_adjacency_does_not_reach_into_another_scope(conn):
     """The Cypher form filtered on node id alone and matched across every scope
     in the database. Ids happen not to collide, so nothing leaked - but it is
     why the query had to read every edge to answer."""
-    import json
-
-    from echo_memory.infra.db import GRAPH_NAME as GRAPH
     from echo_memory.ingestion.neighbourhood import _adjacent
 
     _write(conn, _embedder(), "retry policy", "payment gateway", OLD_FACT)
     node_ids = [
         str(r[0]) for r in conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH (n) WHERE n.group_id = $g RETURN id(n) $$, %s) AS (i agtype)""",
-            (json.dumps({"g": GROUP}),),
+            "SELECT node_id FROM public.graph_node WHERE group_id = %s", (GROUP,)
         ).fetchall()
     ]
 
@@ -198,15 +190,16 @@ def test_adjacency_does_not_reach_into_another_scope(conn):
 
 
 # A fact and an entity name that are each, on their own, valid JSON. Both
-# arrive from `_endpoints`, which projects per property with `->>`, and that
-# operator returns real text rather than an encoded scalar - so decoding it
-# as JSON strips the quotes the writer actually stored.
+# arrive from `_endpoints`, which now selects the `fact` and `name` columns
+# directly, so psycopg hands back the stored text - decoding it as JSON would
+# strip the quotes the writer actually stored.
 #
 # This is the data fidelity bug the single agtype decoder was written to fix,
-# arriving from the other side. The decoder belongs on the Cypher path, which
-# hands back `"a\nb"` for a two-line fact; migration 0036 states the same
-# distinction from the performance end. Applying it to a `->>` projection
-# undoes the fidelity it exists to protect.
+# arriving from the other side. That decoder existed for the Cypher path,
+# which handed back `"a\nb"` for a two-line fact; migration 0036 states the
+# same distinction from the performance end. Applying it to text read off a
+# column undoes the fidelity it exists to protect, which is why
+# `neighbourhood._clean` is a `str()` and not a `json.loads`.
 QUOTED_NAME = '"retry policy"'
 QUOTED_FACT = '"the idempotency key is dropped"'
 

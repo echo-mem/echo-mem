@@ -51,7 +51,6 @@ import pytest
 
 from echo_memory.exchange import bundle as bundle_format
 from echo_memory.exchange import importer, redact, sign
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 from echo_memory.retrieval import envelope as context_envelope
@@ -149,16 +148,14 @@ def _import(conn, manifest, facts, *, account=OUR_ACCOUNT, memory=OUR_MEMORY,
 
 def _facts_in(conn, group_id):
     rows = conn.execute(
-        f"""SELECT (properties ->> '"fact"'::agtype)
-              FROM {GRAPH}."FACT"
-             WHERE (properties ->> '"group_id"'::agtype) = %s""",
+        """SELECT fact FROM public.graph_edge WHERE group_id = %s""",
         (group_id,),
     ).fetchall()
     return [r[0] for r in rows]
 
 
 def _total_facts(conn):
-    return conn.execute(f'SELECT count(*) FROM {GRAPH}."FACT"').fetchone()[0]
+    return conn.execute("SELECT count(*) FROM public.graph_edge").fetchone()[0]
 
 
 def _registry_rows(conn):
@@ -725,8 +722,7 @@ def test_two_importers_racing_one_bundle_leave_one_import_and_no_half(
     # every import scope on the deployment so that this does not depend on
     # which thread won.
     everywhere = conn.execute(
-        f"""SELECT count(*) FROM {GRAPH}."FACT"
-             WHERE (properties ->> '"group_id"'::agtype) LIKE %s""",
+        """SELECT count(*) FROM public.graph_edge WHERE group_id LIKE %s""",
         ("%:import:%",),
     ).fetchone()[0]
     assert everywhere == 3, f"{everywhere} facts across import scopes, expected 3"

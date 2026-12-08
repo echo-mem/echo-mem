@@ -13,7 +13,6 @@ import pytest
 from fake_embedder import REFERENCE, VectorEmbedder, unit_vector_at_angle
 
 from echo_memory import erasure
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 
@@ -24,10 +23,6 @@ GROUP = "g1"
 SUBJECT = "Zarquon"
 SECRET = "Zarquon missed the deadline twice"
 UNRELATED = "the deployment finished on a Friday"
-
-_FACT = """(properties ->> '"fact"'::agtype)"""
-_NAME = """(properties ->> '"name"'::agtype)"""
-_GROUP = """(properties ->> '"group_id"'::agtype)"""
 
 
 def _embedder():
@@ -90,11 +85,16 @@ def _leaks(conn) -> dict[str, int]:
     """
     like = f"%{SUBJECT}%"
     return {
+        # The graph itself, which is these two ordinary tables. Migration 0039
+        # created them as a second copy of AGE's label tables that nothing on
+        # the write path maintained, so this dict counted both and an erasure
+        # reaching one and not the other passed. There is one copy now, and it
+        # is the one every reader serves from.
         "fact_text": conn.execute(
-            f"""SELECT count(*) FROM {GRAPH}."FACT" WHERE {_FACT} LIKE %s""", (like,)
+            "SELECT count(*) FROM public.graph_edge WHERE fact LIKE %s", (like,)
         ).fetchone()[0],
         "node_name": conn.execute(
-            f"""SELECT count(*) FROM {GRAPH}."Node" WHERE {_NAME} LIKE %s""", (like,)
+            "SELECT count(*) FROM public.graph_node WHERE name LIKE %s", (like,)
         ).fetchone()[0],
         "audit_before": conn.execute(
             "SELECT count(*) FROM public.audit_entry WHERE before_fact LIKE %s", (like,)
@@ -111,19 +111,6 @@ def _leaks(conn) -> dict[str, int]:
         ).fetchone()[0],
         "causal_quote": conn.execute(
             "SELECT count(*) FROM public.causal_hint_scan WHERE quote LIKE %s", (like,)
-        ).fetchone()[0],
-        # Migration 0039's second copy of the graph. These are zero in a
-        # fixture seeded by `write_episode` alone, because the write path
-        # still writes to AGE only - which is exactly why they belong in the
-        # list rather than in a test of their own. A dict that only counts
-        # the tables somebody remembered is the shape of the next leak.
-        # `test_an_erasure_reaches_the_relational_mirror` backfills them
-        # first and asserts they were non zero before the erasure.
-        "graph_edge_fact": conn.execute(
-            "SELECT count(*) FROM public.graph_edge WHERE fact LIKE %s", (like,)
-        ).fetchone()[0],
-        "graph_node_name": conn.execute(
-            "SELECT count(*) FROM public.graph_node WHERE name LIKE %s", (like,)
         ).fetchone()[0],
     }
 
@@ -148,8 +135,6 @@ def test_the_text_is_gone_from_every_table_that_held_it(migrated_db):
         "audit_summary": 0,
         "audit_detail": 0,
         "causal_quote": 0,
-        "graph_edge_fact": 0,
-        "graph_node_name": 0,
     }
 
 
@@ -163,7 +148,7 @@ def test_erasing_one_subject_leaves_everything_else(migrated_db):
     surviving = [
         r[0]
         for r in conn.execute(
-            f"""SELECT {_FACT} FROM {GRAPH}."FACT" WHERE {_GROUP} = %s""", (GROUP,)
+            "SELECT fact FROM public.graph_edge WHERE group_id = %s", (GROUP,)
         ).fetchall()
     ]
     assert surviving == [UNRELATED]
@@ -203,7 +188,7 @@ def test_a_shared_endpoint_survives_if_another_fact_still_needs_it(migrated_db):
     names = sorted(
         r[0]
         for r in conn.execute(
-            f"""SELECT {_NAME} FROM {GRAPH}."Node" WHERE {_GROUP} = %s""", (GROUP,)
+            "SELECT name FROM public.graph_node WHERE group_id = %s", (GROUP,)
         ).fetchall()
     )
     assert "Deadline" in names
@@ -237,8 +222,8 @@ def test_every_version_of_a_triple_goes_together(migrated_db):
         embedder,
     )
     versions = conn.execute(
-        f"""SELECT count(*) FROM {GRAPH}."FACT"
-             WHERE {_GROUP} = %s AND {_FACT} LIKE %s""",
+        """SELECT count(*) FROM public.graph_edge
+            WHERE group_id = %s AND fact LIKE %s""",
         (GROUP, f"%{SUBJECT}%"),
     ).fetchone()[0]
     assert versions == 2, "precondition: supersession kept the old version"
@@ -300,7 +285,7 @@ def test_a_read_event_keeps_its_row_and_loses_the_pointer(migrated_db):
     embedder = _embedder()
     _seed(conn, embedder)
     edge_id = conn.execute(
-        f"""SELECT id::text FROM {GRAPH}."FACT" WHERE {_FACT} = %s""", (SECRET,)
+        "SELECT edge_id::text FROM public.graph_edge WHERE fact = %s", (SECRET,)
     ).fetchone()[0]
     conn.execute(
         """INSERT INTO public.read_event
@@ -406,13 +391,13 @@ def test_erasing_a_whole_scope_leaves_nothing(migrated_db):
 
     assert (
         conn.execute(
-            f"""SELECT count(*) FROM {GRAPH}."FACT" WHERE {_GROUP} = %s""", (GROUP,)
+            "SELECT count(*) FROM public.graph_edge WHERE group_id = %s", (GROUP,)
         ).fetchone()[0]
         == 0
     )
     assert (
         conn.execute(
-            f"""SELECT count(*) FROM {GRAPH}."Node" WHERE {_GROUP} = %s""", (GROUP,)
+            "SELECT count(*) FROM public.graph_node WHERE group_id = %s", (GROUP,)
         ).fetchone()[0]
         == 0
     )
@@ -569,10 +554,9 @@ def test_erasure_reaches_the_intelligence_tables(migrated_db):
 
     subject_edge, other_edge = (
         str(r[0]) for r in conn.execute(
-            f"""SELECT e.id FROM {GRAPH}."FACT" e
-                 WHERE {_GROUP.replace('properties', 'e.properties')} = %s
-                 ORDER BY CASE WHEN {_FACT.replace('properties', 'e.properties')}
-                               LIKE %s THEN 0 ELSE 1 END, e.id""",
+            """SELECT edge_id FROM public.graph_edge
+                WHERE group_id = %s
+                ORDER BY CASE WHEN fact LIKE %s THEN 0 ELSE 1 END, edge_id""",
             (GROUP, f"%{SUBJECT}%"),
         ).fetchall()[:2]
     )
@@ -649,78 +633,38 @@ def test_erasure_reaches_the_intelligence_tables(migrated_db):
     assert subject_edge not in [str(x) for x in (event[1] or [])]
 
 
-def _backfill_the_mirror(conn) -> None:
-    """Copy AGE's nodes and edges into migration 0039's tables.
-
-    In production that copy is made once, by the migration. The write path
-    was deliberately left writing to AGE alone, so a fixture built from
-    `write_episode` leaves `graph_edge` and `graph_node` empty - and an
-    erasure test against empty tables passes while proving nothing. This is
-    the same three-column copy `test_echo_graph_parity` makes for the same
-    reason.
-    """
-    conn.execute(
-        f"""
-        INSERT INTO public.graph_node (node_id, group_id, name, type)
-        SELECT n.id::text::bigint,
-               n.properties ->> '"group_id"'::agtype,
-               n.properties ->> '"name"'::agtype,
-               COALESCE(n.properties ->> '"type"'::agtype, 'thing')
-          FROM {GRAPH}."Node" n
-        ON CONFLICT (node_id) DO NOTHING
-        """
-    )
-    conn.execute(
-        f"""
-        INSERT INTO public.graph_edge (
-            edge_id, group_id, start_id, end_id, relation_type, fact,
-            confidence, causal_hint, t_valid, t_invalid, project, agent_id)
-        SELECT e.id::text::bigint,
-               e.properties ->> '"group_id"'::agtype,
-               e.start_id::text::bigint,
-               e.end_id::text::bigint,
-               COALESCE(e.properties ->> '"relation_type"'::agtype, 'relates_to'),
-               COALESCE(e.properties ->> '"fact"'::agtype, ''),
-               COALESCE(e.properties ->> '"confidence"'::agtype, 'extracted'),
-               e.properties ->> '"causal_hint"'::agtype,
-               COALESCE((e.properties ->> '"t_valid"'::agtype)::bigint, 0),
-               (e.properties ->> '"t_invalid"'::agtype)::bigint,
-               e.properties ->> '"project"'::agtype,
-               e.properties ->> '"agent_id"'::agtype
-          FROM {GRAPH}."FACT" e
-        ON CONFLICT (edge_id) DO NOTHING
-        """
-    )
-
-
 def test_an_erasure_reaches_the_relational_mirror(migrated_db):
-    """0039 copies the fact text and the entity name into ordinary tables.
+    """Only the erased fact leaves the graph tables.
 
-    Nothing on the write path maintains that copy, which makes it easy to
-    forget in this module and expensive to forget: an erasure that leaves a
-    frozen copy of the text behind has not erased anything. The id cast is
-    load bearing too - these are `bigint` columns, and matching them against
-    `graphid` would delete nothing without raising.
+    Named for the copy these tables used to be. Migration 0039 created them as
+    a mirror of AGE's label tables, nothing on the write path maintained it,
+    and an erasure that left a frozen copy of the text behind had not erased
+    anything - so this test backfilled the copy by hand before erasing. The
+    writers write these tables directly now, so `_seed` populates them and the
+    leak counts above already cover the text.
+
+    What this still adds is the half no count of the subject's own text can
+    give. An erasure that simply emptied the table would pass every assertion
+    in this module except the last one here.
     """
     conn = connect(migrated_db)
     embedder = _embedder()
     _seed(conn, embedder)
-    _backfill_the_mirror(conn)
 
     before = _leaks(conn)
-    assert before["graph_edge_fact"] == 1, "the mirror must hold the fact, or this is vacuous"
-    assert before["graph_node_name"] == 1, "the mirror must hold the name, or this is vacuous"
+    assert before["fact_text"] == 1, "the graph must hold the fact, or this is vacuous"
+    assert before["node_name"] == 1, "the graph must hold the name, or this is vacuous"
 
     plan = erasure.plan(conn, GROUP, entity=SUBJECT)
     erasure.erase(conn, GROUP, plan, requested_by="test")
 
     after = _leaks(conn)
-    assert after["graph_edge_fact"] == 0
-    assert after["graph_node_name"] == 0
+    assert after["fact_text"] == 0
+    assert after["node_name"] == 0
 
-    # The unrelated fact is still there, in the mirror as well as in AGE: an
-    # erasure that empties the table would also pass the two asserts above.
+    # The unrelated fact is still there: an erasure that emptied the table
+    # would also pass the two asserts above.
     survivors = conn.execute(
         "SELECT count(*) FROM public.graph_edge WHERE group_id = %s", (GROUP,)
     ).fetchone()[0]
-    assert survivors == 1, "only the erased fact leaves the mirror"
+    assert survivors == 1, "only the erased fact leaves the graph"

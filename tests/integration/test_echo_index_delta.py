@@ -42,11 +42,11 @@ def _claim(conn, embedder, i: int, text: str, *, assume_new: bool) -> None:
 def _live_ids(conn) -> set[int]:
     return {
         int(r[0]) for r in conn.execute(
-            """SELECT fe.edge_id::text::bigint
+            """SELECT fe.edge_id
                  FROM public.fact_embedding fe
-                 JOIN echo_memory."FACT" f ON f.id = fe.edge_id::text::graphid
+                 JOIN public.graph_edge f ON f.edge_id = fe.edge_id
                 WHERE fe.group_id = %s
-                  AND (f.properties ->> '"t_invalid"'::agtype) IS NULL""",
+                  AND f.t_invalid IS NULL""",
             (GROUP,),
         ).fetchall()
     }

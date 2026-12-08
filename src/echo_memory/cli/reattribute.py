@@ -11,10 +11,8 @@ Deliberately keyed on session_id rather than a date range or a node name: a
 session is the one thing that was unambiguously inside a single project, and
 it's what provenance already records."""
 
-import json
 
-from echo_memory.graph import mirror
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
+from echo_memory.graph import epoch as graph_epoch
 from echo_memory.infra.project import UNKNOWN as UNATTRIBUTED
 from echo_memory.infra.project import normalize
 
@@ -46,18 +44,25 @@ def sessions_by_project(conn, group_id: str) -> list[dict]:
 def reattribute(conn, group_id: str, session_id: str, project: str) -> int:
     """Point every fact from one session at a project. Returns the number of
     facts changed."""
-    project = normalize(project)
-    rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT {{group_id: $gid}}]->()
-            WHERE e.provenance.session_id = $sid
-            SET e.project = $project
-            RETURN id(e)
-        $$, %s) AS (edge_id agtype)""",
-        (json.dumps({"gid": group_id, "sid": session_id, "project": project}),),
-    ).fetchall()
-    mirror.reconcile(conn, group_id, edges=[str(e) for (e,) in rows])
-    return len(rows)
+    # One transaction. `infra/db.connect` is autocommit, so without this the
+    # write below commits and the epoch bump is a separate transaction that
+    # may not happen. A reader would then hold a CSR that claims to match a
+    # store this has already changed - a wrong answer, not a slow one. The
+    # bump used to be inside `mirror.reconcile`, in the same statement
+    # sequence as the write, which is what made it safe before.
+    with conn.transaction():
+        project = normalize(project)
+        rows = conn.execute(
+            """UPDATE public.graph_edge
+                  SET project = %s
+                WHERE group_id = %s
+                  AND provenance ->> 'session_id' = %s
+            RETURNING edge_id""",
+            (project, group_id, session_id),
+        ).fetchall()
+        if rows:
+            graph_epoch.bump_epoch(conn, group_id)
+        return len(rows)
 
 
 def render_sessions(scope: str, sessions: list[dict]) -> str:
@@ -136,34 +141,45 @@ def reattribute_agent(conn, group_id: str, session_id: str) -> int:
     """Give one session's unattributed facts the author the rest of that
     session already evidences. Refuses when the session does not evidence one,
     because the alternative is inventing provenance."""
-    match = next(
-        (e for e in agent_evidence(conn, group_id) if e["session_id"] == session_id), None
-    )
-    if match is None:
-        raise ReattributionError(f"session {session_id} has no unattributed facts")
-    if match["recoverable_as"] is None:
-        found = ", ".join(sorted(match["attributed"])) or "nothing"
-        raise ReattributionError(
-            f"session {session_id} does not evidence one author ({found}), so its "
-            f"{match['missing']} unattributed fact(s) stay unattributed. They predate "
-            "attribution and there is nothing in the store that can recover them."
+    # One transaction. `infra/db.connect` is autocommit, so without this the
+    # write below commits and the epoch bump is a separate transaction that
+    # may not happen. A reader would then hold a CSR that claims to match a
+    # store this has already changed - a wrong answer, not a slow one. The
+    # bump used to be inside `mirror.reconcile`, in the same statement
+    # sequence as the write, which is what made it safe before.
+    with conn.transaction():
+        match = next(
+            (e for e in agent_evidence(conn, group_id) if e["session_id"] == session_id), None
         )
+        if match is None:
+            raise ReattributionError(f"session {session_id} has no unattributed facts")
+        if match["recoverable_as"] is None:
+            found = ", ".join(sorted(match["attributed"])) or "nothing"
+            raise ReattributionError(
+                f"session {session_id} does not evidence one author ({found}), so its "
+                f"{match['missing']} unattributed fact(s) stay unattributed. They predate "
+                "attribution and there is nothing in the store that can recover them."
+            )
 
-    agent = match["recoverable_as"]
-    rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT {{group_id: $gid}}]->()
-            WHERE e.provenance.session_id = $sid
-              AND (e.agent_id = $unknown OR e.agent_id IS NULL)
-            SET e.agent_id = $agent
-            RETURN id(e)
-        $$, %s) AS (edge_id agtype)""",
-        (json.dumps(
-            {"gid": group_id, "sid": session_id, "agent": agent, "unknown": UNATTRIBUTED}
-        ),),
-    ).fetchall()
-    mirror.reconcile(conn, group_id, edges=[str(e) for (e,) in rows])
-    return len(rows)
+        agent = match["recoverable_as"]
+        # The two-armed predicate is the same condition wearing two hats, and it
+        # survives the move with a different reason on the second arm. AGE
+        # dropped a null-valued property at CREATE, so a fact written without an
+        # author carried no key; migration 0003 backfilled the literal 'unknown'
+        # into what it could find. On `graph_edge` the missing key is a real SQL
+        # NULL, so the arm that used to mean "no property" now means "no value".
+        rows = conn.execute(
+            """UPDATE public.graph_edge
+                  SET agent_id = %s
+                WHERE group_id = %s
+                  AND provenance ->> 'session_id' = %s
+                  AND (agent_id = %s OR agent_id IS NULL)
+            RETURNING edge_id""",
+            (agent, group_id, session_id, UNATTRIBUTED),
+        ).fetchall()
+        if rows:
+            graph_epoch.bump_epoch(conn, group_id)
+        return len(rows)
 
 
 def render_agent_evidence(scope: str, evidence: list[dict]) -> str:

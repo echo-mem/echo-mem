@@ -11,10 +11,17 @@ those were in test fixtures rather than in `src`. A text search finds all of
 them at once and keeps finding them, which is the difference between fixing
 this and having fixed it.
 
-`graphid` casts that target AGE's OWN columns are correct and stay: `id`,
-`start_id` and `end_id` on the label tables are AGE's, and they go when the
-extension does. So this looks for the combination - a graphid cast in a
-statement that names a retyped table - rather than for the cast alone.
+There used to be an exemption here. `graphid` casts that targeted AGE's OWN
+columns were correct, so a statement that also named a label table was left
+alone - `erasure.py` read and deleted from both halves in one place and was
+the reason the carve-out existed. Nothing in `src` or `tests` reads a label
+table any more, so the exemption protects no real statement and only hides
+the cast it was meant to excuse. It is gone, and a graphid cast in a
+statement naming a retyped table is an offender wherever it appears.
+
+The shape of the check is unchanged: it looks for the combination - a graphid
+cast in a statement that names a retyped table - rather than for the cast
+alone, because that combination is what produces the runtime error.
 """
 
 from __future__ import annotations
@@ -61,11 +68,6 @@ def test_no_graphid_cast_in_a_statement_naming(table: str, column: str) -> None:
             continue
         for chunk in SPLIT.split(text):
             if table in chunk and GRAPHID.search(chunk):
-                # AGE's own columns legitimately keep graphid, so a chunk that
-                # also names a label table is left alone - erasure.py reads
-                # and deletes from both halves in one place.
-                if '"FACT"' in chunk or '"Node"' in chunk or "{GRAPH}" in chunk:
-                    continue
                 line = next(
                     (
                         n

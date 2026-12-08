@@ -19,13 +19,10 @@ mention silently merges back.
 
 from __future__ import annotations
 
-import json
-
 import psycopg
 import pytest
 from fake_embedder import REFERENCE, VectorEmbedder
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 
@@ -54,11 +51,9 @@ def _claim_new(conn, group, fact, name=NAME, session="s1"):
 
 def _nodes_named(conn, group, name):
     return conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node {{group_id: $gid}})
-            WHERE toLower(n.name) = toLower($name) RETURN id(n)
-        $$, %s) AS (i agtype)""",
-        (json.dumps({"gid": group, "name": name}),),
+        """SELECT node_id FROM public.graph_node
+            WHERE group_id = %s AND lower(name) = lower(%s)""",
+        (group, name),
     ).fetchall()
 
 
@@ -80,13 +75,11 @@ def test_the_second_episodes_facts_reach_the_existing_node(migrated_db):
 
         node = _nodes_named(conn, GROUP, NAME)[0][0]
         facts = conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH (a)-[e:FACT]->(b) WHERE id(a) = {int(str(node))}
-                RETURN e.fact
-            $$) AS (f agtype)"""
+            "SELECT fact FROM public.graph_edge WHERE start_id = %s::bigint",
+            (node,),
         ).fetchall()
 
-    assert {str(f[0]).strip('"') for f in facts} == {FIRST, SECOND}
+    assert {f[0] for f in facts} == {FIRST, SECOND}
 
 
 def test_the_override_is_visible_in_the_audit_log(migrated_db):
@@ -136,19 +129,19 @@ def test_a_genuinely_new_name_is_still_new(migrated_db):
 
 
 def test_the_database_refuses_a_second_node_of_the_same_name(migrated_db):
-    """Migration 0016. Resolution reads before it writes and nothing makes that
-    atomic, so two writers can both see "no such node" before either commits.
-    The index is what makes the second one fail instead of succeeding into a
-    split entity."""
+    """`graph_node_name_uniq`, which is migration 0016's index moved onto the
+    table. Resolution reads before it writes and nothing makes that atomic, so
+    two writers can both see "no such node" before either commits. The index is
+    what makes the second one fail instead of succeeding into a split
+    entity."""
     with connect(migrated_db) as conn:
         _claim_new(conn, GROUP, FIRST)
         with pytest.raises(psycopg.errors.UniqueViolation):
             conn.execute(
-                f"""SELECT * FROM cypher('{GRAPH}', $$
-                    CREATE (n:Node {{name: $name, group_id: $gid}}) RETURN id(n)
-                $$, %s) AS (i agtype)""",
-                (json.dumps({"name": NAME, "gid": GROUP}),),
-            ).fetchall()
+                """INSERT INTO public.graph_node (node_id, group_id, name, type)
+                   VALUES (nextval('public.graph_node_id_seq'), %s, %s, 'thing')""",
+                (GROUP, NAME),
+            )
 
 
 def test_a_differently_cased_name_collides_too(migrated_db):
@@ -158,11 +151,10 @@ def test_a_differently_cased_name_collides_too(migrated_db):
         _claim_new(conn, GROUP, FIRST)
         with pytest.raises(psycopg.errors.UniqueViolation):
             conn.execute(
-                f"""SELECT * FROM cypher('{GRAPH}', $$
-                    CREATE (n:Node {{name: $name, group_id: $gid}}) RETURN id(n)
-                $$, %s) AS (i agtype)""",
-                (json.dumps({"name": NAME.upper(), "gid": GROUP}),),
-            ).fetchall()
+                """INSERT INTO public.graph_node (node_id, group_id, name, type)
+                   VALUES (nextval('public.graph_node_id_seq'), %s, %s, 'thing')""",
+                (GROUP, NAME.upper()),
+            )
 
 
 def test_another_scope_may_hold_the_same_name(migrated_db):
