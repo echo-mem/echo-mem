@@ -223,6 +223,30 @@ def lock_key(namespace: str, value: str) -> int:
     return int.from_bytes(digest[:8], "big", signed=True)
 
 
+def require_transaction(conn, what: str) -> None:
+    """Refuse to pretend. Raises unless `conn` has a transaction open.
+
+    Every connection this package opens is autocommit, so a transaction
+    scoped primitive taken outside `with conn.transaction():` is released
+    before the next statement and protects nothing. That applies to
+    `pg_advisory_xact_lock`, to `SELECT ... FOR UPDATE`, and to any pair of
+    writes that has to land together.
+
+    `graph_write_gate` has carried this check since two silent no-ops that
+    returned success. It is a function here rather than a line there because
+    the same mistake was later found in `cli/merge.merge`,
+    `trust/verify.record` and `attestation.backfill`, none of which could
+    reach it - a check that only one caller can use protects only one caller.
+    """
+    if conn.info.transaction_status == TransactionStatus.IDLE:
+        raise RuntimeError(
+            f"{what} needs an open transaction: a transaction scoped lock or "
+            f"a read-modify-write taken outside one is released before the "
+            f"next statement and protects nothing. Wrap it in "
+            f"`with conn.transaction():`."
+        )
+
+
 @contextmanager
 def graph_write_gate(conn, graph: str = GRAPH_NAME):
     """Hold the graph wide write lock for the rest of this transaction.
