@@ -22,7 +22,6 @@ from fake_embedder import REFERENCE, VectorEmbedder, unit_vector_at_angle
 
 from echo_memory.cli import infer_causal
 from echo_memory.infra.config import Config
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 from echo_memory.retrieval.causality import trace_cause
@@ -141,9 +140,8 @@ def _args(**overrides):
 
 def _hint(conn, edge_id) -> tuple[str | None, str | None]:
     row = conn.execute(
-        f"""SELECT (e.properties ->> '"causal_hint"'::agtype),
-                   (e.properties ->> '"causal_hint_origin"'::agtype)
-              FROM {GRAPH}."FACT" e WHERE e.id = %s::text::graphid""",
+        """SELECT e.causal_hint, e.causal_hint_origin
+             FROM public.graph_edge e WHERE e.edge_id = %s::bigint""",
         (edge_id,),
     ).fetchone()
     return (row[0], row[1])

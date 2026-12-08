@@ -8,11 +8,13 @@ duplicate stayed two nodes and the graph kept a split entity that every later
 mention had to pick between.
 
 Apache AGE cannot move a relationship's endpoints, so each fact is recreated
-against the surviving node and the original deleted. That is the whole reason
-this is delicate: an edge's id changes, and `fact_embedding` is keyed by edge
-id, so the vector has to move with it or the fact silently drops out of
-retrieval while still existing in the graph. Everything happens in one
-transaction for that reason.
+against the surviving node by UPDATE, keeping its id. That used to be the
+hard part: a Cypher relationship's endpoints are not assignable, so each fact
+had to be recreated and the original deleted, which changed the id that
+`fact_embedding`, `fact_attestation` and `audit_entry.affected_edge_ids` all
+point at. On a real table the endpoints are columns. Everything still happens
+in one transaction, now because a half-merged entity is worse than an
+unmerged one rather than because an id is in flight.
 
 Deliberately not automatic. It runs on two ids a human has confirmed, because
 the calibration says name similarity cannot make this call - confirmed-same and
@@ -31,16 +33,13 @@ These move when the writes do, in the change that drops the extension. See
 
 from __future__ import annotations
 
-import json
-import re
 import time
 
-from echo_memory.graph import mirror
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
+from echo_memory.graph import epoch as graph_epoch
+from echo_memory.infra.graphlock import require_transaction
 
 # Property names are interpolated into Cypher, so they are checked rather than
 # trusted. Every key this project writes is a plain identifier.
-_SAFE_KEY = re.compile(r"[a-z_][a-z0-9_]*")
 
 
 class MergeError(Exception):
@@ -48,49 +47,27 @@ class MergeError(Exception):
 
 
 def _identity(conn, group_id: str, node_id: str) -> tuple[str, list[str]] | None:
+    # FOR UPDATE below locks the row for the rest of the caller's
+    # transaction, so there had better be one.
+    require_transaction(conn, "merge._identity")
     try:
         wanted = int(node_id)
     except (TypeError, ValueError):
         return None
     row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node) WHERE id(n) = $nid AND n.group_id = $gid
-            RETURN n.name, n.aliases
-        $$, %s) AS (name agtype, aliases agtype)""",
-        (json.dumps({"nid": wanted, "gid": group_id}),),
+        """SELECT name, aliases FROM public.graph_node
+            WHERE node_id = %s::bigint AND group_id = %s
+            FOR UPDATE""",
+        (wanted, group_id),
     ).fetchone()
     if row is None:
         return None
-    aliases = json.loads(str(row[1])) if row[1] is not None else []
-    return str(row[0]).strip('"'), [str(a) for a in aliases or []]
+    return row[0], list(row[1])
 
 
-def _facts_touching(conn, node_id: str) -> list[dict]:
-    """Every fact with this node at either end, with its properties and the
-    other endpoint, so each can be recreated exactly."""
-    rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a)-[e:FACT]->(b)
-            WHERE id(a) = $nid OR id(b) = $nid
-            RETURN id(e), id(a), id(b), properties(e)
-        $$, %s) AS (eid agtype, aid agtype, bid agtype, props agtype)""",
-        (json.dumps({"nid": int(node_id)}),),
-    ).fetchall()
-    out = []
-    for eid, aid, bid, props in rows:
-        text = str(props)
-        # agtype appends a type suffix on composite values.
-        for suffix in ("::edge", "::vertex", "::path"):
-            text = text.removesuffix(suffix)
-        out.append({
-            "edge_id": str(eid), "source": str(aid), "target": str(bid),
-            "properties": json.loads(text),
-        })
-    return out
-
-
-
-def _retire_collisions(conn, group_id: str, now: int) -> list[str]:
+def _retire_collisions(
+    conn, group_id: str, now: int, *, keep_id: int, drop_id: int | None = None
+) -> list[tuple[str, str]]:
     """Retire the older of any two live edges a merge has made identical.
 
     `graph_edge_active_uniq` is UNIQUE (group_id, start_id, end_id,
@@ -122,32 +99,29 @@ def _retire_collisions(conn, group_id: str, now: int) -> list[str]:
     `REWRITES_A_FACT`.
     """
     rows = conn.execute(
-        f"""SELECT e.id::text,
-                   e.start_id::text,
-                   e.end_id::text,
-                   COALESCE(e.properties OPERATOR(ag_catalog.->>)
-                            '"relation_type"'::ag_catalog.agtype, 'relates_to'),
-                   COALESCE((e.properties OPERATOR(ag_catalog.->>)
-                            '"t_valid"'::ag_catalog.agtype)::bigint, 0)
-              FROM {GRAPH}."FACT" e
-             WHERE e.properties OPERATOR(ag_catalog.->>)
-                   '"group_id"'::ag_catalog.agtype = %s
-               AND e.properties OPERATOR(ag_catalog.->>)
-                   '"t_invalid"'::ag_catalog.agtype IS NULL""",
+        """SELECT edge_id, start_id, end_id, relation_type, t_valid, fact
+             FROM public.graph_edge
+            WHERE group_id = %s AND t_invalid IS NULL""",
         (group_id,),
     ).fetchall()
 
-    by_key: dict[tuple[str, str, str], list[tuple[int, int]]] = {}
-    for edge_id, start, end, rel, t_valid in rows:
-        by_key.setdefault((start, end, rel), []).append((int(t_valid), int(edge_id)))
+    def after(node_id: int) -> int:
+        """Where this endpoint will point once the merge has run."""
+        return keep_id if drop_id is not None and node_id == drop_id else node_id
 
-    retired: list[str] = []
+    by_key: dict[tuple[int, int, str], list[tuple[int, int, str]]] = {}
+    for edge_id, start, end, rel, t_valid, fact_text in rows:
+        by_key.setdefault((after(start), after(end), rel), []).append(
+            (t_valid, edge_id, fact_text)
+        )
+
+    retired: list[tuple[str, str]] = []
     for members in by_key.values():
         if len(members) < 2:
             continue
         # Newest first; the head survives and everything behind it retires.
         members.sort(reverse=True)
-        for t_valid, edge_id in members[1:]:
+        for t_valid, edge_id, fact_text in members[1:]:
             # Strictly after the edge's own t_valid, never equal to it.
             #
             # The wall clock alone is not enough: `t_valid` is second
@@ -160,13 +134,10 @@ def _retire_collisions(conn, group_id: str, now: int) -> list[str]:
             # clock usually hides it.
             instant = max(now, t_valid + 1)
             conn.execute(
-                f"""SELECT * FROM cypher('{GRAPH}', $$
-                    MATCH ()-[e:FACT]->() WHERE id(e) = $eid
-                    SET e.t_invalid = $now
-                $$, %s) AS (r agtype)""",
-                (json.dumps({"eid": edge_id, "now": instant}),),
+                "UPDATE public.graph_edge SET t_invalid = %s WHERE edge_id = %s",
+                (instant, edge_id),
             )
-            retired.append(str(edge_id))
+            retired.append((str(edge_id), fact_text))
     return retired
 
 
@@ -175,122 +146,175 @@ def merge(conn, group_id: str, session_id: str, keep_id: str, drop_id: str) -> d
     if str(keep_id) == str(drop_id):
         raise MergeError("a node cannot be merged into itself")
 
-    keep = _identity(conn, group_id, keep_id)
-    drop = _identity(conn, group_id, drop_id)
-    if keep is None:
-        raise MergeError(f"node {keep_id} is not a node in this scope")
-    if drop is None:
-        raise MergeError(f"node {drop_id} is not a node in this scope")
+    # One transaction, and it is not decoration.
+    #
+    # `infra/db.connect` opens the connection with autocommit=True, so without
+    # this every statement below commits on its own. Two consequences, both
+    # real and both predating the move off AGE:
+    #
+    #   - `pg_advisory_xact_lock` is TRANSACTION scoped. On an autocommit
+    #     connection it is taken and released by its own statement, so the
+    #     lock this function appears to hold is a no-op. A test that holds the
+    #     key from another connection and expects the merge to block is what
+    #     found it; a test that looked for the call would not have.
+    #   - A failure part way through leaves a half-merged entity: collisions
+    #     retired, some facts repointed, the alias list not updated, the node
+    #     deleted or not. This module's own docstring has claimed "everything
+    #     happens in one transaction" throughout, and it was not true.
+    with conn.transaction():
+        # Inside the transaction, not before it. `_identity` reads each node
+        # FOR UPDATE because the alias list it returns is read-modify-written
+        # at the end of this function, and a row lock taken on an autocommit
+        # connection outside a transaction is released by the statement that
+        # took it - the same trap as the advisory lock below, two lines
+        # apart.
+        keep = _identity(conn, group_id, keep_id)
+        drop = _identity(conn, group_id, drop_id)
+        if keep is None:
+            raise MergeError(f"node {keep_id} is not a node in this scope")
+        if drop is None:
+            raise MergeError(f"node {drop_id} is not a node in this scope")
 
-    keep_name, keep_aliases = keep
-    drop_name, drop_aliases = drop
+        keep_name, keep_aliases = keep
+        drop_name, drop_aliases = drop
 
-    moved = 0
-    touched_edges: list[str] = []
-    for fact in _facts_touching(conn, drop_id):
-        source = keep_id if fact["source"] == str(drop_id) else fact["source"]
-        target = keep_id if fact["target"] == str(drop_id) else fact["target"]
-        # A fact whose two endpoints were the two nodes being merged becomes a
-        # self-edge on the survivor, which is the correct reading: it was always
-        # a statement about one entity.
-        # AGE has no `SET e = $map`, so the property map is spelled out from
-        # whatever keys the original carried. Built from the keys rather than a
-        # fixed list, so a property added later moves with the fact instead of
-        # being quietly dropped by a repair tool nobody thought to update.
-        keys = [k for k in fact["properties"] if _SAFE_KEY.fullmatch(k)]
-        if len(keys) != len(fact["properties"]):
-            raise MergeError(
-                f"fact {fact['edge_id']} has a property name this cannot safely "
-                f"rebuild: {sorted(set(fact['properties']) - set(keys))}"
-            )
-        prop_map = ", ".join(f"{k}: $props.{k}" for k in keys)
-        row = conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH (a), (b)
-                WHERE id(a) = $sid AND id(b) = $tid
-                  AND a.group_id = $gid AND b.group_id = $gid
-                CREATE (a)-[e:FACT {{{prop_map}}}]->(b)
-                RETURN id(e)
-            $$, %s) AS (eid agtype)""",
-            (json.dumps({
-                "sid": int(source), "tid": int(target),
-                "gid": group_id, "props": fact["properties"],
-            }),),
-        ).fetchone()
-        if row is None:
-            raise MergeError(f"could not recreate fact {fact['edge_id']}")
-        new_edge = str(row[0])
-        touched_edges.extend((new_edge, str(fact["edge_id"])))
-
-        # The vector moves with the fact. Without this the fact still exists in
-        # the graph and silently stops being retrievable, which is the worst of
-        # both outcomes.
+        # The same lock `write_episode` takes, with the same key.
+        #
+        # merge.py took none at all. That was survivable while AGE permitted two
+        # live edges of one kind between one pair: a merge racing a write
+        # produced a duplicate nobody noticed. `graph_edge_active_uniq` turns the
+        # same race into a unique violation, which is louder but is still a user
+        # losing their merge to a write that happened to land mid-way. The lock
+        # is transaction-scoped, so it is released when the caller's transaction
+        # ends whether it commits or not.
         conn.execute(
-            """UPDATE public.fact_embedding SET edge_id = %s::bigint
-                WHERE edge_id::text = %s""",
-            (new_edge, fact["edge_id"]),
+            "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"episode|{group_id}",)
         )
-        conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH ()-[e:FACT]->() WHERE id(e) = $eid DELETE e RETURN 1
-            $$, %s) AS (x agtype)""",
-            (json.dumps({"eid": int(fact["edge_id"])}),),
+
+        # Collisions first, before anything is repointed.
+        #
+        # `graph_edge_active_uniq` is UNIQUE (group_id, start_id, end_id,
+        # relation_type) WHERE t_invalid IS NULL. Merging B into A when both hold
+        # a live edge of the same kind to C makes two rows identical under that
+        # key, and the UPDATE below would be refused mid-statement. AGE had no
+        # such index, so this used to be cleaned up afterwards; on a real table
+        # it has to happen first, and `_retire_collisions` is told the merge that
+        # is about to run so it can key on where each endpoint WILL point.
+        now = int(time.time())
+        retired = _retire_collisions(
+            conn, group_id, now, keep_id=int(keep_id), drop_id=int(drop_id)
+        )
+        # One audit row per fact this retired, and NOT folded into the single
+        # `entity_resolved` entry below. A fact retired by a merge is a
+        # supersession, and the log is the one place somebody looks for one; a
+        # merge that silently retired a claim and recorded only "entities merged"
+        # would leave the fact's disappearance unexplained in the only record
+        # that could explain it. `attestation._explain` reads these.
+        for edge_id, text in retired:
+            conn.execute(
+                """INSERT INTO public.audit_entry
+                       (group_id, session_id, mutation_type, affected_edge_ids,
+                        before_fact, summary)
+                   VALUES (%s, %s, 'fact_superseded', %s::text[]::bigint[], %s, %s)""",
+                (
+                    group_id, session_id, [edge_id], text,
+                    (
+                        f"retired by the merge of {drop_name!r} into "
+                        f"{keep_name!r}: another live fact of the same kind "
+                        f"already joined these entities"
+                    ),
+                ),
+            )
+
+        # The facts move by UPDATE, not by being recreated.
+        #
+        # This is the part AGE made hard and the tables make trivial. A Cypher
+        # relationship's endpoints are not assignable, so a merge used to read
+        # every fact touching the dropped node, CREATE a copy against the
+        # survivor with the property map spelled out key by key, move
+        # `fact_embedding` across to the new id, and DELETE the original. The
+        # module docstring called that "the whole reason this is delicate".
+        #
+        # Three defects went with it, none of them intended and all of them
+        # consequences of the id changing:
+        #
+        #   - `fact_attestation` is keyed by edge id, so every moved fact left a
+        #     digest pointing at a deleted edge. `attestation.report` called that
+        #     VANISHED - a finding meaning "a fact is gone and no erasure
+        #     accounts for it" - and the replacement arrived unattested.
+        #   - `audit_entry.affected_edge_ids` from before the merge named an id
+        #     nothing could resolve.
+        #   - the property map was rebuilt from whatever keys the original
+        #     carried, guarded by a regex, and a key the regex refused failed the
+        #     whole merge.
+        #
+        # Repointing keeps the id, so the digest still names the fact, the audit
+        # trail still resolves, and the properties are not touched at all.
+        # Attestation reports the fact as altered - the endpoint names are
+        # covered and they really did change - with `entity_resolved` already in
+        # REWRITES_A_FACT to explain it. That is the honest answer, and the one
+        # the old path could not give.
+        moved_rows = conn.execute(
+            """UPDATE public.graph_edge
+                  SET start_id = CASE WHEN start_id = %(drop)s
+                                      THEN %(keep)s ELSE start_id END,
+                      end_id   = CASE WHEN end_id = %(drop)s
+                                      THEN %(keep)s ELSE end_id END
+                WHERE group_id = %(gid)s
+                  AND (start_id = %(drop)s OR end_id = %(drop)s)
+            RETURNING edge_id::text""",
+            {"drop": int(drop_id), "keep": int(keep_id), "gid": group_id},
         ).fetchall()
-        moved += 1
+        moved = len(moved_rows)
 
-    # Two live edges of the same kind between the same pair is legal in AGE
-    # and forbidden by `graph_edge_active_uniq`, so it is resolved here,
-    # before the mirror is asked to hold both.
-    touched_edges.extend(_retire_collisions(conn, group_id, int(time.time())))
+        # The dropped name becomes an alias, because a mention of it must resolve
+        # to the survivor from now on - that is what makes this a merge rather than
+        # a deletion with extra steps.
+        aliases = list(dict.fromkeys([*keep_aliases, keep_name, drop_name, *drop_aliases]))
+        conn.execute(
+            """UPDATE public.graph_node SET aliases = %s::text[]
+                WHERE node_id = %s::bigint AND group_id = %s""",
+            (aliases, int(keep_id), group_id),
+        )
 
-    # The dropped name becomes an alias, because a mention of it must resolve
-    # to the survivor from now on - that is what makes this a merge rather than
-    # a deletion with extra steps.
-    aliases = list(dict.fromkeys([*keep_aliases, keep_name, drop_name, *drop_aliases]))
-    conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node) WHERE id(n) = $nid AND n.group_id = $gid
-            SET n.aliases = $aliases RETURN id(n)
-        $$, %s) AS (i agtype)""",
-        (json.dumps({"nid": int(keep_id), "gid": group_id, "aliases": aliases}),),
-    ).fetchall()
+        conn.execute(
+            "DELETE FROM public.node_embedding WHERE node_id = %s", (int(drop_id),)
+        )
+        # Read back before deleting, because a node still referenced by an edge
+        # leaves `graph_build` projecting a CSR over a dangling endpoint, which it
+        # refuses rather than inventing a node. The UPDATE above should have moved
+        # every one; this is the assertion that it did.
+        left = conn.execute(
+            """SELECT count(*) FROM public.graph_edge
+                WHERE start_id = %s OR end_id = %s""",
+            (int(drop_id), int(drop_id)),
+        ).fetchone()[0]
+        if left:
+            raise MergeError(
+                f"{left} fact(s) still point at node {drop_id} after the merge; "
+                f"refusing to delete it"
+            )
+        conn.execute(
+            "DELETE FROM public.graph_node WHERE node_id = %s::bigint AND group_id = %s",
+            (int(drop_id), group_id),
+        )
 
-    conn.execute(
-        "DELETE FROM public.node_embedding WHERE node_id::text = %s", (str(drop_id),)
-    )
-    conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node) WHERE id(n) = $nid AND n.group_id = $gid
-            DETACH DELETE n RETURN 1
-        $$, %s) AS (x agtype)""",
-        (json.dumps({"nid": int(drop_id), "gid": group_id}),),
-    ).fetchall()
+        graph_epoch.bump_epoch(conn, group_id)
 
-    # Both halves, once, after every change above. Edges first inside
-    # `reconcile`, so a dropped node's rows cannot be removed while an edge
-    # still references them - `graph_build` refuses to project a CSR over a
-    # dangling endpoint rather than inventing a node.
-    mirror.reconcile(
-        conn,
-        group_id,
-        nodes=[str(keep_id), str(drop_id)],
-        edges=touched_edges,
-    )
-
-    conn.execute(
-        """INSERT INTO public.audit_entry
-               (group_id, session_id, mutation_type, affected_node_id, summary,
-                resolution_detail)
-           VALUES (%s, %s, 'entity_resolved', %s::bigint, %s, %s)""",
-        (
-            group_id, session_id, str(keep_id),
-            f"merged {drop_name!r} into {keep_name!r}",
-            f"{moved} fact(s) moved; {drop_name!r} kept as an alias",
-        ),
-    )
-    return {
-        "kept": keep_name, "dropped": drop_name,
-        "facts_moved": moved, "aliases": aliases,
+        conn.execute(
+            """INSERT INTO public.audit_entry
+                   (group_id, session_id, mutation_type, affected_node_id, summary,
+                    resolution_detail)
+               VALUES (%s, %s, 'entity_resolved', %s::bigint, %s, %s)""",
+            (
+                group_id, session_id, str(keep_id),
+                f"merged {drop_name!r} into {keep_name!r}",
+                f"{moved} fact(s) moved; {drop_name!r} kept as an alias",
+            ),
+        )
+        return {
+            "kept": keep_name, "dropped": drop_name,
+            "facts_moved": moved, "aliases": aliases,
     }
 
 

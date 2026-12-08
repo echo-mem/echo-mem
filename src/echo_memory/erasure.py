@@ -37,7 +37,7 @@ import hmac
 import os
 from dataclasses import dataclass, field
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
+from echo_memory.graph import epoch as graph_epoch
 from echo_memory.infra.logging import get_logger
 
 _logger = get_logger("erasure")
@@ -54,25 +54,19 @@ KEY_ENV = "ECHO_MEMORY_ERASURE_KEY"
 # description is gone, which is the true statement.
 REDACTED = "[redacted by erasure]"
 
-# These still read AGE, on purpose, while AGE is still the system of record.
+# Every statement in this file reads and writes `public.graph_node` and
+# `public.graph_edge`. It was the last reader on AGE, deliberately, and the
+# note that used to sit here said why: those tables were a DERIVED copy, and
+# "a retrieval that misses a fact returns a shorter answer; an erasure that
+# misses a fact leaves it in the store and reports success."
 #
-# Every other reader in this engine has moved to `graph_node`/`graph_edge`,
-# and this one is the exception rather than an oversight. Those tables are a
-# DERIVED copy: `mirror.reconcile` keeps them in step on every write path,
-# but a derived structure can lag, and the failure mode of a lagging reader
-# differs by caller. A retrieval that misses a fact returns a shorter answer.
-# An erasure that misses a fact leaves it in the store and reports success.
-#
-# So the asymmetry is deliberate: find what to erase from the authoritative
-# half, delete from both. `erase()` already deletes from `graph_edge` and
-# `graph_node` as well, and `vacuum()` reclaims both.
-#
-# These move when AGE stops being the system of record, in the same change
-# that drops the extension - at which point there is no safer half to prefer
-# and the choice disappears.
-_GROUP = """(properties ->> '"group_id"'::agtype)"""
-_NAME = """(properties ->> '"name"'::agtype)"""
-_RELATION = """(properties ->> '"relation_type"'::agtype)"""
+# The writers now write these tables directly, so there is no other half to
+# prefer and the asymmetry has nothing left to describe. What the argument
+# leaves behind is the standard it set: an erasure reads whatever is
+# authoritative, and `vacuum()` is checked against `erase()` by
+# `tests/unit/test_vacuum_covers_every_delete.py` so a table added to one
+# cannot be forgotten by the other.
+
 
 
 class ErasureError(Exception):
@@ -127,9 +121,9 @@ def _versions_of(conn, group_id: str, edge_id: str) -> list[str]:
     them.
     """
     row = conn.execute(
-        f"""SELECT start_id::text, end_id::text, {_RELATION}
-              FROM {GRAPH}."FACT"
-             WHERE id = %s::text::graphid AND {_GROUP} = %s""",
+        """SELECT start_id, end_id, relation_type
+              FROM public.graph_edge
+             WHERE edge_id = %s::bigint AND group_id = %s""",
         (edge_id, group_id),
     ).fetchone()
     if row is None:
@@ -139,12 +133,12 @@ def _versions_of(conn, group_id: str, edge_id: str) -> list[str]:
         )
     start, end, relation = row
     rows = conn.execute(
-        f"""SELECT id::text
-              FROM {GRAPH}."FACT"
-             WHERE {_GROUP} = %s
-               AND start_id = %s::text::graphid
-               AND end_id = %s::text::graphid
-               AND {_RELATION} = %s""",
+        """SELECT edge_id::text
+              FROM public.graph_edge
+             WHERE group_id = %s
+               AND start_id = %s
+               AND end_id = %s
+               AND relation_type = %s""",
         (group_id, start, end, relation),
     ).fetchall()
     return [r[0] for r in rows]
@@ -155,18 +149,17 @@ def _node_by_name(conn, group_id: str, name: str) -> str:
     resolution uses, so `forget --entity` and a write agree on what a name
     means."""
     row = conn.execute(
-        f"""SELECT id::text FROM {GRAPH}."Node"
-             WHERE {_GROUP} = %s AND lower({_NAME}) = lower(%s) LIMIT 1""",
+        """SELECT node_id::text FROM public.graph_node
+             WHERE group_id = %s AND lower(name) = lower(%s) LIMIT 1""",
         (group_id, name),
     ).fetchone()
     if row is None:
         row = conn.execute(
-            f"""SELECT id::text FROM {GRAPH}."Node"
-                 WHERE {_GROUP} = %s
+            """SELECT node_id::text FROM public.graph_node
+                 WHERE group_id = %s
                    AND EXISTS (
-                       SELECT 1 FROM jsonb_array_elements_text(
-                           COALESCE((properties ->> '"aliases"'::agtype)::jsonb, '[]'::jsonb)
-                       ) AS alias WHERE lower(alias) = lower(%s)
+                       SELECT 1 FROM unnest(aliases) AS alias
+                        WHERE lower(alias) = lower(%s)
                    ) LIMIT 1""",
             (group_id, name),
         ).fetchone()
@@ -187,9 +180,9 @@ def _incident_edges(conn, group_id: str, node_id: str) -> list[str]:
     indexes migration 0013 created.
     """
     rows = conn.execute(
-        f"""SELECT id::text FROM {GRAPH}."FACT"
-             WHERE {_GROUP} = %s
-               AND (start_id = %s::text::graphid OR end_id = %s::text::graphid)""",
+        """SELECT edge_id::text FROM public.graph_edge
+             WHERE group_id = %s
+               AND (start_id = %s::bigint OR end_id = %s::bigint)""",
         (group_id, node_id, node_id),
     ).fetchall()
     return [r[0] for r in rows]
@@ -205,13 +198,13 @@ def _orphans(conn, group_id: str, candidates: list[str], erased: list[str]) -> l
     if not candidates:
         return []
     rows = conn.execute(
-        f"""SELECT n.id::text
-              FROM {GRAPH}."Node" n
-             WHERE n.id = ANY(%s::text[]::graphid[])
+        """SELECT n.node_id::text
+              FROM public.graph_node n
+             WHERE n.node_id = ANY(%s::text[]::bigint[])
                AND NOT EXISTS (
-                   SELECT 1 FROM {GRAPH}."FACT" f
-                    WHERE (f.start_id = n.id OR f.end_id = n.id)
-                      AND NOT (f.id = ANY(%s::text[]::graphid[]))
+                   SELECT 1 FROM public.graph_edge f
+                    WHERE (f.start_id = n.node_id OR f.end_id = n.node_id)
+                      AND NOT (f.edge_id = ANY(%s::text[]::bigint[]))
                )""",
         (candidates, erased or ["0"]),
     ).fetchall()
@@ -235,14 +228,14 @@ def plan(
         edges = [
             r[0]
             for r in conn.execute(
-                f"""SELECT id::text FROM {GRAPH}."FACT" WHERE {_GROUP} = %s""",
+                "SELECT edge_id::text FROM public.graph_edge WHERE group_id = %s",
                 (group_id,),
             ).fetchall()
         ]
         nodes = [
             r[0]
             for r in conn.execute(
-                f"""SELECT id::text FROM {GRAPH}."Node" WHERE {_GROUP} = %s""",
+                "SELECT node_id::text FROM public.graph_node WHERE group_id = %s",
                 (group_id,),
             ).fetchall()
         ]
@@ -264,8 +257,8 @@ def _touched_nodes(conn, edge_ids: list[str]) -> list[str]:
     if not edge_ids:
         return []
     rows = conn.execute(
-        f"""SELECT DISTINCT unnest(ARRAY[start_id::text, end_id::text])
-              FROM {GRAPH}."FACT" WHERE id = ANY(%s::text[]::graphid[])""",
+        """SELECT DISTINCT unnest(ARRAY[start_id::text, end_id::text])
+              FROM public.graph_edge WHERE edge_id = ANY(%s::text[]::bigint[])""",
         (edge_ids,),
     ).fetchall()
     return [r[0] for r in rows]
@@ -284,11 +277,10 @@ def candidates(conn, group_id: str, term: str) -> list[tuple[str, str]]:
     undo. So this returns candidates and the caller decides.
     """
     rows = conn.execute(
-        f"""SELECT id::text, (properties ->> '"fact"'::agtype)
-              FROM {GRAPH}."FACT"
-             WHERE {_GROUP} = %s
-               AND (properties ->> '"fact"'::agtype) ILIKE %s
-             ORDER BY id""",
+        """SELECT edge_id::text, fact
+              FROM public.graph_edge
+             WHERE group_id = %s AND fact ILIKE %s
+             ORDER BY edge_id""",
         (group_id, f"%{term}%"),
     ).fetchall()
     return [(r[0], r[1]) for r in rows]
@@ -461,26 +453,16 @@ def erase(
         #
         # Twice over, because migration 0039 made a second copy of it.
         # `graph_edge.fact` is the fact text and `graph_node.name` is the
-        # entity name, so the relational graph holds precisely what an
-        # erasure exists to remove. Nothing on the write path maintains
-        # those tables yet - 0039 backfills them once and stops - which
-        # makes them easy to forget here and is exactly why forgetting
-        # them would be expensive: a frozen copy is still a copy, and an
-        # erasure that leaves one has not happened.
+        # entity name, so these two tables hold precisely what an erasure
+        # exists to remove.
         #
-        # Edges before nodes, and bigint rather than graphid: these are
-        # plain columns in `public`, and 0039 preserves each id exactly,
-        # so `::text::bigint` is the same round trip the backfill used.
-        # Casting them to graphid instead would not error, it would match
-        # nothing, which is the failure this module warns about above for
-        # eval_judgement.
+        # Edges before nodes. There is no foreign key between them, but
+        # `index/graph_build` refuses to project a CSR over an edge whose
+        # endpoint is missing rather than inventing a node, so the window
+        # where that is true should not exist even inside a transaction.
         if edges:
             conn.execute(
                 "DELETE FROM public.graph_edge WHERE edge_id = ANY(%s::text[]::bigint[])",
-                (edges,),
-            )
-            conn.execute(
-                f"""DELETE FROM {GRAPH}."FACT" WHERE id = ANY(%s::text[]::graphid[])""",
                 (edges,),
             )
         if nodes:
@@ -488,10 +470,14 @@ def erase(
                 "DELETE FROM public.graph_node WHERE node_id = ANY(%s::text[]::bigint[])",
                 (nodes,),
             )
-            conn.execute(
-                f"""DELETE FROM {GRAPH}."Node" WHERE id = ANY(%s::text[]::graphid[])""",
-                (nodes,),
-            )
+        # The graph moved, so every CSR projected from it is stale. This was
+        # missing while `mirror.reconcile` bumped the epoch for every other
+        # writer: erasure deleted from these tables directly and so never
+        # passed through it. A reader would have gone on answering
+        # `fresh_as_of` yes over a segment holding facts the store had
+        # destroyed, which is the one divergence an erasure cannot have.
+        if edges or nodes:
+            graph_epoch.bump_epoch(conn, group_id)
 
         # Drop the scope's corpus statistics rather than decrementing them.
         # Correct decrementing needs the text that has just been destroyed, has
@@ -543,15 +529,13 @@ def vacuum(conn, group_id: str) -> None:
     so it is reported rather than swallowed.
     """
     for table in (
-        f'{GRAPH}."FACT"',
-        f'{GRAPH}."Node"',
-        # Migration 0039's copy of the same content. `graph_edge.fact` holds
-        # the fact text and `graph_node.name` the entity name, `erase()`
-        # deletes from both, and this list did not follow - so the rows were
-        # logically erased and physically recoverable from the raw files,
-        # which is the exact condition this function exists to prevent. The
-        # omission was invisible: every erasure test passes on the logical
-        # delete alone.
+        # These two carried AGE's label tables beside them until the writers
+        # moved. `graph_edge.fact` holds the fact text and `graph_node.name`
+        # the entity name; the list did not follow `erase()` when 0039 added
+        # them, so those rows were logically erased and physically
+        # recoverable from the raw files, which is the exact condition this
+        # function exists to prevent. The omission was invisible: every
+        # erasure test passes on the logical delete alone.
         "public.graph_edge",
         "public.graph_node",
         "public.fact_embedding",

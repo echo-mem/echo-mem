@@ -16,8 +16,6 @@ the difference is what these tests pin.
 
 from __future__ import annotations
 
-import json
-
 import pytest
 from fake_embedder import REFERENCE, VectorEmbedder
 
@@ -26,7 +24,6 @@ from echo_memory.cli.reattribute import (
     agent_evidence,
     reattribute_agent,
 )
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 
@@ -50,18 +47,10 @@ def _write(conn, group, session, fact, agent, name="Thing"):
 
 
 def _strip_author(conn, fact):
-    """What the stale server did: no agent_id property at all. AGE drops a
-    property whose value is null at CREATE, so this is absence, not null."""
-    conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->() WHERE e.fact = $fact
-            REMOVE e.agent_id RETURN id(e)
-        $$, %s) AS (i agtype)""",
-        (json.dumps({"fact": fact}),),
-    ).fetchall()
-    # And from the mirror, which is what `agent_evidence` reads. The absent
-    # AGE key and a SQL NULL are the same condition, which is exactly what
-    # this file is about.
+    """What the stale server did: no author recorded at all."""
+    # `graph_edge.agent_id` is the one copy and `agent_evidence` reads it. A
+    # SQL NULL is the same condition AGE expressed as an absent key, which is
+    # exactly what this file is about.
     conn.execute(
         "UPDATE public.graph_edge SET agent_id = NULL WHERE fact = %s", (fact,)
     )
@@ -69,12 +58,10 @@ def _strip_author(conn, fact):
 
 def _author_of(conn, fact):
     row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->() WHERE e.fact = $fact RETURN e.agent_id
-        $$, %s) AS (a agtype)""",
-        (json.dumps({"fact": fact}),),
+        "SELECT agent_id FROM public.graph_edge WHERE fact = %s",
+        (fact,),
     ).fetchone()
-    return str(row[0]).strip('"') if row and row[0] is not None else None
+    return row[0] if row and row[0] is not None else None
 
 
 def test_a_session_that_evidences_its_author_is_recoverable(migrated_db):

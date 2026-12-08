@@ -38,25 +38,17 @@ def _text() -> str:
 
 
 def _deleted_tables(text: str) -> set[str]:
+    # Every DELETE in `erase()` now names an ordinary table in `public`. The
+    # two AGE label tables used to be interpolated as {GRAPH}."FACT" and
+    # "Node" and had to be matched separately; `erase()` holds no AGE
+    # statement any more, so one pattern covers the whole list.
     body = text.split("def erase(", 1)[1].split("\ndef ", 1)[0]
-    found = set(re.findall(r"DELETE\s+FROM\s+(public\.[a-z_]+)", body, re.IGNORECASE))
-    # The AGE label tables are interpolated as {GRAPH}."FACT" / "Node" and
-    # are handled by name in the vacuum list, so they are matched separately.
-    if re.search(r'DELETE\s+FROM\s+\{GRAPH\}\."FACT"', body):
-        found.add("{GRAPH}.FACT")
-    if re.search(r'DELETE\s+FROM\s+\{GRAPH\}\."Node"', body):
-        found.add("{GRAPH}.Node")
-    return found
+    return set(re.findall(r"DELETE\s+FROM\s+(public\.[a-z_]+)", body, re.IGNORECASE))
 
 
 def _vacuumed_tables(text: str) -> set[str]:
     body = text.split("def vacuum(", 1)[1].split("\ndef ", 1)[0]
-    found = set(re.findall(r'"(public\.[a-z_]+)"', body))
-    if '{GRAPH}."FACT"' in body:
-        found.add("{GRAPH}.FACT")
-    if '{GRAPH}."Node"' in body:
-        found.add("{GRAPH}.Node")
-    return found
+    return set(re.findall(r'"(public\.[a-z_]+)"', body))
 
 
 def test_the_parser_found_both_lists() -> None:
@@ -77,7 +69,14 @@ def test_every_deleted_table_is_vacuumed() -> None:
 
 
 def test_the_mirror_tables_are_named_explicitly() -> None:
-    """Named rather than inferred, because this is the pair that was missed."""
+    """Named rather than inferred, because this is the pair that was missed.
+
+    They were a mirror of AGE when they were missed and they are the store
+    itself now: `graph_edge.fact` is the only copy of the fact text and
+    `graph_node.name` the only copy of the entity name. That makes the check
+    stricter than it was, not looser - there is no label table left holding a
+    second copy for an erasure to have reached instead.
+    """
     vacuumed = _vacuumed_tables(_text())
     for table in ("public.graph_edge", "public.graph_node"):
         assert table in vacuumed, f"{table} holds fact text and must be vacuumed"

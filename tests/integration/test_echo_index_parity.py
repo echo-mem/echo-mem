@@ -178,9 +178,9 @@ def test_a_fact_written_after_the_build_is_absent_and_the_watermark_says_so(
             assert len(missing) == 1
 
             newest = conn.execute(
-                """SELECT max((f.properties ->> '"t_valid"'::agtype)::bigint)
+                """SELECT max(f.t_valid)
                      FROM public.fact_embedding fe
-                     JOIN echo_memory."FACT" f ON f.id = fe.edge_id::text::graphid
+                     JOIN public.graph_edge f ON f.edge_id = fe.edge_id
                     WHERE fe.group_id = %s""",
                 (GROUP,),
             ).fetchone()[0]

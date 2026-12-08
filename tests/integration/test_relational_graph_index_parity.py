@@ -40,9 +40,11 @@ COVERED_BY = {
     "node_name_per_group_idx": "graph_node_name_uniq",
     "node_group_idx": "prefix:graph_node_name_uniq",
     "node_id_idx": "graph_node_pkey",
-    # Added by 0044 so `mirror.reconcile` can look a fact up by id without
-    # scanning every fact in the deployment. Its counterpart is the primary
-    # key, which is what the relational side has always had and AGE did not.
+    # Added by 0044 so the mirror could look a fact up by id without scanning
+    # every fact in the deployment. The mirror is gone - the writers write
+    # these tables directly - and so is the need for it, but it is still the
+    # index AGE lacked and `graph_edge_pkey` is still the counterpart. It is
+    # dropped in the same migration as the extension.
     "fact_id_idx": "graph_edge_pkey",
     # Migration 0040's two bitemporal indexes. `graph_edge_live_idx` does NOT
     # cover these: it is partial on `t_invalid IS NULL`, and the delta asks

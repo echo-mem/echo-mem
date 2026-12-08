@@ -15,7 +15,6 @@ import pytest
 from fake_embedder import REFERENCE, VectorEmbedder
 
 from echo_memory import retention
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 
@@ -41,20 +40,9 @@ def _write(conn, fact: str = FACT, age_days: int = 0) -> str:
         # waiting, and it is also the real case: a fact can be recorded today
         # about something that happened last year.
         #
-        # Both copies. `retention.due` reads `public.graph_edge`, which is
-        # what every reader now serves from; the AGE row is updated beside it
-        # because AGE is still the system of record until it is dropped. A
-        # fixture that backdated one copy would be describing a store that
-        # cannot exist.
-        conn.execute(
-            f"""UPDATE "echo_memory"."FACT"
-                   SET properties = properties || (
-                       '{{"t_valid": ' ||
-                       (extract(epoch FROM now())::bigint - {age_days * 86400})::text
-                       || '}}')::agtype
-                 WHERE id = %s::graphid""",
-            (edge_id,),
-        )
+        # One copy. `retention.due` reads `public.graph_edge`, which is the
+        # only place a fact's t_valid lives and what every reader serves from,
+        # so updating that row is the whole of the backdating.
         conn.execute(
             """UPDATE public.graph_edge
                   SET t_valid = extract(epoch FROM now())::bigint - %s
@@ -136,11 +124,9 @@ def test_due_includes_superseded_versions(migrated_db):
     with connect(migrated_db) as conn:
         old = _write(conn, "the old wording", age_days=400)
         conn.execute(
-            """UPDATE "echo_memory"."FACT"
-                   SET properties = properties ||
-                       ('{"t_invalid": ' || extract(epoch FROM now())::bigint::text
-                        || '}')::agtype
-                 WHERE id = %s::graphid""",
+            """UPDATE public.graph_edge
+                  SET t_invalid = extract(epoch FROM now())::bigint
+                WHERE edge_id = %s::bigint""",
             (old,),
         )
 
@@ -172,7 +158,7 @@ def test_a_dry_run_is_the_default_and_deletes_nothing(migrated_db):
         out = retention.enforce(conn, GROUP)          # no dry_run argument
 
         still_there = conn.execute(
-            'SELECT count(*) FROM "echo_memory"."FACT" WHERE id = %s::graphid',
+            "SELECT count(*) FROM public.graph_edge WHERE edge_id = %s::bigint",
             (old,),
         ).fetchone()[0]
 
@@ -192,7 +178,8 @@ def test_enforcing_deletes_the_overdue_and_keeps_the_rest(migrated_db):
         out = retention.enforce(conn, GROUP, dry_run=False, requested_by="ayush")
 
         rows = conn.execute(
-            'SELECT id::text FROM "echo_memory"."FACT" WHERE id = ANY(%s::text[]::graphid[])',
+            "SELECT edge_id::text FROM public.graph_edge "
+            "WHERE edge_id = ANY(%s::text[]::bigint[])",
             ([old, fresh],),
         ).fetchall()
 
@@ -252,8 +239,7 @@ def test_enforcement_does_not_leave_the_entity_name_behind(migrated_db):
         out = retention.enforce(conn, GROUP, dry_run=False, requested_by="ayush")
 
         left = conn.execute(
-            f'SELECT count(*) FROM {GRAPH}."Node" '
-            f"""WHERE (properties ->> '"group_id"'::agtype) = %s""",
+            "SELECT count(*) FROM public.graph_node WHERE group_id = %s",
             (GROUP,),
         ).fetchone()[0]
 
@@ -269,16 +255,15 @@ def test_a_node_that_was_already_isolated_is_left_alone(migrated_db):
         retention.set_policy(conn, GROUP, 365, "the dispute window", "ayush")
         _write(conn, "old enough to go", age_days=400)
         conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                  CREATE (:Node {{name: 'lonely', group_id: '{GROUP}'}})
-                $$) AS (v agtype)"""
+            """INSERT INTO public.graph_node (node_id, group_id, name, type)
+               VALUES (nextval('public.graph_node_id_seq'), %s, 'lonely', 'x')""",
+            (GROUP,),
         )
 
         retention.enforce(conn, GROUP, dry_run=False, requested_by="ayush")
 
         survivors = conn.execute(
-            f"""SELECT (properties ->> '"name"'::agtype) FROM {GRAPH}."Node"
-                 WHERE (properties ->> '"group_id"'::agtype) = %s""",
+            "SELECT name FROM public.graph_node WHERE group_id = %s",
             (GROUP,),
         ).fetchall()
 

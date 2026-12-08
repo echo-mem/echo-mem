@@ -57,11 +57,10 @@ def _seed(conn, n: int = 60):
 
 def _fact_text(conn, edge_id: str) -> str:
     (text,) = conn.execute(
-        f"""SELECT * FROM cypher('echo_memory', $$
-               MATCH ()-[e:FACT]->() WHERE id(e) = {int(edge_id)} RETURN e.fact
-           $$) AS (f agtype)"""
+        "SELECT fact FROM public.graph_edge WHERE edge_id = %s::bigint",
+        (edge_id,),
     ).fetchone()
-    return str(text).strip('"')
+    return text
 
 
 def test_a_rare_term_outranks_a_term_in_every_fact(migrated_db):

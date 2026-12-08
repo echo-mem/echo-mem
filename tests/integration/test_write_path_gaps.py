@@ -2,18 +2,15 @@
 fact nothing can filter.
 
 Both are the same shape as the agent_id bug and both were found by querying the
-author's own store rather than by a test. Apache AGE drops a property whose
-value is null at CREATE, so a missing value is a missing key, and nothing reads
-as wrong until something asks a question the key was for.
+author's own store rather than by a test. A value the writer never supplied
+lands as a SQL NULL in its column, so a missing value is an empty column, and
+nothing reads as wrong until something asks a question the column was for.
 """
 
 from __future__ import annotations
 
-import json
-
 from fake_embedder import REFERENCE, VectorEmbedder
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.infra.project import UNKNOWN
 from echo_memory.ingestion.write_episode import write_episode
@@ -41,12 +38,10 @@ def _write(conn, **kw):
 
 def _node_names(conn):
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node {{group_id: $gid}}) RETURN n.name
-        $$, %s) AS (n agtype)""",
-        (json.dumps({"gid": GROUP}),),
+        "SELECT name FROM public.graph_node WHERE group_id = %s",
+        (GROUP,),
     ).fetchall()
-    return {str(r[0]).strip('"') for r in rows}
+    return {r[0] for r in rows}
 
 
 def test_an_entity_no_fact_mentions_gets_no_node(migrated_db):
@@ -71,21 +66,17 @@ def test_a_fact_always_carries_a_project(migrated_db):
         _write(conn, project="")
 
         absent = conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH ()-[e:FACT {{group_id: $gid}}]->()
-                WHERE e.project IS NULL RETURN count(e)
-            $$, %s) AS (n agtype)""",
-            (json.dumps({"gid": GROUP}),),
+            """SELECT count(*) FROM public.graph_edge
+                WHERE group_id = %s AND project IS NULL""",
+            (GROUP,),
         ).fetchone()
-        assert int(str(absent[0])) == 0, "a fact was written with no project key"
+        assert absent[0] == 0, "a fact was written with no project key"
 
         stored = conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH ()-[e:FACT {{group_id: $gid}}]->() RETURN e.project
-            $$, %s) AS (p agtype)""",
-            (json.dumps({"gid": GROUP}),),
+            "SELECT project FROM public.graph_edge WHERE group_id = %s",
+            (GROUP,),
         ).fetchone()
-        assert str(stored[0]).strip('"') == UNKNOWN
+        assert stored[0] == UNKNOWN
 
 
 def test_a_real_project_is_left_alone(migrated_db):
@@ -94,9 +85,7 @@ def test_a_real_project_is_left_alone(migrated_db):
         _write(conn, project="echo-mem")
 
         stored = conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH ()-[e:FACT {{group_id: $gid}}]->() RETURN e.project
-            $$, %s) AS (p agtype)""",
-            (json.dumps({"gid": GROUP}),),
+            "SELECT project FROM public.graph_edge WHERE group_id = %s",
+            (GROUP,),
         ).fetchone()
-        assert str(stored[0]).strip('"') == "echo-mem"
+        assert stored[0] == "echo-mem"
