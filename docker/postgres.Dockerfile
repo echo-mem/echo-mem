@@ -1,5 +1,20 @@
 # Postgres + pgvector + Apache AGE.
 #
+# AGE is here for the MIGRATION CHAIN only. Nothing in the running engine
+# speaks Cypher or touches a label table: the graph is public.graph_node and
+# public.graph_edge, and migration 0046 drops the extension. But 0001 does
+# `CREATE EXTENSION age` and a dozen migrations between there and 0046
+# execute Cypher, so a fresh install still has to be able to create it on the
+# way to removing it.
+#
+# DO NOT delete the AGE build below to "finish" the removal. A fresh
+# `init-db` dies at 0001, and the failure looks like a broken image rather
+# than a missing step. What removes it is squashing the chain to a baseline
+# that builds the final schema directly, keeping 0001-0046 only for
+# deployments already part-way through - and that is the change that makes
+# `docs/PLAIN_POSTGRES.md`'s opening claim true, because it is what lets this
+# run on RDS, Cloud SQL, Neon or Supabase, none of which offer AGE.
+#
 # Built from pgvector/pgvector:pg16 (multi-arch: amd64 and arm64) rather than
 # the apache/age image, which only publishes amd64. PR0a's spike found that
 # apache/age under QEMU emulation on Apple Silicon returned traversal
