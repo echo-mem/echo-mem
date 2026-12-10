@@ -24,10 +24,9 @@ section of each is the one to read first if you are about to rely on it.
 
 Two things to know before any of the rest.
 
-**Three of these are off by default.** `ECHO_MEMORY_TRUST_RETRIEVAL` and
+**Two of these are off by default.** `ECHO_MEMORY_TRUST_RETRIEVAL` and
 `ECHO_MEMORY_LESSONS` are unset, so verification and derived lessons do not
-reach a read until an operator turns them on. `ECHO_MEMORY_MAX_GRAPH_WRITERS`
-is unset, so the graph wide write gate does nothing. The full list is in
+reach a read until an operator turns them on. The full list is in
 [Environment variables](#environment-variables).
 
 **None of the six is an MCP tool.** The seven MCP tools are unchanged. The
@@ -1277,36 +1276,30 @@ separate operator confirmed act with no undo.
 
 ## 7. Hardening
 
-### The graph write gate
+### The graph write gate, removed
 
-`infra/graphlock.py` adds a graph wide advisory lock, and
-`infra/graph_gate.enter` takes it as a statement from inside a transaction
-`write_episode` already opened.
+`infra/graphlock.py` used to add a graph wide advisory lock, taken as a
+statement by `infra/graph_gate.enter` from inside the transaction
+`write_episode` already opened, and controlled by
+`ECHO_MEMORY_MAX_GRAPH_WRITERS`. All three are gone, with Apache AGE.
 
-**It is off by default**, and the default was reversed deliberately.
-`ECHO_MEMORY_MAX_GRAPH_WRITERS` unset means `UNLIMITED` and the gate does
-nothing. Set to 1, one writer per graph. Set above 1, the gate turns off rather
-than admitting exactly that many: a counting semaphore over advisory locks
-would need a slot to poll for and a release path to forget, and an operator who
-sets this to 4 is not asking for 4, they are saying they accept the risk.
-Present but unparseable, including empty, fails safe at 1, because a typo must
-not silently remove a protection somebody believed they had turned on.
+It existed for one hazard. AGE's label catalogue was per GRAPH rather than
+per scope: `ag_catalog.ag_label` and each backend's cache of it covered
+every scope, all vertices lived in one `echo_memory."Node"` table, and under
+concurrent writers AGE was observed building a relation name out of garbage
+memory - `relation "echo_memory.-775.1utterance" does not exist`, a mangled
+graphid fused with an entity type string. The per-scope lock
+`write_episode` takes could not cover it, because two writers in two scopes
+take different keys and still met inside AGE.
 
-The cost, measured: eight writer threads, 500 one fact episodes each into its
-own scope, 4,000 episodes per run, migrated from base before every run, on
-Postgres 16 with AGE under Colima.
+The graph is `public.graph_node` and `public.graph_edge` now. Two writers in
+two scopes meet at row level and nowhere else, which is what ordinary MVCC
+is for, so the hazard is gone and the gate with it. An escape hatch for a
+hazard that cannot occur is worse than none: it reads as protection, and the
+2.6x to 2.8x write throughput it cost was real.
 
-| configuration | run 1 | run 2 | episodes/s |
-|---|---|---|---|
-| no gate | 46.5s | 40.2s | 86 to 100 |
-| gate, limit 1 | 122.1s | 112.8s | 33 to 35 |
-| gate off by env (limit 8) | 57.2s | | 70 |
-| one writer alone, 500 episodes | 11.1s | | 45 |
-
-2.6x to 2.8x slower in aggregate. The row that matters most is the last: with
-the gate on, eight writers reach 33 to 35 episodes/s while **one** writer with
-no contention at all reaches 45. Size an ingress for one writer's throughput
-minus about a quarter. One sample, so treat it as an order of magnitude.
+`tests/integration/test_graph_concurrency.py` keeps the incident on the
+record and still runs the concurrency it was wrapped around.
 
 **The corruption did not reproduce on this hardware**, and the tests say so
 rather than implying otherwise: 4, 8 and 16 concurrent cross scope writers,
@@ -1492,7 +1485,6 @@ Every variable this branch adds, plus the two retrieval flags that gate it.
 | `ECHO_MEMORY_LESSONS` | **unset, off** | Lets derived lessons enter as a reordering channel. Never adds a candidate |
 | `ECHO_MEMORY_RERANK` | **unset, off** | Reorders the fused candidates by cosine to the query before truncating |
 | `ECHO_MEMORY_EXPANSION` | `structural` | What the graph hop may traverse when it runs. `authored` traverses only edges a caller typed as a relation between claims, then the facts on the far end. Does not turn the hop on; an unrecognised value raises at import |
-| `ECHO_MEMORY_MAX_GRAPH_WRITERS` | **unset, gate off** | 1 takes a graph wide write lock. Above 1 turns the gate off. Present but unparseable fails safe at 1. Costs 2.6x to 2.8x write throughput when on |
 | `ECHO_MEMORY_VERIFICATION_KEYS` | unset, unkeyed | `key_id:hexkey[,...]` for the verification chain. A malformed entry raises |
 | `ECHO_MEMORY_VERIFICATION_KEY_ID` | unset, first entry | Which of those signs from now on. A named key that is absent raises |
 | `ECHO_MEMORY_EXCHANGE_KEYS` | unset | `key_id:hexkey[,...]` for signing bundles. ed25519 seed or HMAC secret |

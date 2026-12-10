@@ -60,11 +60,6 @@ DELIBERATE: dict[tuple[str, str], str] = {
     ("attestation.py", "attest"): "require_transaction; callers: write_episode, backfill",
     ("trust/vattest.py", "attest"): "require_transaction; caller: verify.record",
     ("cli/merge.py", "_identity"): "require_transaction; caller: merge",
-    # These two ARE the check. `graph_write_gate` raises when no transaction
-    # is open and has since two silent no-ops; `graph_gate.enter` is the same
-    # lock as a statement, for `write_episode`, which holds the transaction.
-    ("infra/graphlock.py", "graph_write_gate"): "raises when no transaction is open",
-    ("infra/graph_gate.py", "enter"): "called only from write_episode's transaction",
 }
 
 

@@ -36,7 +36,10 @@ def writers(conn, group_id: str) -> dict[str, int]:
         # that. Apache AGE drops a null-valued property at CREATE, so this is
         # the shape a fact written without an author actually has. Fold it into
         # the same placeholder migration 0003 used, so one name means one thing.
-        name = UNKNOWN_AGENT if agent_id is None else str(agent_id).strip('"')
+        # `agent_id` is a text column. `server._agent_of` stopped
+        # stripping it for the reason that applies here too: a quote in an
+        # agent name is data, not agtype packaging.
+        name = UNKNOWN_AGENT if agent_id is None else str(agent_id)
         counts[name] = counts.get(name, 0) + 1
     return counts
 

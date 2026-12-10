@@ -354,9 +354,8 @@ gets five.
 | **Context intelligence** | Which scopes are worth asking, decided with no model call, and an answer cut to a token budget that says what it dropped |
 | **Knowledge exchange** | `echo-memory exchange`: a signed, redacted file. An import lands in a scope ordinary retrieval is never given until a verifier promotes it |
 
-Two of these are off until an operator turns them on. `ECHO_MEMORY_TRUST_RETRIEVAL` and
-`ECHO_MEMORY_LESSONS` default off, as does the graph wide write gate behind
-`ECHO_MEMORY_MAX_GRAPH_WRITERS`, which costs 2.6x write throughput when on.
+Two of these are off until an operator turns them on: `ECHO_MEMORY_TRUST_RETRIEVAL`
+and `ECHO_MEMORY_LESSONS` both default off.
 
 **What "in the engine" means, exactly.** Each of these is a Python API plus its tables.
 Two have a command: `echo-memory exchange` and `echo-memory trust`. This line used to say
