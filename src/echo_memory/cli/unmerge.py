@@ -17,14 +17,14 @@ Deleting the edges was the visible half of the cleanup and doing it by hand is
 why the other half was missed. This is the other half, as a command, so the
 next person does not have to know that aliases exist to finish the job.
 
-Still on AGE, reads and writes both, and that pairing is the reason. Every
-statement here is part of a read-modify-write: it reads ids or values out of
-the graph and writes them back in the same transaction. A read from
-`public.graph_edge` feeding a write to AGE would act on whatever the mirror
-last saw, so anything written to AGE since the last reconcile would be
-decided against stale input. A read-modify-write reads the half it writes.
-These move when the writes do, in the change that drops the extension. See
-`exchange/importer._record_origin` for the same note at the smallest case.
+Everything here reads and writes `public.graph_node` and `public.graph_edge`.
+It was the last of the engine to move, because every statement is part of a
+read-modify-write - it reads ids or values out of the graph and writes them
+back in the same transaction - and while AGE was still the system of record a
+read from the mirror feeding a write to AGE would have acted on whatever the
+mirror last saw. There is one copy now, so the rule that kept this here has
+nothing left to arbitrate. The rule itself is worth keeping: a
+read-modify-write reads the half it writes.
 """
 
 

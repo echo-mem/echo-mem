@@ -226,7 +226,11 @@ def _exact_match(conn, group_id: str, name: str) -> tuple[str, str] | None:
         ).fetchone()
     if row is None:
         return None
-    return str(row[0]), str(row[1]).strip('"')
+    # No `.strip('"')` on the name. It came off an agtype projection once;
+    # `graph_node.name` is text, and stripping would eat a quote somebody put
+    # in an entity name on purpose - which is the reason given a few lines
+    # below for not doing it in the alias branch. The two disagreed.
+    return str(row[0]), str(row[1])
 
 
 def _fuzzy_candidates(conn, group_id: str, embedding: list[float], limit: int = 5) -> list[Candidate]:

@@ -59,6 +59,31 @@ COVERED_BY = {
 }
 
 
+#: Indexes the relational graph has that AGE never did, each with the
+#: migration that added it. They are not in COVERED_BY because there is no
+#: AGE counterpart to map, but they still have to be accounted for or the
+#: totality check below would have a hole exactly their size.
+RELATIONAL_ONLY = {
+    "graph_node_pkey",            # 0039, the primary key
+    "graph_edge_pkey",            # 0039, the primary key
+    "graph_node_name_uniq",       # 0039, migration 0016's rule moved across
+    "graph_node_aliases_idx",     # 0039, gin (aliases)
+    "graph_edge_active_uniq",     # 0039, one live edge of a kind per pair
+    "graph_edge_live_idx",        # 0040
+    "graph_edge_start_idx",       # 0039
+    "graph_edge_end_idx",         # 0039
+    "graph_node_group_idx",       # 0039
+    "graph_edge_group_idx",       # 0039
+    # Found by this check on its first run, which is the point of it: both
+    # were created by 0039 and neither was in any mapping, so nothing said
+    # what they were for or whether a later migration could drop them.
+    "graph_edge_hint_idx",        # 0039, partial on causal_hint for live edges
+    "graph_edge_session_idx",     # 0039, on (provenance ->> 'session_id'),
+                                  # which reattribute.py matches on
+    "graph_edge_fact_fts_idx",    # 0039, the GIN index BM25 reads
+}
+
+
 def _indexes(conn, schema: str) -> set[str]:
     return {
         r[0]
@@ -75,17 +100,39 @@ def _indexes(conn, schema: str) -> set[str]:
 # whatever happened to run next. That cost an hour to trace the first time.
 
 
-def test_every_age_index_has_a_decided_counterpart(migrated_db) -> None:
+def test_every_graph_index_is_a_decided_one(migrated_db) -> None:
+    """Totality, moved to the side that still exists.
+
+    This read `pg_indexes WHERE schemaname = 'echo_memory'` and required
+    every AGE index to have a decided counterpart. Migration 0046 drops that
+    schema, so the set became empty and the assertion passed over nothing -
+    which is worse than the three-assertions-that-three-indexes-exist shape
+    this file was written to replace, because it still LOOKS like a totality
+    check.
+
+    So it runs the other way now: every index on `graph_node` and
+    `graph_edge` must be one somebody decided on, either as an AGE
+    counterpart or as a relational-only addition. An index dropped by a
+    migration fails `test_every_counterpart_actually_exists`; an index added
+    without a decision fails here.
+    """
+    decided = {v.removeprefix("prefix:") for v in COVERED_BY.values()} | RELATIONAL_ONLY
     with connect(migrated_db) as conn:
-        age = _indexes(conn, "echo_memory")
-    # AGE creates its own internal indexes on the label tables; only the ones
-    # this project added are ours to match, and those all carry our names.
-    ours = {n for n in age if n in COVERED_BY or n.endswith(("_idx", "_uniq"))}
-    undecided = sorted(n for n in ours if n not in COVERED_BY)
+        present = {
+            r[0]
+            for r in conn.execute(
+                """SELECT indexname FROM pg_indexes
+                    WHERE schemaname = 'public'
+                      AND tablename IN ('graph_node', 'graph_edge')"""
+            ).fetchall()
+        }
+    assert present, "no indexes found on the graph tables; the scan is broken"
+    undecided = sorted(present - decided)
     assert not undecided, (
-        "these AGE indexes have no decided counterpart on graph_node/graph_edge, so the "
-        f"cutover would turn each into a sequential scan: {undecided}. Add the index in a "
-        "migration and map it here, or map it to 'prefix:<index>' and say why in the migration."
+        "these indexes on the graph tables are not in the mapping, so nobody "
+        f"has said what they are for or whether they may be dropped: {undecided}. "
+        "Add them to COVERED_BY if they replace an AGE index, or to "
+        "RELATIONAL_ONLY with the migration that introduced them."
     )
 
 

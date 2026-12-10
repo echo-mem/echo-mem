@@ -14,6 +14,27 @@ from.
 
 Both also force a custom Postgres image. RDS, Aurora, Cloud SQL, Neon and
 Supabase all lack AGE, so today a customer cannot bring their own database.
+
+**That sentence names five providers on purpose and must keep doing so.**
+Checked 2026-12-08 against each provider's own extension list: those five
+lack AGE, and so do Render, Fly.io Managed Postgres, Timescale/Tiger, Aiven
+and DigitalOcean. But **Azure Database for PostgreSQL flexible server ships
+AGE** (1.5.0 on PG13 through 1.8.1 on PG18/19), as does **Alibaba Cloud
+ApsaraDB RDS** (1.6.0-1.8.0). Generalising this to "no managed provider has
+AGE" would be false.
+
+Azure is worth two further notes, because they cut the same way as the rest
+of this document rather than against it. AGE there is not a bare
+`CREATE EXTENSION`: it needs allowlisting through the `azure.extensions`
+server parameter and a library load. And Azure excludes it from in-place
+major version upgrades - "the extensions `anon`, `Apache AGE`, `dblink`,
+`orafce`, `postgres_fdw`, and `timescaledb` aren't supported ... when using
+the in-place major version update feature" - so on the one mainstream
+provider that offers AGE, depending on it pins your Postgres version.
+
+Supabase is inferred from `supabase/postgres`'s `nix/ext/versions.json`
+rather than confirmed from its documentation, and Crunchy Bridge could not
+be checked at all. Both are marked as such rather than counted.
 That is the largest consequence on this page and it has nothing to do with
 speed.
 
@@ -76,7 +97,7 @@ is the parity oracle: 1,868 tests already encode the behaviour being preserved.
 | D | `graph_node` / `graph_edge` maintained on every write | Echo Graph serves a current-time read |
 | E | 8 `graphid` columns become `bigint` | values unchanged; attestation digests still verify |
 | F | 48 Cypher statements become SQL | no `cypher(` left in `src/` |
-| G | `DROP EXTENSION age` | `graphlock.py` and `graph_gate.py` deleted; stock Postgres image |
+| G | `DROP EXTENSION age` (0046) | `graph_gate.py` deleted and the write gate removed from `graphlock.py`, which survives for `lock_key` and `require_transaction`; `LOAD 'age'` out of `configure_connection` |
 | H | `DROP EXTENSION vector` | embeddings stored as raw bytes; no `<#>` left |
 
 ### Why the type change comes before the rewrite
