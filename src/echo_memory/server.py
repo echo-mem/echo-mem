@@ -22,6 +22,9 @@ from echo_memory.infra.project import UNKNOWN as UNKNOWN_AGENT
 from echo_memory.ingestion import bootstrap as bootstrap_mod
 from echo_memory.ingestion import capture
 from echo_memory.ingestion.embeddings import Embedder, LocalEmbedder
+from echo_memory.ingestion.write_episode import (
+    ValidationError as _WriteValidationError,
+)
 from echo_memory.ingestion.write_episode import _refused
 from echo_memory.ingestion.write_episode import write_episode as _write_episode
 from echo_memory.retrieval.causality import trace_cause as _trace_cause
@@ -233,6 +236,20 @@ def write_episode(
                 project=_state.config.project, agent_id=_state.config.agent_id,
                 assume_new=assume_new,
             )
+    except _WriteValidationError as e:
+        # `_create_edge` raises this when an endpoint is missing from the
+        # scope or belongs to another. It replaced a TypeError on a None row,
+        # so this is not a new crash - but it is a new NAMED crash that
+        # nothing caught, so a caller got a transport error instead of the
+        # shape this tool's docstring promises: `stored` false, `not_stored`
+        # saying why, `retryable` saying whether to send it again.
+        #
+        # Retryable, because the live route is a race rather than a bad
+        # request: `erasure` takes no `episode|<group_id>` lock, so a
+        # concurrent `forget` can delete a node between `resolve_entities`
+        # and `_create_edge` inside one episode. Sending it again resolves
+        # the mention afresh.
+        return _refused(str(e), kind="unavailable")
     except psycopg.OperationalError as e:
         # kind="unavailable", so a caller can tell a blip worth retrying from
         # a validation error that will never succeed. The read tools below
