@@ -15,11 +15,8 @@ import pytest
 from psycopg.pq import TransactionStatus
 
 from echo_memory.infra.graphlock import (
-    MAX_GRAPH_WRITERS_ENV,
-    UNLIMITED,
-    graph_write_gate,
     lock_key,
-    max_graph_writers,
+    require_transaction,
 )
 
 INT64_MIN, INT64_MAX = -(2**63), 2**63 - 1
@@ -97,91 +94,34 @@ def test_lock_key_does_not_collide_where_hashtext_would():
 # --- the limit ----------------------------------------------------------
 
 
-def test_the_gate_is_off_unless_an_operator_asks_for_it(monkeypatch):
-    """Unset means unlimited, which is to say the gate does nothing.
-
-    Reversed from this module's first version on its own evidence. The gate
-    costs 2.6x write throughput; the fault it guards did not reproduce in about
-    30,000 concurrent cross scope episodes here, and the reproduction that WAS
-    obtained came from concurrent graph DDL rather than from writes. A normal
-    deployment has one writer per scope and a hosted service is one container,
-    so defaulting it on would charge everybody for a fault none of them is
-    positioned to hit. See the comment on UNLIMITED.
-    """
-    monkeypatch.delenv(MAX_GRAPH_WRITERS_ENV, raising=False)
-    assert max_graph_writers() == UNLIMITED
+# --- require_transaction -------------------------------------------------
+#
+# What is left of the graph wide write gate. The gate served one hazard -
+# AGE's label catalogue was per graph, so two writers in two scopes met
+# inside it - and the graph is two ordinary tables now, so it went with the
+# extension. Its transaction check did not: every connection this package
+# opens is autocommit, and a transaction scoped lock taken outside a
+# transaction protects nothing while reading exactly like protection. That
+# check is now a function three other callers use.
 
 
-@pytest.mark.parametrize(
-    ("raw", "expected"),
-    [("1", 1), ("4", 4), ("  8  ", 8), ("", 1), ("0", 1), ("-3", 1), ("lots", 1), ("1.5", 1)],
-)
-def test_max_graph_writers_reads_the_environment(monkeypatch, raw, expected):
-    """Garbage reads as 1, not as "off". An unparseable limit is somebody's
-    typo, and a typo must not silently remove the protection."""
-    monkeypatch.setenv(MAX_GRAPH_WRITERS_ENV, raw)
-    assert max_graph_writers() == expected
-
-
-# --- the gate -----------------------------------------------------------
-
-
-def test_the_gate_takes_one_lock_when_the_limit_is_one(monkeypatch):
-    monkeypatch.setenv(MAX_GRAPH_WRITERS_ENV, "1")
-    conn = RecordingConnection()
-
-    with graph_write_gate(conn) as held:
-        assert held is True
-
-    assert len(conn.statements) == 1
-    sql, params = conn.statements[0]
-    assert "pg_advisory_xact_lock" in sql
-    assert params == (lock_key("graph", "echo_memory"),)
-
-
-def test_the_gate_keys_on_the_graph_not_the_scope(monkeypatch):
-    """A per scope key is what the gate exists to replace. If this key ever
-    varies with the scope, the gate has silently become the lock
-    write_episode already takes."""
-    monkeypatch.setenv(MAX_GRAPH_WRITERS_ENV, "1")
-    first, second = RecordingConnection(), RecordingConnection()
-
-    with graph_write_gate(first, graph="echo_memory"):
-        pass
-    with graph_write_gate(second, graph="echo_memory"):
-        pass
-
-    assert first.statements[0][1] == second.statements[0][1]
-
-
-def test_the_gate_is_a_no_op_above_one_writer(monkeypatch):
-    monkeypatch.setenv(MAX_GRAPH_WRITERS_ENV, "4")
-    conn = RecordingConnection()
-
-    with graph_write_gate(conn) as held:
-        assert held is False
-
-    assert conn.statements == [], "the gate locked while explicitly disabled"
-
-
-def test_the_gate_does_not_check_the_transaction_when_disabled(monkeypatch):
-    """Turning the limit up must not start raising on callers that never
-    needed a transaction. The no-op has to be a real no-op."""
-    monkeypatch.setenv(MAX_GRAPH_WRITERS_ENV, "4")
+def test_require_transaction_refuses_an_idle_connection():
+    """The whole point. `pg_advisory_xact_lock` on an idle autocommit
+    connection is scoped to its own implicit statement transaction and is
+    released before the next one runs."""
     conn = RecordingConnection(status=TransactionStatus.IDLE)
+    with pytest.raises(RuntimeError, match="needs an open transaction"):
+        require_transaction(conn, "a caller")
+    assert conn.statements == [], "it sent a statement before refusing"
 
-    with graph_write_gate(conn) as held:
-        assert held is False
+
+def test_require_transaction_allows_an_open_transaction():
+    require_transaction(RecordingConnection(status=TransactionStatus.INTRANS), "a caller")
 
 
-def test_the_gate_refuses_to_lock_outside_a_transaction(monkeypatch):
-    """Every connection this package opens is autocommit, so a transaction
-    scoped lock taken without `with conn.transaction():` is released before
-    the next statement. Silent, and indistinguishable from protection."""
-    monkeypatch.setenv(MAX_GRAPH_WRITERS_ENV, "1")
+def test_require_transaction_names_the_caller():
+    """The message has to say WHICH call was unprotected: the three callers
+    are in three packages, and a traceback alone points at graphlock."""
     conn = RecordingConnection(status=TransactionStatus.IDLE)
-
-    with pytest.raises(RuntimeError, match="open transaction"), graph_write_gate(conn):
-        pass
-
-    assert conn.statements == []
+    with pytest.raises(RuntimeError, match="attestation.attest"):
+        require_transaction(conn, "attestation.attest")

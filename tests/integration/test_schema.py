@@ -29,22 +29,6 @@ def test_plain_tables_land_in_public_schema(migrated_db):
     }
 
 
-def test_graph_labels_created(migrated_db):
-    """The labels are vestigial and the chain still has to build them.
-
-    Nothing writes them any more - every node and every fact is a row in
-    `public.graph_node` and `public.graph_edge` - but 0001 still creates the
-    graph and both labels, and no migration drops the extension yet. 0007 runs
-    Cypher against this graph, so a chain that stopped creating it would fail
-    there rather than here. This says the extension is still installed and the
-    labels are still where the older migrations expect them."""
-    conn = connect(migrated_db)
-    rows = conn.execute(
-        "SELECT name, kind FROM ag_label WHERE graph = "
-        "(SELECT graphid FROM ag_graph WHERE name = %s) AND name IN ('Node', 'FACT')",
-        (GRAPH_NAME,),
-    ).fetchall()
-    assert dict(rows) == {"Node": "v", "FACT": "e"}
 
 
 def test_node_edge_audit_embedding_round_trip(migrated_db):
@@ -131,7 +115,14 @@ def test_migration_0007_runs_standalone_on_a_connection_without_age(migrated_db)
         conn.commit()
 
     # The failing path: a standalone 0007 on its own connection.
-    subprocess.run([*alembic, "upgrade", "head"], cwd=REPO_ROOT, env=env, check=True)
+    #
+    # To 0007 and not to head. Head is 0046, which drops Apache AGE and
+    # refuses to run while a label table still holds rows - and the rows this
+    # fixture just seeded are exactly that. Stopping at 0007 is also the more
+    # precise statement of what is under test: from 0006, `upgrade 0007` runs
+    # one migration on one fresh connection, which is the trial machine's
+    # situation rather than an approximation of it.
+    subprocess.run([*alembic, "upgrade", "0007"], cwd=REPO_ROOT, env=env, check=True)
 
     with connect(DATABASE_URL) as conn:
         conn.execute("LOAD 'age'")
