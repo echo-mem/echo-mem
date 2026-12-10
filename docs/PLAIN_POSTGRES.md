@@ -38,6 +38,30 @@ be checked at all. Both are marked as such rather than counted.
 That is the largest consequence on this page and it has nothing to do with
 speed.
 
+## What is done, and the one thing that is not
+
+As of 2026-12-10 the runtime is free of both the Cypher path and the
+extension: the graph is `public.graph_node` and `public.graph_edge`,
+migration 0046 drops AGE, and a write and a read both work on a database
+where it was never installed.
+
+**The goal in the first sentence of this document is still not met.**
+Migration 0001 runs `CREATE EXTENSION age` and a dozen migrations between it
+and 0046 execute Cypher, so a FRESH install still needs the AGE binary on
+the server in order to run the chain that ends by removing it. On RDS,
+Aurora, Cloud SQL, Neon or Supabase that fails at 0001, which is exactly the
+case this document opens by naming.
+
+What closes it is a squashed baseline: one migration that builds the final
+schema directly for a fresh install, with 0001-0046 kept for deployments
+already part-way through. `docker/postgres.Dockerfile` carries the same note
+beside the AGE build, because the obvious way to "finish" this change is to
+delete that build, and doing so breaks `init-db` at 0001 with an error that
+reads like a broken image.
+
+Until the squash lands, the honest claim is "the runtime needs no graph
+extension", not "echo-mem runs on any Postgres".
+
 ## The replacement
 
 Two libraries, already written and already measured, promoted to first-class
