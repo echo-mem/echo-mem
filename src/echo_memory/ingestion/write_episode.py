@@ -10,7 +10,6 @@ import psycopg
 from echo_memory import attestation
 from echo_memory.graph import epoch as graph_epoch
 from echo_memory.index import maintain as index_maintain
-from echo_memory.infra import graph_gate
 from echo_memory.infra.logging import get_logger, log_write_episode
 from echo_memory.infra.project import UNKNOWN as PROJECT_UNKNOWN
 from echo_memory.ingestion.embeddings import Prefetched
@@ -675,15 +674,12 @@ def write_episode(
             conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"episode|{group_id}",)
             )
-            # And optionally a graph wide one, for the case the per scope lock
-            # cannot cover: AGE's label catalogue is per GRAPH, so two writers
-            # in two scopes take different keys above and still meet inside
-            # AGE. Off unless an operator asks, because it costs 2.6x write
-            # throughput and the fault did not reproduce in 30,000 concurrent
-            # cross scope episodes here - see infra/graphlock.py for the
-            # measurements and for why the default is what it is. The person
-            # who needs it is the one running four of something.
-            graph_gate.enter(conn)
+            # No graph-wide gate beside it any more. That existed for the one
+            # case a per-scope lock could not cover - AGE's label catalogue
+            # was per GRAPH, so two writers in two scopes took different keys
+            # here and still met inside AGE. The graph is two ordinary tables
+            # now and they meet at row level, so the per-scope lock is the
+            # whole of what is needed. See infra/graphlock.py.
             call_count = _increment_write_episode_count(conn, group_id)
             # Corpus statistics for the lexical ranker, rebuilt every few
             # hundred writes rather than per write or never. Inside this

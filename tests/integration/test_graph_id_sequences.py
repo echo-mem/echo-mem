@@ -23,6 +23,10 @@ copy would drift and this file would then be testing itself.
 from __future__ import annotations
 
 import importlib
+import os
+import subprocess
+import sys
+from pathlib import Path
 
 from hash_embedder import HashEmbedder
 
@@ -36,6 +40,33 @@ _m = importlib.import_module("echo_memory.migrations.versions.0045_graph_id_sequ
 
 NODE_SEQ = "public.graph_node_id_seq"
 EDGE_SEQ = "public.graph_edge_id_seq"
+
+REPO_ROOT = Path(__file__).parent.parent.parent
+
+#: The first id every store ever minted, per label. A graphid is
+#: `label_id << 48 | counter`, and AGE numbered Node 3 and FACT 4 in this
+#: graph. These were read from `ag_catalog.ag_label` until migration 0046
+#: dropped the extension; they are historical constants now, baked into every
+#: id in every existing store, which is exactly why the sequences continue
+#: them rather than restarting.
+FIRST_NODE_ID = (3 << 48) | 1
+FIRST_EDGE_ID = (4 << 48) | 1
+
+
+def _at_0045(url: str) -> None:
+    """Step back to just before AGE is dropped.
+
+    0045 re-seeds the sequences from three sources and one of them is AGE's
+    own counter, so a test of 0045 needs a database where AGE still exists.
+    At head it does not: 0046 drops it. Downgrading one revision recreates
+    the extension and its two empty labels, which is precisely the state 0045
+    runs in on a real upgrade.
+    """
+    env = {**os.environ, "ECHO_MEMORY_DATABASE_URL": url}
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "downgrade", "0045"],
+        cwd=REPO_ROOT, env=env, check=True,
+    )
 
 
 def _reseed(conn) -> None:
@@ -71,14 +102,8 @@ def test_an_empty_store_continues_ages_numbering(migrated_db):
     store that has written nothing and a store migrated before writing must
     not diverge."""
     with connect(migrated_db) as conn:
-        node_label, edge_label = (
-            conn.execute(
-                "SELECT id FROM ag_catalog.ag_label WHERE name = %s", (name,)
-            ).fetchone()[0]
-            for name in ("Node", "FACT")
-        )
-        assert _peek(conn, NODE_SEQ) == (node_label << 48) | 1
-        assert _peek(conn, EDGE_SEQ) == (edge_label << 48) | 1
+        assert _peek(conn, NODE_SEQ) == FIRST_NODE_ID
+        assert _peek(conn, EDGE_SEQ) == FIRST_EDGE_ID
 
 
 def test_the_seed_clears_every_id_already_in_the_store(migrated_db):
@@ -93,6 +118,8 @@ def test_the_seed_clears_every_id_already_in_the_store(migrated_db):
         ).fetchone()[0]
         assert highest_edge and highest_node, "the fixture wrote nothing"
 
+    _at_0045(migrated_db)
+    with connect(migrated_db) as conn:
         _reseed(conn)
 
         assert _peek(conn, EDGE_SEQ) > highest_edge
@@ -116,9 +143,6 @@ def test_the_seed_clears_an_id_age_minted_but_never_committed(migrated_db):
     """
     with connect(migrated_db) as conn:
         _write(conn, "a committed fact", "alpha", "beta")
-        label = conn.execute(
-            "SELECT id FROM ag_catalog.ag_label WHERE name = 'FACT'"
-        ).fetchone()[0]
         highest = conn.execute(
             "SELECT max(edge_id) FROM public.graph_edge"
         ).fetchone()[0]
@@ -126,16 +150,18 @@ def test_the_seed_clears_an_id_age_minted_but_never_committed(migrated_db):
         # Four past the highest row, which is the shape of a rolled-back
         # write: the counter moved, nothing was stored.
         ahead = (highest & ((1 << 48) - 1)) + 4
-        conn.execute(
-            f"""SELECT setval('{GRAPH}."FACT_id_seq"', %s, true)""", (ahead,)
-        )
-        packed = (label << 48) | ahead
+        packed = (FIRST_EDGE_ID & ~((1 << 48) - 1)) | ahead
         rows = conn.execute(
             "SELECT count(*) FROM public.graph_edge WHERE edge_id = %s", (packed,)
         ).fetchone()[0]
         assert rows == 0, "the fixture's burnt id belongs to a real row"
         assert packed > highest, "the fixture did not put the counter ahead"
 
+    _at_0045(migrated_db)
+    with connect(migrated_db) as conn:
+        conn.execute(
+            f"""SELECT setval('{GRAPH}."FACT_id_seq"', %s, true)""", (ahead,)
+        )
         _reseed(conn)
 
         assert _peek(conn, EDGE_SEQ) > packed, (
@@ -171,6 +197,9 @@ def test_reseeding_is_idempotent(migrated_db):
     sequence backwards, and must not skip a block of ids either."""
     with connect(migrated_db) as conn:
         _write(conn, "a fact", "alpha", "beta")
+
+    _at_0045(migrated_db)
+    with connect(migrated_db) as conn:
         _reseed(conn)
         first = _peek(conn, EDGE_SEQ)
         _reseed(conn)
