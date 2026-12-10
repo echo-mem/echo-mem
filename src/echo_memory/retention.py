@@ -143,6 +143,21 @@ def due(conn, group_id: str, max_age_days: int) -> list[str]:
     invalidated are included: a superseded fact is still stored and still
     carries whatever it said, so leaving it out would let a store satisfy a
     retention policy while keeping every old version of everything.
+
+    `t_valid > 0` excludes facts whose age is unknown, and it is not
+    cosmetic. Through AGE this read was
+    `(properties ->> t_valid::agtype)::bigint < cutoff`: a fact with no
+    `t_valid` property yielded SQL NULL, the comparison was NULL, and the
+    row was never returned. Migration 0039 backfilled that column with
+    `COALESCE(..., 0)` because it is NOT NULL, so absent became zero - and
+    `0 < cutoff` is true for every cutoff. Without this predicate a fact
+    that was exempt from every retention policy becomes due under all of
+    them, and `due()` feeds `erase()`, which is permanent and vacuums after
+    itself.
+
+    Excluding the unknown is the safe direction. A retention policy deletes;
+    deleting something because nobody knows how old it is is the one
+    behaviour it must not have by accident.
     """
     cutoff_seconds = max_age_days * 86400
     rows = conn.execute(
@@ -150,6 +165,7 @@ def due(conn, group_id: str, max_age_days: int) -> list[str]:
         SELECT edge_id::text
           FROM public.graph_edge
          WHERE group_id = %s
+           AND t_valid > 0
            AND t_valid < (extract(epoch FROM now())::bigint - %s)
         """,
         (group_id, cutoff_seconds),

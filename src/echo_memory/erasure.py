@@ -286,6 +286,41 @@ def candidates(conn, group_id: str, term: str) -> list[tuple[str, str]]:
     return [(r[0], r[1]) for r in rows]
 
 
+def _drop_segments(group_id: str) -> None:
+    """Remove this scope's Echo Index segment and Echo Graph CSR.
+
+    Imported inside the function because `index.config` reads the
+    environment, and erasure must not acquire an import-time dependency on
+    an index that an operator may have turned off. A missing root or a scope
+    that was never built is the normal case, not an error.
+
+    Failures are logged and swallowed. The database transaction has already
+    committed by the time this runs and a raise here would report a
+    successful erasure as a failure, which is the one outcome worse than
+    leaving the segment: an operator who reruns it, finds nothing to erase,
+    and concludes the data is gone when the file is still there. The log
+    line is the record that it needs doing by hand.
+    """
+    import shutil
+
+    from echo_index.search import scope_dir
+    from echo_memory.index import config
+
+    try:
+        target = scope_dir(config.root(), group_id)
+        if target.exists():
+            shutil.rmtree(target)
+            _logger.info(
+                "erasure_dropped_segments",
+                extra={"fields": {"group_id": group_id, "path": str(target)}},
+            )
+    except OSError as e:
+        _logger.error(
+            "erasure_could_not_drop_segments",
+            extra={"fields": {"group_id": group_id, "error": str(e)}},
+        )
+
+
 def erase(
     conn,
     group_id: str,
@@ -506,6 +541,29 @@ def erase(
                 request_ref,
             ),
         ).fetchone()
+
+    # The vectors are also in a file, and a file is not a table.
+    #
+    # `erase()` deletes `fact_embedding` and `node_embedding` and `vacuum()`
+    # reclaims their pages, for the reason docs/ERASURE.md gives: inversion
+    # recovers a meaningful fraction of source text from a MiniLM vector. A
+    # published Echo Index segment holds a verbatim float32 copy of those
+    # same vectors, so deleting the rows and leaving the segment erases the
+    # database and not the data. The segment is 0600 inside 0700 and the
+    # erased fact's TEXT is already unreachable - `_fetch_facts` is scoped
+    # and its row is gone - but the bytes persist until something happens to
+    # rebuild that scope, which may be never.
+    #
+    # Dropped rather than rewritten. An erasure is rare, a rebuild is cheap
+    # beside being wrong, and a partial rewrite is one more thing that can
+    # leave a row behind. The next read falls back to SQL - `scoped_search`
+    # returns None for a scope with no segment and the caller treats that as
+    # normal - and the next build regenerates without the erased rows.
+    #
+    # Echo Graph's CSR lives in the same directory and goes with it. It holds
+    # no fact text and no entity names, only ids and kind codes, so it is the
+    # smaller half; the epoch bump above already makes a reader refuse it.
+    _drop_segments(group_id)
 
     result = {
         "erasure_id": row[0],

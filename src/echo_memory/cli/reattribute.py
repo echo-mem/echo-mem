@@ -24,10 +24,9 @@ class ReattributionError(Exception):
 def sessions_by_project(conn, group_id: str) -> list[dict]:
     """Every session that has written to this scope, with its current project
     attribution and fact count, so the operator can see what needs saying."""
-    # A listing and nothing else, so it reads `public.graph_edge` like every
-    # other read. The two statements below it stay on AGE because each is a
-    # read-modify-write against AGE and a read-modify-write reads the half it
-    # writes; see `exchange/importer._record_origin`.
+    # A listing and nothing else. The two statements below it are
+    # read-modify-writes, which is why they moved last rather than first;
+    # `exchange/importer._set_origin` is the same shape at its smallest.
     rows = conn.execute(
         """SELECT provenance ->> 'session_id', project, count(*)
              FROM public.graph_edge
@@ -134,7 +133,16 @@ def agent_evidence(conn, group_id: str) -> list[dict]:
             # by two tools, and then nothing here can say which wrote what.
             "recoverable_as": next(iter(attributed)) if len(attributed) == 1 else None,
         })
-    return sorted(evidence, key=lambda e: (e["recoverable_as"] is None, e["session_id"]))
+    # `or ""` for the reason `sessions_by_project` has it. Through Cypher an
+    # absent provenance.session_id arrived as the STRING "None" - str(None) -
+    # so every key was a str and this sorted. `provenance ->> 'session_id'`
+    # returns SQL NULL instead, so two entries that tie on recoverable_as and
+    # differ None-vs-str raise TypeError inside the sort. The guard went into
+    # the sibling function in the same rewrite and was missed here.
+    return sorted(
+        evidence,
+        key=lambda e: (e["recoverable_as"] is None, e["session_id"] or ""),
+    )
 
 
 def reattribute_agent(conn, group_id: str, session_id: str) -> int:

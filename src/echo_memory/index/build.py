@@ -38,6 +38,7 @@ import numpy as np
 
 from echo_index.format import T_OPEN
 from echo_index.search import Manifest, publish
+from echo_segment.errors import StoreError
 
 GRAPH: Final = "echo_memory"
 
@@ -86,8 +87,20 @@ _SCOPES_SQL: Final = """
 """
 
 
-class BuildError(RuntimeError):
-    """A scope could not be projected into a segment."""
+class BuildError(StoreError):
+    """A scope could not be projected into a segment.
+
+    `StoreError`, not `RuntimeError`. `cli/index_cmd` catches
+    `EchoIndexError` - which `index/errors.py` aliases to `StoreError` - so
+    an operator building many scopes reads a list of what worked rather than
+    a stack trace from the first failure. Deriving from `RuntimeError` put
+    every failure this module raises outside that catch: a scope with no
+    embeddings, and a dimension mismatch, both reached the user as a
+    traceback.
+
+    `echo_graph`'s `GraphBuildError` already subclasses `StoreError`, so the
+    graph half of the same command behaved correctly while the vector half
+    did not."""
 
 
 def _as_vector(raw: object, dim: int | None) -> np.ndarray:
@@ -174,7 +187,7 @@ def build_scope(
                 t_invalid.append(T_OPEN if ti is None else int(ti))
                 conf.append(
                     CONFIDENCE_WEIGHT.get(
-                        (confidence or "").strip('"'), DEFAULT_CONFIDENCE
+                        confidence or "", DEFAULT_CONFIDENCE
                     )
                 )
 

@@ -21,14 +21,14 @@ the calibration says name similarity cannot make this call - confirmed-same and
 confirmed-distinct pairs overlap across the whole usable range - and merging is
 the direction that loses information.
 
-Still on AGE, reads and writes both, and that pairing is the reason. Every
-statement here is part of a read-modify-write: it reads ids or values out of
-the graph and writes them back in the same transaction. A read from
-`public.graph_edge` feeding a write to AGE would act on whatever the mirror
-last saw, so anything written to AGE since the last reconcile would be
-decided against stale input. A read-modify-write reads the half it writes.
-These move when the writes do, in the change that drops the extension. See
-`exchange/importer._record_origin` for the same note at the smallest case.
+Everything here reads and writes `public.graph_node` and `public.graph_edge`.
+It was the last of the engine to move, because every statement is part of a
+read-modify-write - it reads ids or values out of the graph and writes them
+back in the same transaction - and while AGE was still the system of record a
+read from the mirror feeding a write to AGE would have acted on whatever the
+mirror last saw. There is one copy now, so the rule that kept this here has
+nothing left to arbitrate. The rule itself is worth keeping: a
+read-modify-write reads the half it writes.
 """
 
 from __future__ import annotations
@@ -162,12 +162,42 @@ def merge(conn, group_id: str, session_id: str, keep_id: str, drop_id: str) -> d
     #     deleted or not. This module's own docstring has claimed "everything
     #     happens in one transaction" throughout, and it was not true.
     with conn.transaction():
-        # Inside the transaction, not before it. `_identity` reads each node
-        # FOR UPDATE because the alias list it returns is read-modify-written
-        # at the end of this function, and a row lock taken on an autocommit
-        # connection outside a transaction is released by the statement that
-        # took it - the same trap as the advisory lock below, two lines
-        # apart.
+        # The same lock `write_episode` takes, with the same key, and it has
+        # to be the FIRST thing this transaction blocks on.
+        #
+        # merge.py took no lock at all until recently. That was survivable
+        # while AGE permitted two live edges of one kind between one pair: a
+        # merge racing a write produced a duplicate nobody noticed.
+        # `graph_edge_active_uniq` turns the same race into a unique
+        # violation, which is louder but is still a user losing their merge
+        # to a write that landed mid-way.
+        #
+        # ORDER, not just presence. `_identity` below reads each node FOR
+        # UPDATE, and the first version of this took those two row locks
+        # first and the advisory lock after. `write_episode` does the
+        # opposite - advisory lock as its transaction's first statement,
+        # then `_append_alias` UPDATEs a graph_node row - so merge held a
+        # row and waited for the advisory lock while a writer held the
+        # advisory lock and waited for that row. A cycle, broken by Postgres
+        # after deadlock_timeout by aborting one side, which may be the
+        # customer's write rather than the operator's merge. Reachable in
+        # the ordinary shape: an MCP server writing while somebody merges.
+        #
+        # Taking it first also serialises two merges in one scope, so the
+        # ABBA between merge(A,B) and merge(B,A) cannot form either.
+        #
+        # The rule was stated in graphlock's docstring, in the section
+        # deleted with the graph-wide gate: the lock has to be the first
+        # statement in the transaction, or two holders can each wait for the
+        # other's. Restated here because this is now the only place it is
+        # load-bearing.
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"episode|{group_id}",)
+        )
+
+        # Now the row locks, under the advisory lock. `_identity` reads each
+        # node FOR UPDATE because the alias list it returns is
+        # read-modify-written at the end of this function.
         keep = _identity(conn, group_id, keep_id)
         drop = _identity(conn, group_id, drop_id)
         if keep is None:
