@@ -4,16 +4,18 @@ The goal is one sentence long. **echo-mem should run on any Postgres**, with no
 extension that a managed provider might not offer and no component whose
 failure modes we cannot fix ourselves.
 
-Today it needs two extensions, and both of them are where the incidents come
-from.
+It did need two extensions, and both of them were where the incidents came
+from. A fresh install now needs one; the paragraph below is why the second
+one is still in the repository.
 
 | extension | what it does for us | what it costs us |
 |---|---|---|
 | Apache AGE | the property graph | corrupts its labels under concurrent writers; its Cypher writes do not fire triggers; `graphid` mismatches fail silently rather than loudly; every migration touching it must set `search_path` itself or break |
 | pgvector | `vector(384)` storage and an HNSW index | an index the planner cannot combine with our scope predicate, which cost two thirds of retrievable rows at 0.05% selectivity |
 
-Both also force a custom Postgres image. RDS, Aurora, Cloud SQL, Neon and
-Supabase all lack AGE, so today a customer cannot bring their own database.
+Both forced a custom Postgres image, and that is what a fresh install no
+longer needs. RDS, Aurora, Cloud SQL, Neon and Supabase all lack AGE, so
+until 2026-12-11 a customer could not bring their own database.
 
 **That sentence names five providers on purpose and must keep doing so.**
 Checked 2026-12-08 against each provider's own extension list: those five
@@ -38,29 +40,40 @@ be checked at all. Both are marked as such rather than counted.
 That is the largest consequence on this page and it has nothing to do with
 speed.
 
-## What is done, and the one thing that is not
+## What is done
 
 As of 2026-12-10 the runtime is free of both the Cypher path and the
 extension: the graph is `public.graph_node` and `public.graph_edge`,
 migration 0046 drops AGE, and a write and a read both work on a database
 where it was never installed.
 
-**The goal in the first sentence of this document is still not met.**
-Migration 0001 runs `CREATE EXTENSION age` and a dozen migrations between it
-and 0046 execute Cypher, so a FRESH install still needs the AGE binary on
-the server in order to run the chain that ends by removing it. On RDS,
-Aurora, Cloud SQL, Neon or Supabase that fails at 0001, which is exactly the
-case this document opens by naming.
+As of 2026-12-11 a FRESH install does not need it either, which is the
+sentence this document opens with and the one it could not make until now.
 
-What closes it is a squashed baseline: one migration that builds the final
-schema directly for a fresh install, with 0001-0046 kept for deployments
-already part-way through. `docker/postgres.Dockerfile` carries the same note
-beside the AGE build, because the obvious way to "finish" this change is to
-delete that build, and doing so breaks `init-db` at 0001 with an error that
-reads like a broken image.
+`init-db` picks between two entry points. A database with none of our tables
+and no `alembic_version` gets `migrations/baseline.sql` - the whole schema in
+one script, pgvector and nothing else - and is stamped at the chain's head. A
+database that already has our tables takes 0001..head exactly as before,
+because every store built so far came through `CREATE EXTENSION age` at 0001
+and has to keep upgrading.
 
-Until the squash lands, the honest claim is "the runtime needs no graph
-extension", not "echo-mem runs on any Postgres".
+The two paths have to produce the same database, and that is not a thing to
+believe. `baseline.sql` is generated from a chain-built database by
+`python -m echo_memory.migrations.regenerate_baseline`, and
+`tests/integration/test_the_two_install_paths_agree.py` builds a database each
+way in one run and compares tables, columns, types, nullability, defaults,
+indexes, constraints, sequences, extensions and schemas. It fails by naming
+the object that differs.
+
+`docker/postgres.Dockerfile` still builds AGE and still must. The chain is
+kept for part-way deployments, so the image that runs the test suite - which
+exercises every migration from 0001 - needs the extension present. A customer
+installing fresh does not.
+
+What is still open is the chain itself: 0001..0046 remain, and a deployment
+that has not upgraded yet still needs an AGE-capable server to get to head.
+That is a smaller claim than the one this section used to make, and it is
+about existing stores rather than about what echo-mem can run on.
 
 ## The replacement
 

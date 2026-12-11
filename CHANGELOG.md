@@ -9,6 +9,38 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+**A fresh install runs on any Postgres with pgvector, and needs no graph
+extension.** `init-db` now installs `migrations/baseline.sql` - the whole
+schema in one script - on a database that has none of our tables, and stamps
+it at the chain's head. Migration 0001 opens with `CREATE EXTENSION age`, so
+until now a new store could not be created on RDS, Aurora, Cloud SQL, Neon or
+Supabase: it failed at the first migration, forty-five before the one that
+drops the extension again.
+
+Nothing changes for an existing store. A database that already holds an Echo
+Memory schema takes 0001..head exactly as before, and that chain still needs
+AGE on the server, because those stores were built when the extension was
+required.
+
+The two paths are compared object by object in CI, so the fresh-install schema
+cannot drift from the one every upgraded deployment has.
+
+**`echo-memory --scope shared index build` was building every scope.** The
+global `--scope` flag and the positional `scope` on `index build`, `index
+verify` and `index prune` wanted the same attribute, and argparse lets the
+last writer win. A positional with `nargs="*"` writes even when nothing is
+passed, so naming a scope on the command line is what made the command ignore
+it and fall back to the whole store. The command line and the help are
+unchanged.
+
+**`forget --confirm` now prints what it erased even when the vacuum fails.**
+The vacuum runs after the erasure has committed, and an exception used to
+replace the summary with a traceback - losing the only receipt there is for an
+operation with no undo. The failure is still reported, now as a paragraph
+after the summary that says what remains physically recoverable and how to
+finish, with exit status 1.
+
+
 **Echo Graph is wired into `trace_cause`.** The CSR had been built and
 parity-proven against every AGE reader and used by nothing. It now serves
 `causality._causal_step`, which `_walk` calls once per hop, so one swap moves
