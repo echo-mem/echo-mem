@@ -16,7 +16,7 @@ from echo_memory import erasure
 from echo_memory.index import config as index_config
 from echo_memory.index import reader as index_reader
 from echo_memory.infra.logging import get_logger, log_query_memory
-from echo_memory.retrieval import authored, bm25, salience
+from echo_memory.retrieval import authored, bm25, paths, salience
 from echo_memory.retrieval.fusion import LIST_DEPTH, reciprocal_rank_fusion
 from echo_memory.retrieval.fusion import K as RRF_K
 
@@ -794,6 +794,29 @@ ROUTE_EXPANSION = os.environ.get("ECHO_MEMORY_ROUTE_EXPANSION", "").lower() in (
 # to what a query returns.
 RERANK = os.environ.get("ECHO_MEMORY_RERANK", "").lower() in ("1", "true", "yes")
 
+# Whether the chain between two entities the query named enters as its own
+# ranked list. ON by default, which makes it the first graph expansion in this
+# project to earn that.
+#
+# This is not the graph hop and does not turn it on. The hop expands to every
+# fact touching either endpoint of a seed; this returns the edges of a path and
+# returns them adjacent, which is the distinction retrieval/paths.py exists to
+# test.
+#
+# The eval it had to beat, at n=259 multihop against shipping: MRR 0.242 ->
+# 0.327, a gain of +0.0847 with 95% CI [+0.068,+0.102]; R@3 0.398 -> 0.629;
+# R@10 +0.0579 [+0.027,+0.089]. The graph hop over the identical cases scores
+# -0.0290 [-0.049,-0.008]. Every control shape moves +0.0000 [+0.000,+0.000]
+# exactly, which is what makes defaulting it on safe: the shapes it does not
+# help, it does not touch.
+#
+# Set ECHO_MEMORY_PATHS=0 to turn it off.
+USE_PATHS = os.environ.get("ECHO_MEMORY_PATHS", "1").lower() in ("1", "true", "yes")
+
+# How deep a chain may be. Two is the shape the harness scores. See
+# retrieval/paths.py for why three is available and not enabled.
+PATH_DEPTH = int(os.environ.get("ECHO_MEMORY_PATH_DEPTH", paths.DEFAULT_MAX_DEPTH))
+
 # What the graph hop is allowed to traverse when it runs.
 #
 # `structural` is the hop as it has always been: every fact touching either
@@ -1204,6 +1227,7 @@ def _missing_similarity(
 def _annotate(
     facts: list[dict], similarity: dict[str, float],
     vector_ids: set[str], lexical_ids: set[str], graph_ids: set[str],
+    path_ids: set[str] | None = None,
 ) -> None:
     """Say why each fact is in the answer, in place.
 
@@ -1225,15 +1249,21 @@ def _annotate(
                 is no embedding to compare against and no honest number to
                 give. Omitted rather than faked.
     matched     which channels found it, as information rather than quality.
-                `vector`, `lexical`, and `graph` for a fact the one hop
-                expansion reached. The hop is the only channel that ADDS
-                candidates the content channels did not return, so leaving it
-                out of this list did not mean an empty `matched` - it meant the
-                loop below skipped the fact entirely, and it came back with no
-                rank, no score and no matched at all. Salience appends a list
-                too, but it is a permutation of what the content channels
-                found and can reorder an answer without adding to one, so it
-                is not a channel in this sense and is deliberately absent.
+                `vector`, `lexical`, `graph` for a fact the one hop expansion
+                reached, and `path` for a fact lying on a chain between two
+                entities the query named. Those two ADD candidates the content
+                channels did not return, so leaving one out of this list did
+                not mean an empty `matched` - it meant the loop below skipped
+                the fact entirely, and it came back with no rank, no score and
+                no matched at all. Salience appends a list too, but it is a
+                permutation of what the content channels found and can reorder
+                an answer without adding to one, so it is not a channel in this
+                sense and is deliberately absent.
+
+                `path` is worth reading as evidence rather than as a score: it
+                says this fact is one link of a chain the retriever assembled,
+                and a caller showing its work can say which two things the
+                chain joined.
 
     The null that used to appear here caused real harm and the shape of it is
     worth keeping. score was omitted for lexical-only facts, a customer sorted
@@ -1254,6 +1284,7 @@ def _annotate(
         matched = [
             name for name, ids in (
                 ("vector", vector_ids), ("lexical", lexical_ids), ("graph", graph_ids),
+                ("path", path_ids or set()),
             )
             if edge_id in ids
         ]
@@ -1288,6 +1319,8 @@ def query_memory(
     use_salience: bool | None = None,
     about: list[str] | None = None,
     trust: bool | None = None, lessons: bool | None = None,
+    use_paths: bool | None = None, path_weight: float | None = None,
+    path_depth: int | None = None,
 ) -> dict:
     """top_k has no default here: DEFAULT_TOP_K=10 is applied at the MCP tool
     schema layer (PR5), which is the natural place to declare it, rather
@@ -1354,8 +1387,11 @@ def query_memory(
     similarity: dict[str, float] = {}
     query_embedding: list[float] | None = None
     # Empty on every path but a hop that actually ran, which keeps a digest
-    # annotating nothing - see _annotate.
+    # annotating nothing - see _annotate. Declared here rather than beside the
+    # channel for the same reason graph_ids is: _annotate runs on the digest
+    # and lexical_only paths too, where neither channel exists.
     graph_ids: list[str] = []
+    path_ids: list[str] = []
     if digest:
         ranked_ids = _digest_candidates(
             conn, group_id, top_k, as_of=as_of, known_at=known_at
@@ -1400,26 +1436,37 @@ def query_memory(
         lists = [vector_ids, lexical_ids]
         weights: list[float] | None = None
 
-        def expand_with(candidates: list[str]) -> None:
+        def expand_with(
+            candidates: list[str], weight: float | None = None
+        ) -> None:
             """Add an expansion list, at the expansion weight if one is set.
 
-            A function because there are three callers now and the first
+            A function because there are five callers now and the first
             version built `weights` inside the graph hop's branch, so a
             session expansion with no hop left it None and the weight silently
             did nothing. The two ablation rows printed identical numbers,
             which is what caught it: a weighted and an unweighted
             configuration that agree to three decimals are not two
             configurations.
+
+            `weight` overrides the expansion weight for one channel. The path
+            channel has its own, because it is not the graph hop discounted:
+            it is a different question with a different measurement, and one
+            knob moving both would make the ablation unable to name which.
             """
             nonlocal weights
             lists.append(candidates)
-            if expansion_weight is None:
+            w = expansion_weight if weight is None else weight
+            if w is None and weights is None:
                 return
             if weights is None:
                 # Everything already in `lists` is a content channel and keeps
                 # full weight; only expansions are discounted.
                 weights = [1.0] * (len(lists) - 1)
-            weights.append(expansion_weight)
+            # A channel with no weight of its own is not discounted, and must
+            # still occupy its slot: a short weight vector pairs every later
+            # channel with the wrong number.
+            weights.append(1.0 if w is None else w)
         # Routed, not configured. graph_hops=None asks the router; an explicit
         # 0 or 1 overrides it, which is what the harness needs to score the
         # router against always-on and always-off.
@@ -1487,6 +1534,13 @@ def query_memory(
                 allowed = set(only)
                 neighbours = [e for e in neighbours if e in allowed]
             graph_ids = neighbours
+            # What a neighbour's top slot is worth against a match's top
+            # slot. 1.0 means the same, which is plain RRF and what the two
+            # failed attempts above both used. See fusion.py: the hypothesis
+            # this exists to test is that expansion failed because of the
+            # fusion rather than because of the walk, since the walk demonstrably
+            # finds the second fact - multihop recall@10 0.635 to 0.769 - and
+            # only ranks it badly.
             expand_with(neighbours)
         # The rest of the conversation the best results came from. Separate
         # from the graph hop because it answers a different failure: the hop
@@ -1506,12 +1560,41 @@ def query_memory(
                 members = [e for e in members if e in allowed]
             expand_with(members)
 
+        # The chain between two entities the query named, as its own list.
+        #
+        # Deliberately NOT gated on `hops`. The hop and this answer different
+        # questions and failed differently, so wiring one behind the other
+        # would make the ablation unable to name which of them moved a number.
+        #
+        # It is its own router and costs one indexed node lookup to decline: a
+        # query that names fewer than two entities in this scope returns []
+        # before any traversal, which is every query of the three shapes where
+        # expansion measured as harmful.
+        walking_paths = USE_PATHS if use_paths is None else use_paths
+        if walking_paths:
+            path_ids = paths.candidates(
+                conn, group_id, query, LIST_DEPTH, as_of=as_of,
+                max_depth=path_depth if path_depth is not None else PATH_DEPTH,
+                known_at=known_at,
+            )
+            # Same scoping as the hop, and for the same reason: the walk goes
+            # outward from entities the query named, so an `about` filtered
+            # answer must not get facts about other entities back through it.
+            if only is not None:
+                allowed = set(only)
+                path_ids = [e for e in path_ids if e in allowed]
+            if path_ids:
+                expand_with(
+                    path_ids,
+                    weight=path_weight if path_weight is not None else 1.0,
+                )
+        # Salience last, over the candidates the content channels found, so
+        # it can reorder an answer but never add to one. It is a prior on
+        # facts, not a signal about this query, so it is discounted like an
+        # expansion rather than trusted like a content channel.
         salient = USE_SALIENCE if use_salience is None else use_salience
         if salient:
             by_content = sorted(content, key=content.get, reverse=True)
-            # Salience is a prior on facts rather than a signal about this
-            # query, so it is discounted like an expansion rather than
-            # trusted like a content channel.
             expand_with(salience.rank(conn, group_id, by_content))
         # Trust and lessons, last and in that order, over the candidates the
         # content channels already found. Same restraint as salience: they
@@ -1528,9 +1611,16 @@ def query_memory(
             advisory.append(lesson_mod.for_query(conn, group_id, sorted(content, key=content.get, reverse=True)))
         for extra in advisory:
             expand_with(extra)
+        # Passed only when something is actually weighted. An all-1.0 weight
+        # vector is arithmetically identical to None, but passing it always
+        # would mean every existing measurement ran down a different branch
+        # than the one it was taken on.
+        if weights is not None and not any(w != 1.0 for w in weights):
+            weights = None
         fused = (
             reciprocal_rank_fusion(lists, k=k, weights=weights)
-            if (hops or salient or sessions_on or advisory) else content
+            if (hops or salient or sessions_on or advisory or path_ids)
+            else content
         )
         by_score = sorted(fused, key=fused.get, reverse=True)
 
@@ -1588,7 +1678,8 @@ def query_memory(
             _missing_similarity(conn, group_id, query_embedding, unscored)
         )
     _annotate(
-        facts, similarity, set(vector_ids), set(lexical_ids), set(graph_ids)
+        facts, similarity, set(vector_ids), set(lexical_ids), set(graph_ids),
+        set(path_ids),
     )
 
     log_query_memory(
