@@ -984,7 +984,8 @@ def _lexical_any_candidates(
 
 
 def _digest_candidates(
-    conn, group_id: str, limit: int, as_of: int | None = None
+    conn, group_id: str, limit: int, as_of: int | None = None,
+    known_at: int | None = None,
 ) -> list[str]:
     """No query text to rank against: a digest is "catch me up," not "answer
     this," so it's the most recently valid active facts, chronological, not
@@ -993,11 +994,20 @@ def _digest_candidates(
 
     t_valid is second-granularity, so two facts written within the same
     second tie on it; id(e) DESC breaks the tie deterministically by
-    creation order (AGE assigns ids monotonically per label)."""
+    creation order (AGE assigns ids monotonically per label).
+
+    `known_at` is threaded rather than refused, which the `about` parameter
+    is not. The difference is that `about` needs a join this statement does
+    not have, while transaction time is two columns on the row already being
+    read. A digest that ignored it would answer "catch me up" with today's
+    belief while the caller asked for an earlier one, and say nothing about
+    the substitution."""
     # `graph_edge_live_idx` is (group_id, t_valid DESC) WHERE t_invalid IS
     # NULL, which is this query's ORDER BY and its predicate, so the current
-    # case is an index scan that stops at LIMIT rather than a sort.
-    live = live_clause_sql("e", as_of)
+    # case is an index scan that stops at LIMIT rather than a sort. A
+    # `known_at` read adds a predicate that index does not carry, which is
+    # what `graph_edge_tcreated_idx` is for.
+    live = live_clause_sql("e", as_of, known_at)
     rows = conn.execute(
         f"""SELECT e.edge_id::text
               FROM public.graph_edge e
@@ -1257,7 +1267,9 @@ def query_memory(
     # annotating nothing - see _annotate.
     graph_ids: list[str] = []
     if digest:
-        ranked_ids = _digest_candidates(conn, group_id, top_k, as_of=as_of)
+        ranked_ids = _digest_candidates(
+            conn, group_id, top_k, as_of=as_of, known_at=known_at
+        )
         vector_ids, lexical_ids = [], []
     elif lexical_only:
         vector_ids = []
