@@ -56,7 +56,6 @@ from __future__ import annotations
 
 import sys
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.ingestion.embeddings import (
     KNOWN_MODELS,
     configured_model,
@@ -130,19 +129,18 @@ def _active_facts(conn) -> list[tuple[str, str]]:
     restored when any retired row exists. See `_reembed`.
     """
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a:Node)-[e:FACT]->(b:Node)
+        """SELECT e.edge_id::text, a.name, b.name, e.fact
+             FROM public.graph_edge e
+             JOIN public.graph_node a ON a.node_id = e.start_id
+             JOIN public.graph_node b ON b.node_id = e.end_id
             WHERE e.t_invalid IS NULL
-            RETURN id(e), a.name, b.name, e.fact
-        $$) AS (edge_id agtype, a agtype, b agtype, fact agtype)"""
+            ORDER BY e.edge_id"""
     ).fetchall()
+    # No `.strip('"')` on any of these. That was removing the quotes agtype
+    # wrapped a string in; these are text columns and a fact whose text really
+    # does start and end with a quote would lose it.
     return [
-        (
-            str(edge_id),
-            embedding_text(
-                str(a).strip('"'), str(b).strip('"'), str(fact).strip('"')
-            ),
-        )
+        (str(edge_id), embedding_text(a, b, fact))
         for edge_id, a, b, fact in rows
     ]
 
@@ -150,11 +148,9 @@ def _active_facts(conn) -> list[tuple[str, str]]:
 def _all_nodes(conn) -> list[tuple[str, str]]:
     """(node_id, name). A node's embedded text is its name; see `_create_node`."""
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node) RETURN id(n), n.name
-        $$) AS (node_id agtype, name agtype)"""
+        "SELECT node_id::text, name FROM public.graph_node ORDER BY node_id"
     ).fetchall()
-    return [(str(nid), str(name).strip('"')) for nid, name in rows]
+    return [(str(nid), name) for nid, name in rows]
 
 
 def _embed_all(embedder, items: list[tuple[str, str]], progress=None) -> list[list[float]]:
@@ -203,13 +199,13 @@ def set_model(conn, embedder, model: str, progress=None) -> dict:
         for (edge_id, _), vector in zip(facts, fact_vectors, strict=True):
             conn.execute(
                 "UPDATE public.fact_embedding SET embedding = %s "
-                "WHERE edge_id = %s::graphid",
+                "WHERE edge_id = %s::bigint",
                 (vector, edge_id),
             )
         for (node_id, _), vector in zip(nodes, node_vectors, strict=True):
             conn.execute(
                 "UPDATE public.node_embedding SET embedding = %s "
-                "WHERE node_id = %s::graphid",
+                "WHERE node_id = %s::bigint",
                 (vector, node_id),
             )
 

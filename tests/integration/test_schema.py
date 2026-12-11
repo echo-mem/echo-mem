@@ -49,9 +49,10 @@ def test_node_edge_audit_embedding_round_trip(migrated_db):
     conn.execute(
         """INSERT INTO public.graph_edge
                (edge_id, group_id, start_id, end_id, relation_type, fact,
-                confidence, t_valid, t_invalid)
+                confidence, t_valid, t_invalid, t_created, t_expired)
            SELECT nextval('public.graph_edge_id_seq'), 'g1', b.node_id, a.node_id,
-                  'uses', 'uses Postgres', 'extracted', 1755600000, NULL
+                  'uses', 'uses Postgres', 'extracted', 1755600000, NULL,
+                  1755600000, NULL
              FROM public.graph_node a, public.graph_node b
             WHERE a.group_id = 'g1' AND a.name = 'Postgres'
               AND b.group_id = 'g1' AND b.name = 'AGE decision'"""
