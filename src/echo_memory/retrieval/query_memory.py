@@ -587,21 +587,19 @@ def _session_candidates(
     """
     if not seed_edge_ids:
         return []
-    live = live_clause("f", as_of)
+    live = live_clause_sql("f", as_of)
     rows = conn.execute(
         f"""WITH seeds AS (
-                SELECT e.id AS seed,
-                       (e.properties -> '"provenance"'::agtype
-                          ->> '"session_id"'::agtype) AS session
-                  FROM {GRAPH}."FACT" e
-                 WHERE e.id = ANY(SELECT unnest(%s::text[])::graphid)
+                SELECT e.edge_id AS seed,
+                       e.provenance ->> 'session_id' AS session
+                  FROM public.graph_edge e
+                 WHERE e.edge_id = ANY(SELECT unnest(%s::text[])::bigint)
             )
-            SELECT seeds.seed::text, f.id::text
+            SELECT seeds.seed::text, f.edge_id::text
               FROM seeds
-              JOIN {GRAPH}."FACT" f
-                ON (f.properties -> '"provenance"'::agtype
-                      ->> '"session_id"'::agtype) = seeds.session
-             WHERE (f.properties ->> '"group_id"'::agtype) = %s
+              JOIN public.graph_edge f
+                ON f.provenance ->> 'session_id' = seeds.session
+             WHERE f.group_id = %s
                AND seeds.session IS NOT NULL
                AND {live}""",
         ([str(i) for i in seed_edge_ids], group_id),
