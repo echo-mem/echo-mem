@@ -81,6 +81,7 @@ def candidates(
     seed_edge_ids: list[str],
     limit: int,
     as_of: int | None = None,
+    known_at: int | None = None,
 ) -> list[str]:
     """Edge ids reachable from the seeds along an authored link, best first.
 
@@ -90,12 +91,19 @@ def candidates(
     was measured at 58 seconds against 44 milliseconds. The indexes this uses,
     `fact_group_start_idx` and `fact_group_end_idx`, have existed since
     migration 0013.
+
+    `known_at` bounds transaction time, the same as `as_of` bounds valid time,
+    and it has to arrive here rather than stop at the content channels. An
+    expansion that walked the live graph while the channels it expands were
+    answering as of an earlier belief would return facts this store did not
+    know yet, attached to facts it did - a single answer mixing two states of
+    knowledge, with nothing in it saying so.
     """
     if not seed_edge_ids:
         return []
 
-    live_link = _live("link", as_of)
-    live_far = _live("far", as_of)
+    live_link = _live("link", as_of, known_at)
+    live_far = _live("far", as_of, known_at)
     rows = conn.execute(
         f"""WITH seeds AS (
                 SELECT e.edge_id AS seed, e.start_id, e.end_id
@@ -147,9 +155,9 @@ def candidates(
     ][:limit]
 
 
-def _live(alias: str, as_of: int | None) -> str:
+def _live(alias: str, as_of: int | None, known_at: int | None = None) -> str:
     # Imported here rather than at module scope: query_memory imports this
     # module's caller, and a top-level import the other way is a cycle.
     from echo_memory.retrieval.query_memory import live_clause_sql
 
-    return live_clause_sql(alias, as_of)
+    return live_clause_sql(alias, as_of, known_at)

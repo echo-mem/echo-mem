@@ -174,6 +174,19 @@ CREATE TABLE public.causal_hint_scan (
 
 
 --
+-- Name: embedding_model; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.embedding_model (
+    singleton boolean DEFAULT true NOT NULL,
+    model text NOT NULL,
+    set_at timestamp with time zone DEFAULT now() NOT NULL,
+    reembedded_at timestamp with time zone,
+    CONSTRAINT embedding_model_singleton_check CHECK (singleton)
+);
+
+
+--
 -- Name: erasure_event; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -435,7 +448,9 @@ CREATE TABLE public.graph_edge (
     project text,
     agent_id text,
     provenance jsonb DEFAULT '{}'::jsonb NOT NULL,
-    extra jsonb DEFAULT '{}'::jsonb NOT NULL
+    extra jsonb DEFAULT '{}'::jsonb NOT NULL,
+    t_created bigint NOT NULL,
+    t_expired bigint
 );
 
 
@@ -867,6 +882,14 @@ ALTER TABLE ONLY public.causal_hint_scan
 
 
 --
+-- Name: embedding_model embedding_model_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.embedding_model
+    ADD CONSTRAINT embedding_model_pkey PRIMARY KEY (singleton);
+
+
+--
 -- Name: erasure_event erasure_event_pkey; Type: CONSTRAINT; Schema: public; Owner: -
 --
 
@@ -1248,6 +1271,20 @@ CREATE INDEX graph_edge_session_idx ON public.graph_edge USING btree (((provenan
 --
 
 CREATE INDEX graph_edge_start_idx ON public.graph_edge USING btree (group_id, start_id);
+
+
+--
+-- Name: graph_edge_tcreated_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX graph_edge_tcreated_idx ON public.graph_edge USING btree (group_id, t_created);
+
+
+--
+-- Name: graph_edge_texpired_idx; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX graph_edge_texpired_idx ON public.graph_edge USING btree (group_id, t_expired) WHERE (t_expired IS NOT NULL);
 
 
 --
