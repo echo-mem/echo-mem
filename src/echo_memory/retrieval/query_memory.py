@@ -475,7 +475,19 @@ def _vector_candidates(
     # scope that has not been built yet, and it has to stay exactly what it
     # was: the whole rollout story for replacing the storage engine under a
     # live read is that turning the flag off puts everything back.
-    if index_config.enabled():
+    # A `known_at` read never goes through the index. The segment carries
+    # `t_valid` and `t_invalid` and nothing else, so it can answer what was
+    # TRUE at an instant and has no way to answer what this store ASSERTED at
+    # one. Passing the question to it would not fail; it would return the
+    # valid-time answer to a transaction-time question, which is a wrong
+    # answer that looks exactly like a right one.
+    #
+    # Declining is cheap: the SQL path below is the same path every scope
+    # without a segment already takes, and an audit asking `known_at` is not
+    # the hot read. Widening the segment format is the alternative, and it
+    # costs a rebuild of every segment in every deployment for a query nobody
+    # runs in a loop.
+    if index_config.enabled() and known_at is None:
         hits = index_reader.scoped_search(
             conn,
             index_config.root(),
