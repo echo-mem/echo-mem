@@ -9,12 +9,10 @@ distinction is real rather than two more columns.
 
 from __future__ import annotations
 
-import json
 import time
 
 from hash_embedder import HashEmbedder
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 from echo_memory.retrieval.query_memory import query_memory
@@ -45,14 +43,19 @@ def _write(conn, embedder, fact_text, valid_from=None, session="t-1"):
 
 
 def _props(conn, edge_id):
+    """The four instants, read as the bigint columns they are.
+
+    This used to decode agtype, where an absent property comes back as the
+    four characters `null` rather than as SQL NULL. Over columns there is no
+    such distinction to undo.
+    """
     row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->() WHERE id(e) = $eid
-            RETURN e.t_valid, e.t_invalid, e.t_created, e.t_expired
-        $$, %s) AS (tv agtype, ti agtype, tc agtype, te agtype)""",
-        (json.dumps({"eid": int(edge_id)}),),
+        """SELECT t_valid, t_invalid, t_created, t_expired
+             FROM public.graph_edge
+            WHERE edge_id = %s::bigint""",
+        (str(edge_id),),
     ).fetchone()
-    return [None if v is None or str(v) == "null" else int(str(v)) for v in row]
+    return [None if v is None else int(v) for v in row]
 
 
 def test_a_fresh_fact_carries_four_fields(migrated_db):
