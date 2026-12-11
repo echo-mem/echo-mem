@@ -90,6 +90,14 @@ jobs:
             unzip -l "$wheel" | grep migrations || true
             exit 1
           fi
+          # The fresh-install path. A wheel without this installs cleanly and
+          # then needs Apache AGE to create a database, which is the whole
+          # thing baseline.sql removes.
+          if ! unzip -l "$wheel" | grep -q 'migrations/baseline.sql'; then
+            echo "wheel is missing migrations/baseline.sql; a fresh install would fall back to the chain and require Apache AGE" >&2
+            unzip -l "$wheel" | grep migrations || true
+            exit 1
+          fi
           unzip -l "$wheel" | grep -q 'alembic.ini' \
             || echo "note: alembic.ini is intentionally absent; init-db drives Alembic through its Python API"
 
