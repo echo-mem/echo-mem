@@ -9,6 +9,22 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+**A fresh install runs on any Postgres with pgvector, and needs no graph
+extension.** `init-db` now installs `migrations/baseline.sql` - the whole
+schema in one script - on a database that has none of our tables, and stamps
+it at the chain's head. Migration 0001 opens with `CREATE EXTENSION age`, so
+until now a new store could not be created on RDS, Aurora, Cloud SQL, Neon or
+Supabase: it failed at the first migration, forty-five before the one that
+drops the extension again.
+
+Nothing changes for an existing store. A database that already holds an Echo
+Memory schema takes 0001..head exactly as before, and that chain still needs
+AGE on the server, because those stores were built when the extension was
+required.
+
+The two paths are compared object by object in CI, so the fresh-install schema
+cannot drift from the one every upgraded deployment has.
+
 **`echo-memory --scope shared index build` was building every scope.** The
 global `--scope` flag and the positional `scope` on `index build`, `index
 verify` and `index prune` wanted the same attribute, and argparse lets the
