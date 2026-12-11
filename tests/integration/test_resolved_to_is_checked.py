@@ -16,16 +16,15 @@ found only by querying where the edges had gone.
 
 The second is worse and only exists once the engine is hosted. Demonstrated
 against a real database before the fix: one account passed another account's
-node id and successfully attached an edge to it, because the edge MATCH found
-nodes by id with no group filter. The edge carried the writer's own group_id
-while pointing at somebody else's entity.
+node id and successfully attached an edge to it, because the statement that
+attached it found its endpoints by id with no group filter. The edge carried
+the writer's own group_id while pointing at somebody else's entity.
 """
 
 from __future__ import annotations
 
 from fake_embedder import REFERENCE, VectorEmbedder, unit_vector_at_angle
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 
@@ -54,11 +53,9 @@ def _seed_alice(conn):
     )
     assert result.get("edges_created"), result
     row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node) WHERE n.name = 'Alice Project' RETURN id(n)
-        $$) AS (i agtype)"""
+        "SELECT node_id::text FROM public.graph_node WHERE name = 'Alice Project'"
     ).fetchone()
-    return str(row[0])
+    return row[0]
 
 
 def _bob_writes_at(conn, node_id):
@@ -82,13 +79,11 @@ def test_one_scope_cannot_attach_an_edge_to_anothers_node(migrated_db):
         assert not result.get("edges_created")
 
         landed = conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH (a)-[e:FACT]->(b) WHERE id(b) = {int(alice_node)}
-                RETURN e.group_id
-            $$) AS (g agtype)"""
+            "SELECT group_id FROM public.graph_edge WHERE end_id = %s::bigint",
+            (alice_node,),
         ).fetchall()
 
-    groups = {str(g[0]).strip('"') for g in landed}
+    groups = {g[0] for g in landed}
     assert groups == {ALICE}, f"a foreign edge reached Alice's node: {groups}"
 
 
@@ -133,9 +128,7 @@ def test_a_rejected_resolution_writes_nothing_at_all(migrated_db):
         _seed_alice(conn)
         _bob_writes_at(conn, "999999999999")
         rows = conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH (n:Node) WHERE n.name = 'Bob Thing' RETURN id(n)
-            $$) AS (i agtype)"""
+            "SELECT node_id FROM public.graph_node WHERE name = 'Bob Thing'"
         ).fetchall()
     assert rows == [], "the rejected episode left a node behind"
 
@@ -178,11 +171,9 @@ def _seed_guessed_node(conn):
         _incident_embedder(), agent_id="claude-code",
     )
     row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node) WHERE n.name = '{GUESSED}' RETURN id(n)
-        $$) AS (i agtype)"""
+        "SELECT node_id::text FROM public.graph_node WHERE name = %s", (GUESSED,)
     ).fetchone()
-    return str(row[0])
+    return row[0]
 
 
 def _write_tax_fact_at(conn, node_id, embedder=None):
@@ -207,13 +198,11 @@ def test_an_owned_but_unrelated_node_is_refused(migrated_db):
         assert not result.get("edges_created")
 
         landed = conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH (a)-[e:FACT]->(b) WHERE id(b) = {int(guessed)}
-                RETURN e.fact
-            $$) AS (f agtype)"""
+            "SELECT fact FROM public.graph_edge WHERE end_id = %s::bigint",
+            (guessed,),
         ).fetchall()
 
-    facts = {str(f[0]).strip('"') for f in landed}
+    facts = {f[0] for f in landed}
     assert facts == {LESSON}, f"a tax fact reached the embedding table: {facts}"
 
 

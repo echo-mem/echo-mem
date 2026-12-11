@@ -41,7 +41,6 @@ import importlib
 from typing import Any
 
 from echo_memory.events import envelope as envelope_module
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.logging import get_logger
 from echo_memory.infra.project import UNKNOWN as PROJECT_UNKNOWN
 from echo_memory.ingestion.write_episode import write_episode
@@ -113,9 +112,8 @@ def _node_id(conn, group_id: str, name: str) -> str | None:
     step is the habit that came out of both.
     """
     row = conn.execute(
-        f"""SELECT id::text FROM {GRAPH}."Node"
-             WHERE (properties ->> '"group_id"'::agtype) = %s
-               AND (properties ->> '"name"'::agtype) = %s
+        """SELECT node_id::text FROM public.graph_node
+             WHERE group_id = %s AND name = %s
              LIMIT 1""",
         (group_id, name),
     ).fetchone()

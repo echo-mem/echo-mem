@@ -2,12 +2,8 @@
 (see the CEO plan's scope decision #5). One file per node with its
 resolved aliases and active outgoing edges, plus a top-level index."""
 
-import json
 import re
 from pathlib import Path
-
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
-from echo_memory.infra.db import agtype_str as _agtype_str
 
 
 def _slugify(name: str) -> str:
@@ -17,39 +13,33 @@ def _slugify(name: str) -> str:
 
 def _fetch_nodes(conn, group_id: str) -> list[dict]:
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node {{group_id: $gid}})
-            RETURN id(n), n.name, n.type, n.aliases
-        $$, %s) AS (id agtype, name agtype, type agtype, aliases agtype)""",
-        (json.dumps({"gid": group_id}),),
+        """SELECT node_id::text, name, type, aliases
+             FROM public.graph_node
+            WHERE group_id = %s""",
+        (group_id,),
     ).fetchall()
+    # `aliases` is text[] and arrives as a Python list. It was an agtype
+    # array that needed json.loads(str(...)) and a None guard; the column is
+    # NOT NULL DEFAULT '{}', so neither is left.
     return [
-        {
-            "id": str(node_id),
-            "name": _agtype_str(name),
-            "type": _agtype_str(type_),
-            "aliases": json.loads(str(aliases)) if aliases is not None else [],
-        }
+        {"id": node_id, "name": name, "type": type_, "aliases": list(aliases)}
         for node_id, name, type_, aliases in rows
     ]
 
 
 def _fetch_active_edges(conn, group_id: str) -> list[dict]:
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a)-[e:FACT {{group_id: $gid}}]->(b)
-            WHERE e.t_invalid IS NULL
-            RETURN id(a), e.relation_type, e.fact, e.confidence
-        $$, %s) AS (source_id agtype, relation_type agtype, fact agtype,
-                     confidence agtype)""",
-        (json.dumps({"gid": group_id}),),
+        """SELECT start_id::text, relation_type, fact, confidence
+             FROM public.graph_edge
+            WHERE group_id = %s AND t_invalid IS NULL""",
+        (group_id,),
     ).fetchall()
     return [
         {
-            "source_id": str(source_id),
-            "relation_type": _agtype_str(relation_type),
-            "fact": _agtype_str(fact),
-            "confidence": _agtype_str(confidence),
+            "source_id": source_id,
+            "relation_type": relation_type,
+            "fact": fact,
+            "confidence": confidence,
         }
         for source_id, relation_type, fact, confidence in rows
     ]

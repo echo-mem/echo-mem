@@ -22,14 +22,11 @@ the agent's own attestation.
 
 from __future__ import annotations
 
-import json
-
 import pytest
 from fake_embedder import REFERENCE, VectorEmbedder, unit_vector_at_angle
 
 from echo_memory import server
 from echo_memory.infra.config import Config
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.trial import reads
 
@@ -153,10 +150,8 @@ def test_a_store_with_no_delivery_log_refuses_nothing(writer, migrated_db):
 def _fact_id_for(migrated_db: str, text: str) -> str:
     with connect(migrated_db) as conn:
         row = conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH ()-[e:FACT]->() WHERE e.fact = $f RETURN id(e)
-            $$, %s) AS (edge_id agtype)""",
-            (json.dumps({"f": text}),),
+            """SELECT e.edge_id FROM public.graph_edge e WHERE e.fact = %s""",
+            (text,),
         ).fetchone()
     assert row, f"fixture wrote no fact matching {text!r}"
     return str(row[0])

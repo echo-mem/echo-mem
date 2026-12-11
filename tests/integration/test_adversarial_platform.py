@@ -46,7 +46,6 @@ from hash_embedder import HashEmbedder
 
 from echo_memory.events import envelope as events
 from echo_memory.events import inbox
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 from echo_memory.intelligence import lessons, outcomes
@@ -159,11 +158,11 @@ def test_a_payloads_agent_id_does_not_become_the_author(migrated_db, embedder):
 
     # Read off the edge rather than out of a query result: `agent_id` is not a
     # field query_memory returns, so the only place the author is observable
-    # is the property the write path stamped.
+    # is the column the write path stamped.
     authors = conn.execute(
-        f"""SELECT DISTINCT (properties ->> '"agent_id"'::agtype)
-              FROM {GRAPH}."FACT"
-             WHERE (properties ->> '"group_id"'::agtype) = %s""",
+        """SELECT DISTINCT agent_id
+             FROM public.graph_edge
+            WHERE group_id = %s""",
         (OURS,),
     ).fetchall()
     assert authors, "nothing was written"

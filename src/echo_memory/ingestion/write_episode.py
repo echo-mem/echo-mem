@@ -2,15 +2,14 @@
 (see the design doc's MCP tool contract architecture pivot). Entities/facts
 arrive already extracted by the calling agent."""
 
-import json
 import time
 import uuid
 
 import psycopg
 
 from echo_memory import attestation
-from echo_memory.infra import graph_gate
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
+from echo_memory.graph import epoch as graph_epoch
+from echo_memory.index import maintain as index_maintain
 from echo_memory.infra.logging import get_logger, log_write_episode
 from echo_memory.infra.project import UNKNOWN as PROJECT_UNKNOWN
 from echo_memory.ingestion.embeddings import Prefetched
@@ -256,29 +255,36 @@ def _validate(entities: list[dict], facts: list[dict]) -> None:
 
 
 def _create_node(conn, group_id: str, name: str, type_: str, embedder) -> str:
+    # The id comes from `public.graph_node_id_seq`, seeded by migration 0045
+    # to continue AGE's numbering exactly. `graph_node_name_uniq` is the
+    # relational counterpart of migration 0016's index, so the race
+    # `_create_or_find_node` catches still raises here.
     row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            CREATE (n:Node {{name: $name, type: $type, group_id: $gid, aliases: []}})
-            RETURN id(n)
-        $$, %s) AS (node_id agtype)""",
-        (json.dumps({"name": name, "type": type_, "gid": group_id}),),
+        """INSERT INTO public.graph_node (node_id, group_id, name, type)
+           VALUES (nextval('public.graph_node_id_seq'), %s, %s, %s)
+           RETURNING node_id::text""",
+        (group_id, name, type_),
     ).fetchone()
-    node_id = str(row[0])
+    node_id = row[0]
     embedding = embedder.embed(name)
     conn.execute(
-        "INSERT INTO public.node_embedding (node_id, group_id, embedding) VALUES (%s::graphid, %s, %s)",
+        "INSERT INTO public.node_embedding (node_id, group_id, embedding) VALUES (%s::bigint, %s, %s)",
         (node_id, group_id, embedding),
     )
     return node_id
 
 
 def _append_alias(conn, node_id: str, alias: str) -> None:
+    # `NOT (%s = ANY(aliases))` is Cypher's `NOT $alias IN n.aliases`: an
+    # exact, case-sensitive membership test. Entity resolution matches
+    # aliases case-insensitively; this one does not, and must not, because
+    # two spellings of a name are both worth recording.
     conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node) WHERE id(n) = $nid AND NOT $alias IN n.aliases
-            SET n.aliases = n.aliases + [$alias]
-        $$, %s) AS (r agtype)""",
-        (json.dumps({"nid": int(node_id), "alias": alias}),),
+        """UPDATE public.graph_node
+              SET aliases = aliases || %s::text[]
+            WHERE node_id = %s::bigint
+              AND NOT (%s = ANY(aliases))""",
+        ([alias], node_id, alias),
     )
 
 
@@ -303,22 +309,19 @@ def _find_active_edge(
     is the index this query wanted all along.
     """
     row = conn.execute(
-        f"""SELECT id::text,
-                   properties ->> '"fact"'::agtype,
-                   properties ->> '"confidence"'::agtype,
-                   properties ->> '"causal_hint"'::agtype
-            FROM {GRAPH}."FACT"
-            WHERE (properties ->> '"group_id"'::agtype) = %s
-              AND start_id = %s::text::graphid
-              AND end_id = %s::text::graphid
-              AND (properties ->> '"relation_type"'::agtype) = %s
-              AND (properties ->> '"t_invalid"'::agtype) IS NULL
+        """SELECT edge_id::text, fact, confidence, causal_hint
+             FROM public.graph_edge
+            WHERE group_id = %s
+              AND start_id = %s::bigint
+              AND end_id = %s::bigint
+              AND relation_type = %s
+              AND t_invalid IS NULL
             LIMIT 1""",
         (group_id, str(source_id), str(target_id), relation_type),
     ).fetchone()
     if row is None:
         return None
-    return str(row[0]), row[1], row[2], row[3]
+    return row[0], row[1], row[2], row[3]
 
 
 def _restates(existing: tuple[str, str, str, str | None], fact: dict) -> bool:
@@ -355,11 +358,8 @@ def _restates(existing: tuple[str, str, str, str | None], fact: dict) -> bool:
 
 def _invalidate_edge(conn, edge_id: str, t_invalid: int) -> None:
     conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->() WHERE id(e) = $eid
-            SET e.t_invalid = $t_invalid
-        $$, %s) AS (r agtype)""",
-        (json.dumps({"eid": int(edge_id), "t_invalid": t_invalid}),),
+        "UPDATE public.graph_edge SET t_invalid = %s WHERE edge_id = %s::bigint",
+        (t_invalid, edge_id),
     )
 
 
@@ -443,58 +443,82 @@ def _create_edge(
     # earns its place. Matching on id alone let one account attach an edge to
     # another account's entity, demonstrated against a real database before
     # this landed.
+    # INSERT ... SELECT rather than VALUES, because the endpoint check above
+    # is the join: no row comes back unless both nodes exist AND both are in
+    # this group. Cypher expressed the same thing as a MATCH that simply
+    # matched nothing.
+    #
+    # `causal_hint` is written as a real NULL. AGE dropped a null-valued
+    # property at CREATE, so an untyped fact carried no key at all; that was
+    # the intended representation of "associative" and every v1a-era fact
+    # looks like it. A nullable column says the same thing with one shape
+    # instead of two, and every reader already treats them alike.
     row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a), (b)
-            WHERE id(a) = $sid AND id(b) = $tid
-              AND a.group_id = $gid AND b.group_id = $gid
-            CREATE (a)-[e:FACT {{
-                relation_type: $rel, fact: $fact, confidence: $confidence,
-                causal_hint: $causal_hint,
-                t_valid: $t_valid, t_invalid: null, group_id: $gid,
-                project: $project, agent_id: $agent_id,
-                provenance: {{session_id: $session_id, source_episode_id: $episode_id}}
-            }}]->(b)
-            RETURN id(e)
-        $$, %s) AS (edge_id agtype)""",
-        (
-            json.dumps(
-                {
-                    "sid": int(source_id),
-                    "tid": int(target_id),
-                    "rel": fact["relation_type"],
-                    "fact": fact["fact"],
-                    "confidence": fact["confidence"],
-                    # AGE drops a null property at CREATE rather than storing
-                    # it, so an untyped fact carries no causal_hint key at all.
-                    # That is the intended representation of "associative" and
-                    # what every v1a-era fact already looks like; the read path
-                    # treats a missing key and a null the same.
-                    "causal_hint": fact.get("causal_hint"),
-                    "t_valid": t_valid,
-                    "gid": group_id,
-                    "session_id": session_id,
-                    "episode_id": episode_id,
-                    "project": project,
-                    "agent_id": agent_id,
-                }
-            ),
-        ),
+        """INSERT INTO public.graph_edge (
+               edge_id, group_id, start_id, end_id, relation_type, fact,
+               confidence, causal_hint, t_valid, t_invalid, project,
+               agent_id, provenance)
+           SELECT nextval('public.graph_edge_id_seq'), %(gid)s::text,
+                  a.node_id, b.node_id, %(rel)s::text, %(fact)s::text,
+                  %(confidence)s::text, %(causal_hint)s::text,
+                  %(t_valid)s::bigint, NULL, %(project)s::text,
+                  %(agent_id)s::text,
+                  jsonb_build_object('session_id', %(session_id)s::text,
+                                     'source_episode_id', %(episode_id)s::text)
+             FROM public.graph_node a, public.graph_node b
+            WHERE a.node_id = %(sid)s::bigint
+              AND b.node_id = %(tid)s::bigint
+              AND a.group_id = %(gid)s
+              AND b.group_id = %(gid)s
+        RETURNING edge_id::text""",
+        {
+            "sid": str(source_id),
+            "tid": str(target_id),
+            "rel": fact["relation_type"],
+            "fact": fact["fact"],
+            "confidence": fact["confidence"],
+            "causal_hint": fact.get("causal_hint"),
+            "t_valid": t_valid,
+            "gid": group_id,
+            "session_id": session_id,
+            "episode_id": episode_id,
+            "project": project,
+            "agent_id": agent_id,
+        },
     ).fetchone()
-    edge_id = str(row[0])
+    if row is None:
+        # Through Cypher this was a MATCH that found nothing, and the next
+        # line raised TypeError on a None row - a crash that named neither
+        # the scope nor the ids. Both endpoints are checked here for the
+        # reason the comment above gives, so say which check failed.
+        raise ValidationError(
+            f"cannot attach a fact to nodes {source_id} and {target_id}: "
+            f"one of them does not exist or does not belong to {group_id}"
+        )
+    edge_id = row[0]
     embedding = embedder.embed(
         embedding_text(fact.get("source", ""), fact.get("target", ""), fact["fact"])
     )
     conn.execute(
-        "INSERT INTO public.fact_embedding (edge_id, group_id, embedding) VALUES (%s::graphid, %s, %s)",
+        "INSERT INTO public.fact_embedding (edge_id, group_id, embedding) VALUES (%s::bigint, %s, %s)",
         (edge_id, group_id, embedding),
     )
-    # Chain this fact's claims into the scope's attestation, so that nothing
-    # can change its text, its endpoints or its author later without that
-    # being visible. Here rather than at the end of write_episode because the
-    # digest covers what was actually stored, read back from the graph, and
-    # this is the only place that knows the fact is in it.
-    attestation.attest(conn, group_id, edge_id)
+    # Not attested here. `attestation.claims_of` reads the fact back out of
+    # `public.graph_edge` and `public.graph_node`, and those rows do not exist
+    # until the mirror is reconciled at the end of the transaction. Attesting
+    # per fact would mean reconciling per fact, and a per-fact reconcile
+    # cannot be correct: a supersession is by definition a second edge with
+    # the same (start, end, relation) tuple as the one it replaces -
+    # `_find_active_edge` looks the original up by exactly that tuple - and
+    # the replacement is created BEFORE the original is retired. Landing the
+    # replacement alone hits `graph_edge_active_uniq`, measured:
+    #
+    #     UniqueViolation: duplicate key value violates unique constraint
+    #     "graph_edge_active_uniq"
+    #
+    # AGE carries no such index, so that failure does not exist on that side.
+    # `write_episode` attests the whole episode after the batch reconcile, in
+    # creation order, which is the same chain order attesting inline produced.
     return edge_id
 
 
@@ -650,15 +674,12 @@ def write_episode(
             conn.execute(
                 "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"episode|{group_id}",)
             )
-            # And optionally a graph wide one, for the case the per scope lock
-            # cannot cover: AGE's label catalogue is per GRAPH, so two writers
-            # in two scopes take different keys above and still meet inside
-            # AGE. Off unless an operator asks, because it costs 2.6x write
-            # throughput and the fault did not reproduce in 30,000 concurrent
-            # cross scope episodes here - see infra/graphlock.py for the
-            # measurements and for why the default is what it is. The person
-            # who needs it is the one running four of something.
-            graph_gate.enter(conn)
+            # No graph-wide gate beside it any more. That existed for the one
+            # case a per-scope lock could not cover - AGE's label catalogue
+            # was per GRAPH, so two writers in two scopes took different keys
+            # here and still met inside AGE. The graph is two ordinary tables
+            # now and they meet at row level, so the per-scope lock is the
+            # whole of what is needed. See infra/graphlock.py.
             call_count = _increment_write_episode_count(conn, group_id)
             # Corpus statistics for the lexical ranker, rebuilt every few
             # hundred writes rather than per write or never. Inside this
@@ -764,6 +785,23 @@ def write_episode(
                     restated.append(existing_edge[0])
                     continue
 
+                # Retire the original BEFORE writing its replacement, which
+                # is the opposite of the order AGE needed. `graph_edge` has
+                # `graph_edge_active_uniq`: UNIQUE (group_id, start_id,
+                # end_id, relation_type) WHERE t_invalid IS NULL. A
+                # supersession is by definition a second edge with that exact
+                # tuple - `_find_active_edge` found the original by it - so
+                # creating the replacement first puts two live edges of one
+                # kind between one pair and the index refuses it. AGE carried
+                # no such index, so this order was free to be wrong there.
+                #
+                # `existing_edge` already holds everything the audit entry
+                # needs, so nothing is read after the retirement.
+                old_edge_id = old_fact_text = None
+                if existing_edge is not None:
+                    old_edge_id, old_fact_text = existing_edge[0], existing_edge[1]
+                    _invalidate_edge(conn, old_edge_id, now)
+
                 new_edge_id = _create_edge(
                     conn, group_id, source_id, target_id, fact, session_id, episode_id, now,
                     embedder, project, agent_id,
@@ -771,8 +809,6 @@ def write_episode(
                 edges_created.append(new_edge_id)
 
                 if existing_edge is not None:
-                    old_edge_id, old_fact_text = existing_edge[0], existing_edge[1]
-                    _invalidate_edge(conn, old_edge_id, now)
                     superseded.append({
                         "fact_id": old_edge_id,
                         "replaced": old_fact_text,
@@ -797,6 +833,24 @@ def write_episode(
                         affected_edge_ids=[new_edge_id],
                         summary=f"created: {fact['fact']}",
                     )
+
+            # The graph moved, so the CSR any reader holds is stale. One
+            # call per episode rather than one per fact: a bump between two
+            # facts of the same episode would invalidate a reader's segment
+            # over a graph that is still being written.
+            graph_epoch.bump_epoch(conn, group_id)
+
+            # Chain every fact this episode wrote into the scope's
+            # attestation, so nothing can change its text, its endpoints or
+            # its author later without that being visible. In creation order,
+            # because the digests form a chain and the order is part of it.
+            #
+            # After the writes above and not inside them: the digest covers
+            # what was actually stored, read back from the tables every
+            # reader serves from. `_create_edge` says why it cannot be done
+            # per fact.
+            for new_edge_id in edges_created:
+                attestation.attest(conn, group_id, new_edge_id)
 
             if call_count == ONBOARDING_NUDGE_AT_COUNT:
                 digest_result = query_memory(conn, group_id, None, 5, embedder, digest=True)
@@ -864,4 +918,13 @@ def write_episode(
             related = []
         if related:
             result["related_entities"] = related
+
+    # Keep this scope's Echo Index segment current, if there is one and the
+    # index is switched on. After the commit, never inside it: a segment is a
+    # file and a file does not roll back, so an aborted transaction would
+    # leave one describing facts the database no longer has. Every failure is
+    # swallowed - a stale segment still answers correctly through the delta,
+    # and losing a durable write to an index rebuild would be the far worse
+    # trade. See index/maintain.py for why the trigger is drift and not age.
+    index_maintain.rebuild_if_due_quietly(conn, group_id)
     return result

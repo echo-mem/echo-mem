@@ -14,7 +14,6 @@ import math
 
 import pytest
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 from echo_memory.retrieval import routing
@@ -189,8 +188,7 @@ def test_live_facts_only(migrated_db):
             None, _HashEmbedder(), agent_id="claude-code", assume_new=True,
         )
         versions = conn.execute(
-            f"""SELECT count(*) FROM {GRAPH}."FACT" e
-                 WHERE (e.properties ->> '"group_id"'::agtype) = %s""",
+            """SELECT count(*) FROM public.graph_edge WHERE group_id = %s""",
             (DEV,),
         ).fetchone()[0]
         scores = routing.score_scopes(conn, [DEV], QUERY)

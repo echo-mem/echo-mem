@@ -2,9 +2,9 @@
 read can reach until somebody says so.
 
 Two deployments against one test database, which is the honest way to test
-this: the thing that makes cross-deployment import hard is that an AGE
-`graphid` is unique per DATABASE rather than globally, so two stores WILL issue
-the same id for unrelated facts. A test using two databases would never
+this: the thing that makes cross-deployment import hard is that an edge id
+comes from a sequence in ONE database rather than from anything global, so two
+stores WILL issue the same id for unrelated facts. A test using two databases would never
 collide and would pass while the collision shipped. Here both exporters
 genuinely produce origin id 1, and the test asserts the importer keeps them
 apart.
@@ -18,13 +18,11 @@ worse than not having it.
 from __future__ import annotations
 
 import hashlib
-import json
 
 import pytest
 
 from echo_memory.exchange import bundle as bundle_format
 from echo_memory.exchange import importer, redact, sign
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 
@@ -130,16 +128,14 @@ def _import(conn, manifest, facts, *, account=ACCOUNT_US, memory="shared",
 
 def _facts_in(conn, group_id: str) -> list[str]:
     rows = conn.execute(
-        f"""SELECT (properties ->> '"fact"'::agtype)
-              FROM {GRAPH}."FACT"
-             WHERE (properties ->> '"group_id"'::agtype) = %s""",
+        """SELECT fact FROM public.graph_edge WHERE group_id = %s""",
         (group_id,),
     ).fetchall()
     return [r[0] for r in rows]
 
 
 def _total_facts(conn) -> int:
-    return conn.execute(f'SELECT count(*) FROM {GRAPH}."FACT"').fetchone()[0]
+    return conn.execute("SELECT count(*) FROM public.graph_edge").fetchone()[0]
 
 
 CLAIMS = [
@@ -186,7 +182,7 @@ def test_an_imported_bundle_lands_in_quarantine_and_not_in_our_shared_scope(migr
 def test_imported_facts_are_inferred_and_carry_their_origin(migrated_db):
     """`confidence` says how the writer came by a claim, and this store did not
     extract an imported one - it accepted somebody's assertion. The origin is
-    qualified by the exporter's deployment id, because a graphid alone is
+    qualified by the exporter's deployment id, because an edge id alone is
     ambiguous across deployments."""
     with connect(migrated_db) as conn:
         origin_ids = _seed(conn, SOURCE_SCOPE, CLAIMS)
@@ -197,23 +193,21 @@ def test_imported_facts_are_inferred_and_carry_their_origin(migrated_db):
         result = _import(conn, manifest, facts)
 
         rows = conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH ()-[e:FACT]->()
-                WHERE e.group_id = $gid
-                RETURN e.confidence, e.provenance, e.agent_id
-            $$, %s) AS (confidence agtype, provenance agtype, agent_id agtype)""",
-            (json.dumps({"gid": result["group_id"]}),),
+            """SELECT confidence, provenance, agent_id
+                 FROM public.graph_edge
+                WHERE group_id = %s""",
+            (result["group_id"],),
         ).fetchall()
 
         assert len(rows) == 3
         for confidence, provenance, agent_id in rows:
-            assert confidence == '"inferred"', confidence
+            assert confidence == "inferred", confidence
             assert str(provenance).count("origin") >= 1
             assert DEPLOY_A in str(provenance)
             # Not an agent in this deployment. Nothing here asserted the claim.
-            assert str(agent_id) == f'"import:{DEPLOY_A}"'
+            assert agent_id == f"import:{DEPLOY_A}"
 
-        origins = {json.loads(str(p))["origin"] for _c, p, _a in rows}
+        origins = {p["origin"] for _c, p, _a in rows}
         assert origins == {f"{DEPLOY_A}:{eid}" for eid in origin_ids}
 
 
@@ -228,13 +222,12 @@ def test_the_origins_t_valid_is_kept_without_rewriting_the_local_one(migrated_db
         result = _import(conn, manifest, facts)
 
         row = conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH ()-[e:FACT]->() WHERE e.group_id = $gid
-                RETURN e.provenance, e.t_valid
-            $$, %s) AS (provenance agtype, t_valid agtype)""",
-            (json.dumps({"gid": result["group_id"]}),),
+            """SELECT provenance, t_valid
+                 FROM public.graph_edge
+                WHERE group_id = %s""",
+            (result["group_id"],),
         ).fetchone()
-        provenance = json.loads(str(row[0]))
+        provenance = row[0]
         assert provenance["origin_t_valid"] == facts[0]["t_valid"]
         assert "session_id" in provenance, (
             "the provenance merge dropped the key the attestation covers"
@@ -298,11 +291,12 @@ def test_a_superseded_version_of_a_claim_is_not_exported(migrated_db):
 
 
 def test_colliding_origin_ids_from_two_deployments_do_not_collide_locally(migrated_db):
-    """The reason an imported fact gets a NEW local graphid.
+    """The reason an imported fact gets a NEW local edge id.
 
-    A graphid is unique per database, so two deployments issue the same id for
-    unrelated facts. Both bundles here genuinely carry the same origin id; the
-    import must keep them apart, and `provenance.origin` is what does it.
+    An edge id comes from this database's sequence, so two deployments issue
+    the same id for unrelated facts. Both bundles here genuinely carry the same
+    origin id; the import must keep them apart, and `provenance.origin` is what
+    does it.
     """
     second_scope = "acct:acct-partner-b:memory:shared"
     with connect(migrated_db) as conn:
@@ -347,15 +341,14 @@ def test_colliding_origin_ids_from_two_deployments_do_not_collide_locally(migrat
         origins = {}
         for result in (first_result, second_result):
             row = conn.execute(
-                f"""SELECT * FROM cypher('{GRAPH}', $$
-                    MATCH ()-[e:FACT]->() WHERE e.group_id = $gid
-                    RETURN id(e), e.provenance
-                $$, %s) AS (edge_id agtype, provenance agtype)""",
-                (json.dumps({"gid": result["group_id"]}),),
+                """SELECT edge_id, provenance
+                     FROM public.graph_edge
+                    WHERE group_id = %s""",
+                (result["group_id"],),
             ).fetchone()
-            origins[str(row[0])] = json.loads(str(row[1]))["origin"]
+            origins[str(row[0])] = row[1]["origin"]
 
-        assert len(origins) == 2, "two imported facts share one local graphid"
+        assert len(origins) == 2, "two imported facts share one local edge id"
         assert set(origins.values()) == {f"{DEPLOY_A}:1", f"{DEPLOY_B}:1"}, (
             "the deployment qualifier did not keep two identical origin ids apart"
         )

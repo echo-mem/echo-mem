@@ -59,7 +59,6 @@ VARS = (
     "ECHO_MEMORY_RERANK",
     "ECHO_MEMORY_TRUST_RETRIEVAL",
     "ECHO_MEMORY_LESSONS",
-    "ECHO_MEMORY_MAX_GRAPH_WRITERS",
     "ECHO_MEMORY_OTEL",
 )
 
@@ -82,19 +81,6 @@ def test_the_retrieval_switch_defaults_to_what_the_eval_decided(name):
         f"print(json.dumps(bool(getattr(m, {name!r}))))"
     )
     assert _in_a_clean_process(probe) is expected
-
-
-def test_the_graph_write_gate_is_off_with_nothing_exported():
-    """Read per call rather than at import, so this is a function result and
-    not a constant. UNLIMITED is 0 and means the gate does nothing; see the
-    note on it for why that default was reversed, and what it costs when on.
-    """
-    probe = (
-        "import json; "
-        "from echo_memory.infra import graphlock; "
-        "print(json.dumps(graphlock.max_graph_writers() == graphlock.UNLIMITED))"
-    )
-    assert _in_a_clean_process(probe) is True
 
 
 def test_the_otel_bridge_is_on_with_nothing_exported():
@@ -122,6 +108,15 @@ def test_the_readme_names_the_three_it_tells_customers_about():
     text = Path(__file__).resolve().parents[2].joinpath("README.md").read_text(
         encoding="utf-8"
     )
-    for var in ("ECHO_MEMORY_TRUST_RETRIEVAL", "ECHO_MEMORY_LESSONS",
-                "ECHO_MEMORY_MAX_GRAPH_WRITERS"):
+    # ECHO_MEMORY_MAX_GRAPH_WRITERS is deliberately absent. It gated AGE's
+    # per-graph write path, the gate went with the extension, and this
+    # assertion was then REQUIRING the README to advertise a knob that does
+    # nothing - a guard holding a false claim in place, which is the shape
+    # that let this README sell BSL terms for eight days after the Apache
+    # relicence.
+    for var in ("ECHO_MEMORY_TRUST_RETRIEVAL", "ECHO_MEMORY_LESSONS"):
         assert var in text, f"the README stopped naming {var}"
+    assert "ECHO_MEMORY_MAX_GRAPH_WRITERS" not in text, (
+        "the README names a flag that no longer exists; the gate it controlled "
+        "was removed with Apache AGE"
+    )

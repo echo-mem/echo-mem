@@ -16,11 +16,19 @@ retired node away from resolving onto an embedding table's lesson.
 Deleting the edges was the visible half of the cleanup and doing it by hand is
 why the other half was missed. This is the other half, as a command, so the
 next person does not have to know that aliases exist to finish the job.
+
+Everything here reads and writes `public.graph_node` and `public.graph_edge`.
+It was the last of the engine to move, because every statement is part of a
+read-modify-write - it reads ids or values out of the graph and writes them
+back in the same transaction - and while AGE was still the system of record a
+read from the mirror feeding a write to AGE would have acted on whatever the
+mirror last saw. There is one copy now, so the rule that kept this here has
+nothing left to arbitrate. The rule itself is worth keeping: a
+read-modify-write reads the half it writes.
 """
 
-import json
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
+from echo_memory.graph import epoch as graph_epoch
 
 
 class UnmergeError(Exception):
@@ -35,18 +43,11 @@ def foreign_aliases(conn, group_id: str) -> list[dict]:
     proof - a genuine duplicate pair can look the same on the way to being
     merged properly - which is why this lists and does not act.
     """
-    rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node {{group_id: $gid}})
-            RETURN id(n), n.name, n.aliases
-        $$, %s) AS (node_id agtype, name agtype, aliases agtype)""",
-        (json.dumps({"gid": group_id}),),
+    nodes = conn.execute(
+        """SELECT node_id::text, name, aliases
+             FROM public.graph_node WHERE group_id = %s""",
+        (group_id,),
     ).fetchall()
-
-    nodes = []
-    for node_id, name, aliases in rows:
-        parsed = json.loads(str(aliases)) if aliases is not None else []
-        nodes.append((str(node_id), str(name).strip('"'), [str(a) for a in parsed or []]))
 
     names = {name.lower(): node_id for node_id, name, _ in nodes}
     found = []
@@ -71,51 +72,64 @@ def unmerge(conn, group_id: str, session_id: str, node_id: str, alias: str) -> d
     where it is. A repair that leaves no trace is how the first half of this
     cleanup came to look complete.
     """
-    try:
-        wanted = int(node_id)
-    except (TypeError, ValueError) as e:
-        raise UnmergeError(f"{node_id!r} is not a node id") from e
+    # One transaction. `infra/db.connect` is autocommit, so without this the
+    # write below commits and the epoch bump is a separate transaction that
+    # may not happen. A reader would then hold a CSR that claims to match a
+    # store this has already changed - a wrong answer, not a slow one. The
+    # bump used to be inside `mirror.reconcile`, in the same statement
+    # sequence as the write, which is what made it safe before.
+    with conn.transaction():
+        try:
+            wanted = int(node_id)
+        except (TypeError, ValueError) as e:
+            raise UnmergeError(f"{node_id!r} is not a node id") from e
 
-    row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node) WHERE id(n) = $nid AND n.group_id = $gid
-            RETURN n.name, n.aliases
-        $$, %s) AS (name agtype, aliases agtype)""",
-        (json.dumps({"nid": wanted, "gid": group_id}),),
-    ).fetchone()
-    if row is None:
-        raise UnmergeError(f"node {node_id} is not a node in this scope")
+        # FOR UPDATE, because removing one alias is a read-modify-write on
+        # the array: this reads the list, drops one entry and writes the rest
+        # back. Two unmerges against one node would otherwise both read the
+        # same list and the second would restore the alias the first removed.
+        # It needs the transaction above to mean anything, which is the other
+        # half of why that transaction is here.
+        row = conn.execute(
+            """SELECT name, aliases FROM public.graph_node
+                WHERE node_id = %s::bigint AND group_id = %s
+                FOR UPDATE""",
+            (wanted, group_id),
+        ).fetchone()
+        if row is None:
+            raise UnmergeError(f"node {node_id} is not a node in this scope")
 
-    name = str(row[0]).strip('"')
-    aliases = [str(a) for a in (json.loads(str(row[1])) if row[1] is not None else [])]
-    remaining = [a for a in aliases if a.lower() != alias.lower()]
-    if len(remaining) == len(aliases):
-        raise UnmergeError(f"node {node_id} ({name}) has no alias {alias!r}")
-    if alias.lower() == name.lower():
-        # Removing a node's own name from its aliases would leave it unable to
-        # match itself, which is a different and worse kind of broken.
-        raise UnmergeError(f"{alias!r} is node {node_id}'s own name, not an absorbed alias")
+        name, aliases = row[0], list(row[1])
+        remaining = [a for a in aliases if a.lower() != alias.lower()]
+        if len(remaining) == len(aliases):
+            raise UnmergeError(f"node {node_id} ({name}) has no alias {alias!r}")
+        if alias.lower() == name.lower():
+            # Removing a node's own name from its aliases would leave it unable to
+            # match itself, which is a different and worse kind of broken.
+            raise UnmergeError(f"{alias!r} is node {node_id}'s own name, not an absorbed alias")
 
-    conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node) WHERE id(n) = $nid AND n.group_id = $gid
-            SET n.aliases = $aliases RETURN id(n)
-        $$, %s) AS (i agtype)""",
-        (json.dumps({"nid": wanted, "gid": group_id, "aliases": remaining}),),
-    ).fetchall()
+        conn.execute(
+            """UPDATE public.graph_node SET aliases = %s::text[]
+                WHERE node_id = %s::bigint AND group_id = %s""",
+            (remaining, wanted, group_id),
+        )
+        # A node's aliases are not in the CSR, but the epoch describes the tables
+        # rather than any one structure projected from them, and an alias change
+        # is a change to `graph_node`.
+        graph_epoch.bump_epoch(conn, group_id)
 
-    conn.execute(
-        """INSERT INTO public.audit_entry
-               (group_id, session_id, mutation_type, affected_node_id, summary,
-                resolution_detail)
-           VALUES (%s, %s, 'entity_resolved', %s::text::graphid, %s, %s)""",
-        (
-            group_id, session_id, node_id,
-            f"unmerged alias {alias!r} from {name!r}",
-            f"alias {alias!r} removed: it names a different entity in this scope",
-        ),
-    )
-    return {"node_id": node_id, "name": name, "alias": alias, "aliases_left": remaining}
+        conn.execute(
+            """INSERT INTO public.audit_entry
+                   (group_id, session_id, mutation_type, affected_node_id, summary,
+                    resolution_detail)
+               VALUES (%s, %s, 'entity_resolved', %s::bigint, %s, %s)""",
+            (
+                group_id, session_id, node_id,
+                f"unmerged alias {alias!r} from {name!r}",
+                f"alias {alias!r} removed: it names a different entity in this scope",
+            ),
+        )
+        return {"node_id": node_id, "name": name, "alias": alias, "aliases_left": remaining}
 
 
 def render_foreign_aliases(scope: str, found: list[dict]) -> str:

@@ -4,50 +4,43 @@ accepted scope items; an observability aid for watching real usage land
 after the invocation-mechanism trial began. Read-only, same connection and
 scope resolution as the rest of the CLI."""
 
-import json
 from datetime import UTC, datetime
-
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
-from echo_memory.infra.db import agtype_str as _agtype_str
 
 
 def _fetch_nodes(conn, group_id: str) -> list[dict]:
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node {{group_id: $gid}})
-            RETURN id(n), n.name, n.type
-        $$, %s) AS (id agtype, name agtype, type agtype)""",
-        (json.dumps({"gid": group_id}),),
+        """SELECT node_id::text, name, type
+             FROM public.graph_node
+            WHERE group_id = %s""",
+        (group_id,),
     ).fetchall()
     return [
-        {"id": str(node_id), "name": _agtype_str(name), "type": _agtype_str(type_)}
+        {"id": node_id, "name": name, "type": type_}
         for node_id, name, type_ in rows
     ]
 
 
 def _fetch_active_facts(conn, group_id: str) -> list[dict]:
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a)-[e:FACT {{group_id: $gid}}]->(b)
-            WHERE e.t_invalid IS NULL
-            RETURN id(a), a.name, id(b), b.name, e.relation_type, e.fact,
-                   e.confidence, e.t_valid
-            ORDER BY e.t_valid DESC
-        $$, %s) AS (source_id agtype, source_name agtype, target_id agtype,
-                     target_name agtype, relation_type agtype, fact agtype,
-                     confidence agtype, t_valid agtype)""",
-        (json.dumps({"gid": group_id}),),
+        """SELECT e.start_id::text, a.name, e.end_id::text, b.name,
+                  e.relation_type, e.fact, e.confidence, e.t_valid
+             FROM public.graph_edge e
+             JOIN public.graph_node a ON a.node_id = e.start_id
+             JOIN public.graph_node b ON b.node_id = e.end_id
+            WHERE e.group_id = %s AND e.t_invalid IS NULL
+            ORDER BY e.t_valid DESC, e.edge_id DESC""",
+        (group_id,),
     ).fetchall()
     return [
         {
-            "source_id": str(source_id),
-            "source_name": _agtype_str(source_name),
-            "target_id": str(target_id),
-            "target_name": _agtype_str(target_name),
-            "relation_type": _agtype_str(relation_type),
-            "fact": _agtype_str(fact),
-            "confidence": _agtype_str(confidence),
-            "t_valid": int(str(t_valid)),
+            "source_id": source_id,
+            "source_name": source_name,
+            "target_id": target_id,
+            "target_name": target_name,
+            "relation_type": relation_type,
+            "fact": fact,
+            "confidence": confidence,
+            "t_valid": t_valid,
         }
         for source_id, source_name, target_id, target_name, relation_type, fact,
         confidence, t_valid in rows

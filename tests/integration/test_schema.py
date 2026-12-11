@@ -29,40 +29,42 @@ def test_plain_tables_land_in_public_schema(migrated_db):
     }
 
 
-def test_graph_labels_created(migrated_db):
-    conn = connect(migrated_db)
-    rows = conn.execute(
-        "SELECT name, kind FROM ag_label WHERE graph = "
-        "(SELECT graphid FROM ag_graph WHERE name = %s) AND name IN ('Node', 'FACT')",
-        (GRAPH_NAME,),
-    ).fetchall()
-    assert dict(rows) == {"Node": "v", "FACT": "e"}
 
 
 def test_node_edge_audit_embedding_round_trip(migrated_db):
+    """An id minted for an edge is usable as a key from the plain tables.
+
+    The ids come from `public.graph_edge_id_seq` rather than from AGE now, and
+    the columns that point at them are bigint, so this writes a fact the way
+    the writers do and then reaches it from `audit_entry` and
+    `fact_embedding`."""
     conn = connect(migrated_db)
 
     conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH_NAME}', $$
-            CREATE (a:Node {{name: 'Postgres', type: 'tool',
-                              group_id: 'g1', aliases: []}})
-            CREATE (b:Node {{name: 'AGE decision', type: 'decision',
-                              group_id: 'g1', aliases: []}})
-            CREATE (b)-[e:FACT {{relation_type: 'uses', fact: 'uses Postgres',
-                                  confidence: 'extracted', t_valid: 1755600000,
-                                  t_invalid: null, group_id: 'g1'}}]->(a)
-            RETURN e
-        $$) AS (e agtype)"""
+        """INSERT INTO public.graph_node (node_id, group_id, name, type, aliases)
+           VALUES (nextval('public.graph_node_id_seq'), 'g1', 'Postgres', 'tool', '{}'),
+                  (nextval('public.graph_node_id_seq'), 'g1', 'AGE decision',
+                   'decision', '{}')"""
+    )
+    conn.execute(
+        """INSERT INTO public.graph_edge
+               (edge_id, group_id, start_id, end_id, relation_type, fact,
+                confidence, t_valid, t_invalid)
+           SELECT nextval('public.graph_edge_id_seq'), 'g1', b.node_id, a.node_id,
+                  'uses', 'uses Postgres', 'extracted', 1755600000, NULL
+             FROM public.graph_node a, public.graph_node b
+            WHERE a.group_id = 'g1' AND a.name = 'Postgres'
+              AND b.group_id = 'g1' AND b.name = 'AGE decision'"""
     )
     (edge_row,) = conn.execute(
-        f"SELECT id FROM {GRAPH_NAME}.\"FACT\" WHERE properties ->> '\"fact\"'::agtype = 'uses Postgres'"
+        "SELECT edge_id FROM public.graph_edge WHERE fact = 'uses Postgres'"
     ).fetchall()
     edge_id = edge_row[0]
 
     conn.execute(
         "INSERT INTO public.audit_entry "
         "(mutation_type, affected_edge_ids, session_id, summary, group_id) "
-        "VALUES ('created', ARRAY[%s]::graphid[], 'sess-1', 'created a fact', 'g1')",
+        "VALUES ('created', ARRAY[%s]::bigint[], 'sess-1', 'created a fact', 'g1')",
         (edge_id,),
     )
     conn.execute(
@@ -113,7 +115,14 @@ def test_migration_0007_runs_standalone_on_a_connection_without_age(migrated_db)
         conn.commit()
 
     # The failing path: a standalone 0007 on its own connection.
-    subprocess.run([*alembic, "upgrade", "head"], cwd=REPO_ROOT, env=env, check=True)
+    #
+    # To 0007 and not to head. Head is 0046, which drops Apache AGE and
+    # refuses to run while a label table still holds rows - and the rows this
+    # fixture just seeded are exactly that. Stopping at 0007 is also the more
+    # precise statement of what is under test: from 0006, `upgrade 0007` runs
+    # one migration on one fresh connection, which is the trial machine's
+    # situation rather than an approximation of it.
+    subprocess.run([*alembic, "upgrade", "0007"], cwd=REPO_ROOT, env=env, check=True)
 
     with connect(DATABASE_URL) as conn:
         conn.execute("LOAD 'age'")

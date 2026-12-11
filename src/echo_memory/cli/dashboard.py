@@ -18,85 +18,68 @@ most of the answer to "why does memory say this now", and dropping the
 invalidated versions would leave the inspector able to show only the end
 state - the same failure `echo-memory why` exists to fix."""
 
-import json
 from pathlib import Path
 
 from echo_memory.cli.dashboard_html import render_dashboard
 from echo_memory.graph import communities
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.trial import check
 
 
-def _s(value):
-    """agtype scalars arrive quoted; null stays None."""
-    if value is None:
-        return None
-    text = str(value)
-    return None if text == "null" else text.strip('"')
-
-
 def _fetch_nodes(conn, group_id: str) -> list[dict]:
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node {{group_id: $gid}})
-            RETURN id(n), n.name, n.type, n.aliases
-        $$, %s) AS (id agtype, name agtype, type agtype, aliases agtype)""",
-        (json.dumps({"gid": group_id}),),
+        """SELECT node_id::text, name, type, aliases
+             FROM public.graph_node
+            WHERE group_id = %s""",
+        (group_id,),
     ).fetchall()
-    out = []
-    for node_id, name, type_, aliases in rows:
-        parsed = []
-        if aliases is not None and str(aliases) != "null":
-            try:
-                parsed = [a for a in json.loads(str(aliases)) if a]
-            except (ValueError, TypeError):
-                parsed = []
-        out.append(
-            {"id": str(node_id), "name": _s(name), "type": _s(type_) or "unknown",
-             "aliases": parsed}
-        )
-    return out
+    # `aliases` is text[] and arrives as a list, so the json.loads and its
+    # try/except are gone. The empty-string filter stays: it guarded against
+    # a blank alias reaching the display, and the column does not forbid one.
+    return [
+        {"id": node_id, "name": name, "type": type_ or "unknown",
+         "aliases": [a for a in aliases if a]}
+        for node_id, name, type_, aliases in rows
+    ]
 
 
 def _fetch_facts(conn, group_id: str) -> list[dict]:
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a)-[e:FACT {{group_id: $gid}}]->(b)
-            RETURN id(e), id(a), a.name, id(b), b.name,
-                   e.relation_type, e.fact, e.confidence, e.t_valid, e.t_invalid,
-                   e.project, e.agent_id,
-                   e.provenance.session_id, e.provenance.source_episode_id
-            ORDER BY e.t_valid DESC
-        $$, %s) AS (edge_id agtype, source_id agtype, source_name agtype,
-                     target_id agtype, target_name agtype, relation_type agtype,
-                     fact agtype, confidence agtype, t_valid agtype, t_invalid agtype,
-                     project agtype, agent_id agtype, session_id agtype,
-                     episode_id agtype)""",
-        (json.dumps({"gid": group_id}),),
+        """SELECT e.edge_id::text, e.start_id::text, a.name,
+                  e.end_id::text, b.name,
+                  e.relation_type, e.fact, e.confidence, e.t_valid, e.t_invalid,
+                  e.project, e.agent_id,
+                  e.provenance ->> 'session_id',
+                  e.provenance ->> 'source_episode_id'
+             FROM public.graph_edge e
+             JOIN public.graph_node a ON a.node_id = e.start_id
+             JOIN public.graph_node b ON b.node_id = e.end_id
+            WHERE e.group_id = %s
+            ORDER BY e.t_valid DESC, e.edge_id DESC""",
+        (group_id,),
     ).fetchall()
-    facts = []
-    for r in rows:
-        t_invalid = _s(r[9])
-        facts.append(
-            {
-                "id": str(r[0]),
-                "source_id": str(r[1]),
-                "source_name": _s(r[2]),
-                "target_id": str(r[3]),
-                "target_name": _s(r[4]),
-                "relation_type": _s(r[5]),
-                "fact": _s(r[6]),
-                "confidence": _s(r[7]),
-                "t_valid": int(_s(r[8])),
-                "t_invalid": int(t_invalid) if t_invalid else None,
-                "project": _s(r[10]) or "unknown",
-                "agent_id": _s(r[11]) or "unknown",
-                "session_id": _s(r[12]),
-                "episode_id": _s(r[13]),
-            }
-        )
-    return facts
+    # No `_s`. Every column above is text or bigint, so psycopg hands back a
+    # str, an int or None directly; t_valid and t_invalid no longer go
+    # through int(str(...)) because they are bigint.
+    return [
+        {
+            "id": r[0],
+            "source_id": r[1],
+            "source_name": r[2],
+            "target_id": r[3],
+            "target_name": r[4],
+            "relation_type": r[5],
+            "fact": r[6],
+            "confidence": r[7],
+            "t_valid": r[8],
+            "t_invalid": r[9],
+            "project": r[10] or "unknown",
+            "agent_id": r[11] or "unknown",
+            "session_id": r[12],
+            "episode_id": r[13],
+        }
+        for r in rows
+    ]
 
 
 def _fetch_audit(conn, group_id: str) -> tuple[dict, dict]:

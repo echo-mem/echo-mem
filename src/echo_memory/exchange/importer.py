@@ -54,7 +54,7 @@ from datetime import UTC, datetime
 
 from echo_memory.exchange import bundle as bundle_format
 from echo_memory.exchange import sign as signing
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
+from echo_memory.graph import epoch as graph_epoch
 from echo_memory.infra.logging import get_logger
 from echo_memory.ingestion.write_episode import (
     MAX_STRING_LEN,
@@ -275,7 +275,7 @@ def listing(conn, *, state: str | None = None, limit: int = 100) -> list[dict]:
                   created_at, promoted_at, revoked_at, detail
              FROM public.bundle_registry
             WHERE (%s::text IS NULL OR state = %s)
-            ORDER BY created_at DESC LIMIT %s""",
+            ORDER BY created_at DESC, bundle_id DESC LIMIT %s""",
         (state, state, limit),
     ).fetchall()
     keys = (
@@ -430,26 +430,19 @@ def _set_origin(conn, edge_id: str, origin: str, origin_t_valid) -> None:
     origin's time. Keeping the origin's value in provenance means a reader can
     still ask when the exporter believed it, and nothing is lost.
     """
-    row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->() WHERE id(e) = $eid RETURN e.provenance
-        $$, %s) AS (provenance agtype)""",
-        (json.dumps({"eid": int(edge_id)}),),
-    ).fetchone()
-    existing = json.loads(str(row[0])) if row and str(row[0]) != "null" else {}
-    if not isinstance(existing, dict):
-        existing = {}
-    existing["origin"] = origin
+    # One statement, no read-modify-write. `jsonb ||` merges right over left
+    # in the database, so the keys being added cannot race or clobber a key
+    # written between a read and a write - which is what the Cypher pair this
+    # replaces could do, and why it had to read the half it wrote.
+    added = {"origin": origin}
     if origin_t_valid is not None:
-        existing["origin_t_valid"] = origin_t_valid
+        added["origin_t_valid"] = origin_t_valid
     conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->() WHERE id(e) = $eid
-            SET e.provenance = $provenance
-            RETURN id(e)
-        $$, %s) AS (edge_id agtype)""",
-        (json.dumps({"eid": int(edge_id), "provenance": existing}),),
-    ).fetchone()
+        """UPDATE public.graph_edge
+              SET provenance = provenance || %s::jsonb
+            WHERE edge_id = %s::bigint""",
+        (json.dumps(added), edge_id),
+    )
 
 
 def import_bundle(
@@ -640,6 +633,17 @@ def import_bundle(
                 fact.get("t_valid"),
             )
             written.append(edge_id)
+
+        # `write_episode` already bumped the epoch for each of these;
+        # `_set_origin` then changed `provenance` on every one of them, which
+        # is another change to the table and so another bump.
+        #
+        # INSIDE the transaction, with the writes it describes. Outside it,
+        # the provenance changes commit and the bump is a second transaction
+        # that may not happen, leaving a reader's CSR claiming to match a
+        # store whose facts have been re-attributed to another deployment.
+        if written:
+            graph_epoch.bump_epoch(conn, group_id)
 
     summary = {
         "bundle_id": manifest.bundle_id,

@@ -23,7 +23,6 @@ import os
 from pathlib import Path
 
 from echo_memory.cli import analyse
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.ingestion import capture
 from echo_memory.trial import observations
 
@@ -35,22 +34,16 @@ FACT_PREVIEW_CHARS = 160
 
 def _facts_for_project(conn, group_id: str, project: str) -> list[dict]:
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a)-[e:FACT {{group_id: $gid, project: $project}}]->(b)
-            WHERE e.t_invalid IS NULL
-            RETURN a.name, b.name, e.relation_type, e.fact, e.t_valid
-            ORDER BY e.t_valid DESC
-        $$, %s) AS (source agtype, target agtype, relation agtype,
-                     fact agtype, t_valid agtype)""",
-        (json.dumps({"gid": group_id, "project": project}),),
+        """SELECT a.name, b.name, e.relation_type, e.fact
+             FROM public.graph_edge e
+             JOIN public.graph_node a ON a.node_id = e.start_id
+             JOIN public.graph_node b ON b.node_id = e.end_id
+            WHERE e.group_id = %s AND e.project = %s AND e.t_invalid IS NULL
+            ORDER BY e.t_valid DESC, e.edge_id DESC""",
+        (group_id, project),
     ).fetchall()
     return [
-        {
-            "source": str(r[0]).strip('"'),
-            "target": str(r[1]).strip('"'),
-            "relation": str(r[2]).strip('"'),
-            "fact": str(r[3]).strip('"'),
-        }
+        {"source": r[0], "target": r[1], "relation": r[2], "fact": r[3]}
         for r in rows
     ]
 

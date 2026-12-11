@@ -28,7 +28,6 @@ here rather than installed.
 
 import os
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.logging import get_logger
 
 _logger = get_logger("bm25")
@@ -80,9 +79,14 @@ MIN_REBUILD_WRITES = int(os.environ.get("ECHO_MEMORY_BM25_MIN_REBUILD_WRITES", "
 # empty database did, at 62 facts: refreshed at 49, drift 0.265 against a
 # tolerance of 0.2, BM25 silently off.
 
-_FACT_TEXT = """(f.properties ->> '"fact"'::agtype)"""
-_ACTIVE = """(f.properties ->> '"t_invalid"'::agtype) IS NULL"""
-_SCOPED = """(f.properties ->> '"group_id"'::agtype) = %s"""
+# Plain columns on the relational graph. The text one matters beyond
+# tidiness: migration 0039 created `graph_edge_fact_fts_idx`, a GIN index
+# over `to_tsvector('english', fact)`, so these statements now have an index
+# behind them. The same expression over an agtype property map had none and
+# could not have one, because the extraction is not immutable.
+_FACT_TEXT = "f.fact"
+_ACTIVE = "f.t_invalid IS NULL"
+_SCOPED = "f.group_id = %s"
 
 
 def refresh(conn, group_id: str) -> dict:
@@ -101,7 +105,7 @@ def refresh(conn, group_id: str) -> dict:
         f"""
         INSERT INTO public.lexical_term (group_id, lexeme, doc_count)
         SELECT %s, t.lexeme, count(*)
-          FROM {GRAPH}."FACT" f,
+          FROM public.graph_edge f,
                LATERAL unnest(to_tsvector('english', {_FACT_TEXT})) AS t
          WHERE {_SCOPED} AND {_ACTIVE}
          GROUP BY t.lexeme
@@ -114,7 +118,7 @@ def refresh(conn, group_id: str) -> dict:
           FROM (
             SELECT (SELECT coalesce(sum(cardinality(t.positions)), 0)
                       FROM unnest(to_tsvector('english', {_FACT_TEXT})) AS t) AS len
-              FROM {GRAPH}."FACT" f
+              FROM public.graph_edge f
              WHERE {_SCOPED} AND {_ACTIVE}
           ) lengths
         """,
@@ -192,7 +196,7 @@ def candidates(
     # sits inside the matched CTE rather than around the result, so a scoped
     # read ranks only the facts in scope instead of ranking the whole scope and
     # discarding most of it.
-    only_sql = "" if only is None else "AND f.id::text = ANY(%s)"
+    only_sql = "" if only is None else "AND f.edge_id::text = ANY(%s)"
     # Positional, so the order has to match where each %s lands in the SQL
     # below: scope's group_id, the terms, weighted's group_id, matched's
     # group_id, then this filter (it sits INSIDE matched, after that
@@ -227,13 +231,13 @@ def candidates(
              WHERE q.lexeme IS NOT NULL
         ),
         matched AS (
-            SELECT f.id,
+            SELECT f.edge_id AS id,
                    t.lexeme,
                    cardinality(t.positions)::double precision AS tf,
                    (SELECT coalesce(sum(cardinality(t2.positions)), 0)
                       FROM unnest(to_tsvector('english', {_FACT_TEXT})) AS t2)::double precision
                      AS doc_len
-              FROM {GRAPH}."FACT" f,
+              FROM public.graph_edge f,
                    LATERAL unnest(to_tsvector('english', {_FACT_TEXT})) AS t
              WHERE {_SCOPED} AND {_ACTIVE}
                AND t.lexeme IN (SELECT lexeme FROM weighted)

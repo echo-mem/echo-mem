@@ -128,14 +128,41 @@ locus. `test_concurrent_graph_ddl` below is the harness for settling it, and is
 skipped by default because running it is destructive to every other database on
 the instance.
 
-**`graph_write_gate` would not have prevented this one**, on either reading.
-It is not on the DDL path, and advisory lock keys are scoped to a database
-anyway, so no lock taken in one database can serialise another's DDL. See
-`infra/graphlock.py`'s "What this gate CANNOT protect".
+**The graph wide write gate would not have prevented this one**, on either
+reading. It was not on the DDL path, and advisory lock keys are scoped to a
+database anyway, so no lock taken in one database can serialise another's
+DDL. That gate has since been removed along with AGE; it never covered this,
+which is part of why it was not worth keeping for a hazard that left with
+the extension.
 
 ECHO_MEMORY_CONCURRENCY_SOAK=1 raises the load from 4x40 to 8x500, which takes
 about two minutes instead of about three seconds. The default is small on
 purpose: a regression guard everybody skips because it is slow guards nothing.
+
+## What the removal of AGE from the write path changed here
+
+The graph is `public.graph_node` and `public.graph_edge` now, and nothing
+`write_episode` does reaches a Cypher statement or an AGE label table. The
+account above is therefore history: these writers can no longer poison a
+backend's label cache, because they no longer ask AGE anything.
+
+The overlap, write count and read-back assertions still measure what they
+always did - concurrent writers in different scopes of one store, now
+contending on ordinary tables and on `graph_edge_active_uniq` instead of on
+AGE.
+
+Everything that watched the label catalogue is gone with the catalogue.
+`EXPECTED_LABELS`, `_labels()` and the test that compared them were already
+vacuous once the writers moved - migration 0001 still created the four
+labels, so they still matched, but no writer here could damage them - and
+migration 0046 drops the extension, so there is nothing left to compare.
+`test_concurrent_graph_ddl_does_not_corrupt_the_label_cache` went with them:
+it was the harness for reproducing the incident, and the mechanism it probed
+no longer exists.
+
+The account above is kept deliberately. It is the only record of what this
+cost, and "we removed the extension that did this" means little without the
+"this".
 """
 
 from __future__ import annotations
@@ -143,35 +170,19 @@ from __future__ import annotations
 import hashlib
 import math
 import os
-import subprocess
-import sys
 import threading
 import time
 import traceback
-from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 import pytest
 
-from echo_memory.infra import graphlock
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
-from echo_memory.infra.graphlock import graph_write_gate
 from echo_memory.ingestion.write_episode import write_episode
 
 SOAK = os.environ.get("ECHO_MEMORY_CONCURRENCY_SOAK") == "1"
 N_WRITERS = 8 if SOAK else 4
 N_EPISODES = 500 if SOAK else 40
-
-#: The labels migration 0001 creates, and the only ones this package ever has.
-#: The corruption signature is a relation name built from garbage, so the
-#: catalogue is worth checking directly rather than inferring from "no error".
-EXPECTED_LABELS = {
-    "_ag_label_vertex": f"{GRAPH}._ag_label_vertex",
-    "_ag_label_edge": f"{GRAPH}._ag_label_edge",
-    "Node": f'{GRAPH}."Node"',
-    "FACT": f'{GRAPH}."FACT"',
-}
 
 
 class HashEmbedder:
@@ -222,25 +233,15 @@ class Run:
         self.lock = threading.Lock()
 
 
-def _run_concurrently(
-    url: str, *, gated: bool, writers: int, episodes: int,
-    limit: str = "1",
-) -> Run:
-    """Run `writers` threads, each into its own scope, optionally gated.
+def _run_concurrently(url: str, *, writers: int, episodes: int) -> Run:
+    """Run `writers` threads, each writing episodes into its own scope.
 
-    `gated=True` sets ECHO_MEMORY_MAX_GRAPH_WRITERS=1 for the duration, because
-    the gate is off unless an operator asks for it. That is the point rather
-    than an inconvenience: this test now exercises what a person who turns the
-    protection on actually gets, which is what the gate is for. Before the
-    default was reversed it exercised what everybody got by accident.
-
-    Set on the process rather than through monkeypatch because the writers are
-    threads and read the same os.environ, and restored in a finally so a gated
-    run cannot leave the gate on for whatever test follows it.
-
-    `limit` is a parameter so that the one test which wants the gate REQUESTED
-    and then disabled - an operator who set 8 and accepted the risk - can say
-    so without fighting this function for the variable.
+    There used to be a `gated` parameter here, which set
+    ECHO_MEMORY_MAX_GRAPH_WRITERS for the duration and wrapped each episode in
+    `graph_write_gate`. The gate existed because AGE's label catalogue was per
+    graph; the graph is two ordinary tables now, the gate is gone, and what is
+    left is the thing it was always wrapped around - concurrent writers in
+    different scopes of one store.
     """
     run = Run()
     barrier = threading.Barrier(writers)
@@ -259,19 +260,9 @@ def _run_concurrently(
             barrier.wait(timeout=60)
             for n in range(episodes):
                 try:
-                    if gated:
-                        # The gate's hold starts when it returns and ends at
-                        # commit, so [entered, left] sits strictly inside it.
-                        # Overlapping intervals would mean the gate let two
-                        # writers in at once.
-                        with conn.transaction(), graph_write_gate(conn):
-                            entered = time.perf_counter()
-                            result = _episode(conn, group, i, n, embedder)
-                            left = time.perf_counter()
-                    else:
-                        entered = time.perf_counter()
-                        result = _episode(conn, group, i, n, embedder)
-                        left = time.perf_counter()
+                    entered = time.perf_counter()
+                    result = _episode(conn, group, i, n, embedder)
+                    left = time.perf_counter()
                     with run.lock:
                         run.holds.append((i, entered, left))
                         if result.get("edges_created"):
@@ -285,22 +276,12 @@ def _run_concurrently(
         finally:
             conn.close()
 
-    previous = os.environ.get(graphlock.MAX_GRAPH_WRITERS_ENV)
-    if gated:
-        os.environ[graphlock.MAX_GRAPH_WRITERS_ENV] = limit
-    elif previous is not None:
-        del os.environ[graphlock.MAX_GRAPH_WRITERS_ENV]
-
     threads = [threading.Thread(target=writer, args=(i,)) for i in range(writers)]
     for t in threads:
         t.start()
     for t in threads:
         t.join(timeout=900)
 
-    if previous is None:
-        os.environ.pop(graphlock.MAX_GRAPH_WRITERS_ENV, None)
-    else:
-        os.environ[graphlock.MAX_GRAPH_WRITERS_ENV] = previous
     assert not any(t.is_alive() for t in threads), "a writer thread never finished"
     return run
 
@@ -318,24 +299,13 @@ def _overlapping(holds: list[tuple[int, float, float]]) -> list[tuple]:
     return pairs
 
 
-def _labels(conn) -> dict[str, str]:
-    return {
-        row[0]: row[1]
-        for row in conn.execute(
-            "SELECT name::text, relation::text FROM ag_catalog.ag_label"
-        ).fetchall()
-    }
-
-
 def _active_facts(conn, group: str) -> int:
     row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->()
-            WHERE e.group_id = '{group}' AND e.t_invalid IS NULL
-            RETURN count(e)
-        $$) AS (n agtype)"""
+        """SELECT count(*) FROM public.graph_edge
+            WHERE group_id = %s AND t_invalid IS NULL""",
+        (group,),
     ).fetchone()
-    return int(str(row[0]))
+    return int(row[0])
 
 
 # --- the premise --------------------------------------------------------
@@ -349,7 +319,7 @@ def test_the_premise_holds(migrated_db):
     writers, so AGE sees concurrent writers whatever our layer believes. If
     this ever fails, something else started serialising writes and the gate
     below is redundant - which would be good news and should be noticed."""
-    run = _run_concurrently(migrated_db, gated=False, writers=4, episodes=15)
+    run = _run_concurrently(migrated_db, writers=4, episodes=15)
 
     assert not run.errors, run.errors[0][1]
     assert _overlapping(run.holds), (
@@ -369,7 +339,7 @@ def test_concurrent_writers_in_different_scopes_all_succeed(migrated_db):
     catch is the failure getting WORSE - reproducible on ordinary hardware at
     ordinary load - which is exactly when somebody needs to know."""
     run = _run_concurrently(
-        migrated_db, gated=False, writers=N_WRITERS, episodes=N_EPISODES
+        migrated_db, writers=N_WRITERS, episodes=N_EPISODES
     )
 
     assert not run.errors, (
@@ -379,23 +349,6 @@ def test_concurrent_writers_in_different_scopes_all_succeed(migrated_db):
     assert run.written == N_WRITERS * N_EPISODES
 
 
-def test_the_label_catalogue_survives_concurrent_writers(migrated_db):
-    """The corruption signature is a relation name built out of garbage, so
-    check the catalogue rather than only the absence of an exception. A
-    mangled entry that no query happened to touch would leave every assertion
-    above green and the graph permanently broken."""
-    run = _run_concurrently(
-        migrated_db, gated=False, writers=N_WRITERS, episodes=min(N_EPISODES, 60)
-    )
-    assert not run.errors, run.errors[0][1]
-
-    conn = connect(migrated_db)
-    try:
-        assert _labels(conn) == EXPECTED_LABELS
-    finally:
-        conn.close()
-
-
 def test_every_scope_can_still_be_read_back(migrated_db):
     """A write that returned an edge id is not a write whose scope is
     readable. The failure mode being guarded against breaks the table NAME, so
@@ -403,7 +356,7 @@ def test_every_scope_can_still_be_read_back(migrated_db):
     the writer reported success."""
     episodes = min(N_EPISODES, 60)
     run = _run_concurrently(
-        migrated_db, gated=False, writers=N_WRITERS, episodes=episodes
+        migrated_db, writers=N_WRITERS, episodes=episodes
     )
     assert not run.errors, run.errors[0][1]
 
@@ -413,85 +366,16 @@ def test_every_scope_can_still_be_read_back(migrated_db):
             assert _active_facts(conn, f"concurrent-{i}") == episodes
     finally:
         conn.close()
-
-
-# --- the mitigation ----------------------------------------------------
-
-
-def test_the_gate_serialises_writers_across_scopes(migrated_db):
-    """What the gate is for, shown rather than asserted: no two writers hold
-    the graph at the same time.
-
-    The interval is from the gate returning to just before commit, and the
-    lock is held past that point, so genuinely non-overlapping intervals are
-    necessary and slightly conservative. An off-by-one in the gate - keying on
-    the scope, say - would show up here as overlaps, where
-    tests/unit/test_graphlock.py can only check which statement was sent."""
-    run = _run_concurrently(
-        migrated_db, gated=True, writers=N_WRITERS, episodes=min(N_EPISODES, 40)
-    )
-
-    assert not run.errors, run.errors[0][1]
-    overlaps = _overlapping(run.holds)
-    assert not overlaps, (
-        f"{len(overlaps)} overlapping holds under the gate; first pair: {overlaps[0]}"
-    )
-
-
-def test_the_gate_does_not_lose_or_deadlock_a_write(migrated_db):
-    """Two locks taken in one transaction is a deadlock waiting for an
-    ordering mistake: the gate takes the graph key and `write_episode` then
-    takes the scope key, and `attest` takes a third. All three are only ever
-    taken in that order, so there is no cycle - but that is an argument, and
-    this is the test.
-
-    A deadlock here surfaces as a DeadlockDetected from one writer, or as a
-    thread that never finishes, which `_run_concurrently` fails on."""
-    episodes = min(N_EPISODES, 40)
-    run = _run_concurrently(
-        migrated_db, gated=True, writers=N_WRITERS, episodes=episodes
-    )
-
-    assert not run.errors, run.errors[0][1]
-    assert run.written == N_WRITERS * episodes
-
-    conn = connect(migrated_db)
-    try:
-        assert _labels(conn) == EXPECTED_LABELS
-        for i in range(N_WRITERS):
-            assert _active_facts(conn, f"concurrent-{i}") == episodes
-    finally:
-        conn.close()
-
-
-def test_the_gate_off_by_env_still_writes_everything(migrated_db):
-    """An operator who sets the limit above 1 accepts the corruption risk, not
-    a broken write path. The no-op branch still has to leave every fact
-    stored."""
-    episodes = min(N_EPISODES, 30)
-    run = _run_concurrently(
-        migrated_db, gated=True, writers=N_WRITERS, episodes=episodes, limit="8",
-    )
-
-    assert not run.errors, run.errors[0][1]
-    assert run.written == N_WRITERS * episodes
-    assert _overlapping(run.holds), "the gate serialised writers while disabled"
 
 
 @pytest.mark.skipif(not SOAK, reason="ECHO_MEMORY_CONCURRENCY_SOAK=1 to run")
 def test_sixteen_writers(migrated_db):
     """The highest concurrency tried, kept runnable rather than only recorded
     in a docstring. 4,800 episodes, about a minute."""
-    run = _run_concurrently(migrated_db, gated=False, writers=16, episodes=300)
+    run = _run_concurrently(migrated_db, writers=16, episodes=300)
 
     assert not run.errors, f"{len(run.errors)} writers raised; first:\n{run.errors[0][1]}"
     assert run.written == 16 * 300
-
-    conn = connect(migrated_db)
-    try:
-        assert _labels(conn) == EXPECTED_LABELS
-    finally:
-        conn.close()
 
 
 # --- the DDL mechanism, as a harness rather than a default run ----------
@@ -515,69 +399,3 @@ def _ddl_url(database: str) -> str:
             "Name only disposable databases ending in _test on port 5434."
         )
     return urlunsplit(parsed._replace(path=f"/{database}"))
-
-
-@pytest.mark.skipif(
-    not DDL_DBS,
-    reason="ECHO_MEMORY_DDL_CONTENTION_DBS=a_test,b_test,... to run; DESTRUCTIVE, "
-           "see the test docstring",
-)
-def test_concurrent_graph_ddl_does_not_corrupt_the_label_cache():
-    """The harness for the one corruption this project has actually captured.
-
-        sqlalchemy.exc.InternalError: (psycopg.errors.InternalError_)
-        label (relation) cache corrupted
-        [SQL: DELETE FROM alembic_version WHERE alembic_version.version_num = '0001']
-
-    Observed during `alembic downgrade base` with 13 backends across 5
-    databases of one container each running migrate and drop_graph. See the
-    module docstring for the full account and for what is and is not
-    established by it.
-
-    **Destructive, and not only to the databases named.** It is a reproducer
-    for a bug whose whole character is that it poisons a backend and breaks
-    whatever that backend does next, so firing it on a Postgres instance other
-    people are using can fail their runs, in ways that look like their own
-    migration bugs. Opt in by naming disposable `_test` databases on port 5434,
-    on an instance nobody else is using.
-
-    Skipped by default for that reason, not because it is slow. A reproducer
-    that runs itself is a reproducer that breaks a colleague's afternoon.
-    """
-    cycles = int(os.environ.get("ECHO_MEMORY_DDL_CONTENTION_CYCLES", "3"))
-    urls = [_ddl_url(name) for name in DDL_DBS]
-    barrier = threading.Barrier(len(urls))
-    failures: list[tuple[str, str]] = []
-    lock = threading.Lock()
-
-    def churn(url: str) -> None:
-        env = {**os.environ, "ECHO_MEMORY_DATABASE_URL": url}
-        barrier.wait(timeout=120)
-        for _ in range(cycles):
-            for argv in (["upgrade", "head"], ["downgrade", "base"]):
-                # check=False deliberately: a failing cycle is the result this
-                # test exists to collect, and raising here would lose the
-                # stderr that says whether it was the cache corruption.
-                done = subprocess.run(
-                    [sys.executable, "-m", "alembic", *argv],
-                    cwd=Path(__file__).parent.parent.parent,
-                    env=env, capture_output=True, text=True, check=False,
-                )
-                if done.returncode != 0:
-                    with lock:
-                        failures.append((url, done.stderr[-1500:]))
-                    return
-
-    threads = [threading.Thread(target=churn, args=(u,)) for u in urls]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(timeout=1800)
-
-    assert not any(t.is_alive() for t in threads), "an alembic cycle never finished"
-    corrupted = [f for f in failures if "cache corrupted" in f[1]]
-    assert not failures, (
-        f"{len(failures)} of {len(urls)} databases failed their DDL cycle"
-        + (f", {len(corrupted)} with the label cache corruption" if corrupted else "")
-        + f"; first:\n{failures[0][1]}"
-    )

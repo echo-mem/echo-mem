@@ -64,7 +64,6 @@ from __future__ import annotations
 import json
 from datetime import datetime
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.intelligence import lessons as lessons_module
 from echo_memory.intelligence import vocabulary
 from echo_memory.trust import evidence as evidence_module
@@ -107,11 +106,10 @@ def _scope(args) -> str:
 def _live_facts(conn, group_id: str) -> list[tuple[str, str]]:
     """Every live fact in this scope, as (edge_id, text), oldest first.
 
-    Off the edge table's properties rather than through Cypher, the same way
-    `forget._preview` reads fact text. `fact` is a scalar string, so it casts;
-    the agtype-map problem that forces `exchange/bundle.live_facts` through a
-    per-property Cypher projection does not arise here because nothing in this
-    listing needs `provenance`.
+    Off `public.graph_edge`, which every reader now serves from. It used to
+    read AGE's edge label table through per-property agtype extractions; the
+    columns say the same thing with no decode step, so nothing here has to
+    know what agtype does to a scalar.
 
     `t_invalid IS NULL` is the same predicate `lessons._observations` uses, and
     for the same reason: a superseded fact is history, and showing an operator
@@ -119,11 +117,10 @@ def _live_facts(conn, group_id: str) -> list[tuple[str, str]]:
     to verify it.
     """
     rows = conn.execute(
-        f"""SELECT id::text, (properties ->> '"fact"'::agtype)
-              FROM {GRAPH}."FACT"
-             WHERE (properties ->> '"group_id"'::agtype) = %s
-               AND (properties ->> '"t_invalid"'::agtype) IS NULL
-             ORDER BY id""",
+        """SELECT edge_id::text, fact
+              FROM public.graph_edge
+             WHERE group_id = %s AND t_invalid IS NULL
+             ORDER BY edge_id""",
         (group_id,),
     ).fetchall()
     return [(str(edge_id), text) for edge_id, text in rows]
@@ -138,10 +135,8 @@ def _fact_text(conn, group_id: str, edge_id: str) -> str | None:
     the number.
     """
     row = conn.execute(
-        f"""SELECT (properties ->> '"fact"'::agtype)
-              FROM {GRAPH}."FACT"
-             WHERE id = %s::graphid
-               AND (properties ->> '"group_id"'::agtype) = %s""",
+        """SELECT fact FROM public.graph_edge
+             WHERE edge_id = %s::bigint AND group_id = %s""",
         (edge_id, group_id),
     ).fetchone()
     return row[0] if row else None
@@ -164,7 +159,7 @@ def _history(conn, group_id: str, edge_id: str) -> list[dict]:
         """SELECT id, state, verifier_kind, verifier_id, method, policy_id,
                   evidence_ids, expires_at, detail, verified_at
              FROM public.fact_verification
-            WHERE group_id = %s AND edge_id = %s::graphid
+            WHERE group_id = %s AND edge_id = %s::bigint
             ORDER BY id""",
         (group_id, edge_id),
     ).fetchall()

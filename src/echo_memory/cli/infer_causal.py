@@ -48,6 +48,15 @@ for every sentence it examined.
 **Reversible.** An applied hint carries `causal_hint_origin` on the edge.
 `--clear` removes only hints wearing that marker, so a hint a caller asserted at
 write time is never touched by it, and each removal is audited like each write.
+
+Everything here reads and writes `public.graph_node` and `public.graph_edge`.
+It was the last of the engine to move, because every statement is part of a
+read-modify-write - it reads ids or values out of the graph and writes them
+back in the same transaction - and while AGE was still the system of record a
+read from the mirror feeding a write to AGE would have acted on whatever the
+mirror last saw. There is one copy now, so the rule that kept this here has
+nothing left to arbitrate. The rule itself is worth keeping: a
+read-modify-write reads the half it writes.
 """
 
 from __future__ import annotations
@@ -57,7 +66,7 @@ import re
 from dataclasses import dataclass
 
 from echo_memory.cli.llm import ModelUnavailable, Provider, complete, provider_from_env
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
+from echo_memory.graph import epoch as graph_epoch
 from echo_memory.infra.logging import get_logger
 from echo_memory.ingestion.write_episode import VALID_CAUSAL_HINTS
 
@@ -206,20 +215,17 @@ def quotes_the_text(quote: str, fact: str) -> bool:
 # index (0013) and Node.id has one (0024), so the endpoint lookup is two index
 # probes per row.
 
-_CANDIDATE_SELECT = f"""
-    SELECT e.id::text,
-           (e.properties ->> '"fact"'::agtype),
-           (s.properties ->> '"name"'::agtype),
-           (t.properties ->> '"name"'::agtype)
-      FROM {GRAPH}."FACT" e
-      JOIN {GRAPH}."Node" s ON s.id = e.start_id
-      JOIN {GRAPH}."Node" t ON t.id = e.end_id
-      LEFT JOIN public.causal_hint_scan cs ON cs.edge_id = e.id
-     WHERE (e.properties ->> '"group_id"'::agtype) = %s
-       AND (e.properties ->> '"t_invalid"'::agtype) IS NULL
-       AND (e.properties ->> '"causal_hint"'::agtype) IS NULL
+_CANDIDATE_SELECT = """
+    SELECT e.edge_id::text, e.fact, s.name, t.name
+      FROM public.graph_edge e
+      JOIN public.graph_node s ON s.node_id = e.start_id
+      JOIN public.graph_node t ON t.node_id = e.end_id
+      LEFT JOIN public.causal_hint_scan cs ON cs.edge_id = e.edge_id
+     WHERE e.group_id = %s
+       AND e.t_invalid IS NULL
+       AND e.causal_hint IS NULL
        AND cs.edge_id IS NULL
-     ORDER BY e.id
+     ORDER BY e.edge_id
      LIMIT %s
 """
 
@@ -244,12 +250,12 @@ def candidates(conn, group_id: str, limit: int) -> list[Candidate]:
 def unexamined(conn, group_id: str) -> int:
     """How much of this scope is still unread, so a run can say what is left."""
     row = conn.execute(
-        f"""SELECT count(*)
-              FROM {GRAPH}."FACT" e
-              LEFT JOIN public.causal_hint_scan cs ON cs.edge_id = e.id
-             WHERE (e.properties ->> '"group_id"'::agtype) = %s
-               AND (e.properties ->> '"t_invalid"'::agtype) IS NULL
-               AND (e.properties ->> '"causal_hint"'::agtype) IS NULL
+        """SELECT count(*)
+              FROM public.graph_edge e
+              LEFT JOIN public.causal_hint_scan cs ON cs.edge_id = e.edge_id
+             WHERE e.group_id = %s
+               AND e.t_invalid IS NULL
+               AND e.causal_hint IS NULL
                AND cs.edge_id IS NULL""",
         (group_id,),
     ).fetchone()
@@ -268,7 +274,7 @@ def record(conn, group_id: str, edge_id: str, verdict: str, *,
     conn.execute(
         """INSERT INTO public.causal_hint_scan
                (edge_id, group_id, verdict, hint, quote, model)
-           VALUES (%s::text::graphid, %s, %s, %s, %s, %s)
+           VALUES (%s::bigint, %s, %s, %s, %s, %s)
            ON CONFLICT (edge_id) DO UPDATE
                SET group_id = EXCLUDED.group_id, verdict = EXCLUDED.verdict,
                    hint = EXCLUDED.hint, quote = EXCLUDED.quote,
@@ -301,14 +307,13 @@ def applied_hints(conn, group_id: str) -> list[tuple[str, str]]:
     be the bug this read is meant to survive.
     """
     rows = conn.execute(
-        f"""SELECT e.id::text, (e.properties ->> '"causal_hint"'::agtype)
-              FROM {GRAPH}."FACT" e
-             WHERE (e.properties ->> '"group_id"'::agtype) = %s
-               AND (e.properties ->> '"causal_hint_origin"'::agtype) = %s
-             ORDER BY e.id""",
+        """SELECT e.edge_id::text, e.causal_hint
+              FROM public.graph_edge e
+             WHERE e.group_id = %s AND e.causal_hint_origin = %s
+             ORDER BY e.edge_id""",
         (group_id, ORIGIN),
     ).fetchall()
-    return [(str(edge_id), hint) for edge_id, hint in rows]
+    return [(edge_id, hint) for edge_id, hint in rows]
 
 
 # --- asking a model -----------------------------------------------------------
@@ -469,7 +474,7 @@ def _audit(conn, group_id: str, mutation_type: str, edge_id: str, summary: str,
                (group_id, session_id, writer_version, mutation_type,
                 affected_edge_ids, summary, resolution_detail)
            VALUES (%s, %s, %s, %s::public.audit_mutation_type,
-                   %s::text[]::graphid[], %s, %s)""",
+                   %s::text[]::bigint[], %s, %s)""",
         (group_id, SESSION_ID, __writer_version__, mutation_type, [edge_id], summary, detail),
     )
 
@@ -494,6 +499,12 @@ def apply(conn, group_id: str, proposals: list[Proposal]) -> dict:
     `--write` finds the hint already there, skips the edge instead of writing it
     twice, and `--clear` works off the marker on the edge rather than off the
     scan row.
+
+    One thing is NOT resumable and so is grouped into a transaction below:
+    the hint change and the epoch bump that tells readers their CSR is stale.
+    A kill between those two leaves a segment claiming to match a store whose
+    causal typing has moved, and a traversal would follow the old kinds with
+    nothing to say it should stop.
     """
     by_hint: dict[str, list[str]] = {}
     for p in proposals:
@@ -502,17 +513,30 @@ def apply(conn, group_id: str, proposals: list[Proposal]) -> dict:
 
     applied: list[str] = []
     for hint, edge_ids in sorted(by_hint.items()):
-        rows = conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH ()-[e:FACT]->()
-                WHERE id(e) IN $ids AND e.group_id = $gid AND e.causal_hint IS NULL
-                SET e.causal_hint = $hint, e.causal_hint_origin = $origin
-                RETURN id(e)
-            $$, %s) AS (edge_id agtype)""",
-            (json.dumps({"ids": [int(e) for e in edge_ids], "gid": group_id,
-                         "hint": hint, "origin": ORIGIN}),),
-        ).fetchall()
-        changed = [str(edge_id) for (edge_id,) in rows]
+        # One transaction per hint group, NOT one for the whole run.
+        #
+        # The docstring above is right that autocommit makes this resumable,
+        # and that is worth keeping: a kill between groups leaves earlier
+        # hints applied and the next `--write` skips them. But the epoch is
+        # not resumable. A kill between this UPDATE and its bump would leave
+        # a reader holding a CSR that claims to match a store whose causal
+        # typing has changed, and a traversal would follow the old kinds
+        # forever. Grouping the two keeps both properties.
+        with conn.transaction():
+            rows = conn.execute(
+                """UPDATE public.graph_edge
+                      SET causal_hint = %s, causal_hint_origin = %s
+                    WHERE edge_id = ANY(%s::text[]::bigint[])
+                      AND group_id = %s
+                      AND causal_hint IS NULL
+                RETURNING edge_id::text""",
+                (hint, ORIGIN, [str(e) for e in edge_ids], group_id),
+            ).fetchall()
+            changed = [edge_id for (edge_id,) in rows]
+            # A causal hint is the kind code in the CSR, so a reader holding
+            # a segment built before this would traverse by the old typing.
+            if changed:
+                graph_epoch.bump_epoch(conn, group_id)
         for edge_id in changed:
             _audit(
                 conn, group_id, "causal_hint_set", edge_id,
@@ -521,7 +545,7 @@ def apply(conn, group_id: str, proposals: list[Proposal]) -> dict:
             )
             conn.execute(
                 """UPDATE public.causal_hint_scan SET applied_at = now()
-                    WHERE edge_id = %s::text::graphid""",
+                    WHERE edge_id = %s::bigint""",
                 (edge_id,),
             )
         applied += changed
@@ -547,37 +571,44 @@ def clear(conn, group_id: str) -> dict:
     scan rows survive as 'cleared' rather than being deleted, so a later run
     does not re-propose what an operator has just rejected.
     """
-    before = applied_hints(conn, group_id)
-    if not before:
-        return {"cleared": []}
+    # One transaction. `infra/db.connect` is autocommit, so without this the
+    # write below commits and the epoch bump is a separate transaction that
+    # may not happen. A reader would then hold a CSR that claims to match a
+    # store this has already changed - a wrong answer, not a slow one. The
+    # bump used to be inside `mirror.reconcile`, in the same statement
+    # sequence as the write, which is what made it safe before.
+    with conn.transaction():
+        before = applied_hints(conn, group_id)
+        if not before:
+            return {"cleared": []}
 
-    rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->()
-            WHERE e.group_id = $gid AND e.causal_hint_origin = $origin
-            SET e.causal_hint = null, e.causal_hint_origin = null
-            RETURN id(e)
-        $$, %s) AS (edge_id agtype)""",
-        (json.dumps({"gid": group_id, "origin": ORIGIN}),),
-    ).fetchall()
-    removed = {str(edge_id) for (edge_id,) in rows}
+        rows = conn.execute(
+            """UPDATE public.graph_edge
+                  SET causal_hint = NULL, causal_hint_origin = NULL
+                WHERE group_id = %s AND causal_hint_origin = %s
+            RETURNING edge_id::text""",
+            (group_id, ORIGIN),
+        ).fetchall()
+        removed = {edge_id for (edge_id,) in rows}
+        if removed:
+            graph_epoch.bump_epoch(conn, group_id)
 
-    cleared = []
-    for edge_id, hint in before:
-        if edge_id not in removed:
-            continue
-        _audit(
-            conn, group_id, "causal_hint_cleared", edge_id,
-            f"cleared causal_hint {hint!r}, extracted late by {SESSION_ID}",
-        )
-        conn.execute(
-            """UPDATE public.causal_hint_scan
-                  SET verdict = %s, applied_at = NULL
-                WHERE edge_id = %s::text::graphid""",
-            (CLEARED, edge_id),
-        )
-        cleared.append((edge_id, hint))
-    return {"cleared": cleared}
+        cleared = []
+        for edge_id, hint in before:
+            if edge_id not in removed:
+                continue
+            _audit(
+                conn, group_id, "causal_hint_cleared", edge_id,
+                f"cleared causal_hint {hint!r}, extracted late by {SESSION_ID}",
+            )
+            conn.execute(
+                """UPDATE public.causal_hint_scan
+                      SET verdict = %s, applied_at = NULL
+                    WHERE edge_id = %s::bigint""",
+                (CLEARED, edge_id),
+            )
+            cleared.append((edge_id, hint))
+        return {"cleared": cleared}
 
 
 def rescan(conn, group_id: str) -> int:

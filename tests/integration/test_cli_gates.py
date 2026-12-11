@@ -17,7 +17,6 @@ from fake_embedder import REFERENCE, VectorEmbedder
 from echo_memory import server
 from echo_memory.cli.main import main
 from echo_memory.infra.config import Config
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 
 SCOPE = "shared"
@@ -46,8 +45,8 @@ def _env(monkeypatch, config: Config) -> None:
 def _facts(database_url: str) -> int:
     with connect(database_url) as conn:
         return conn.execute(
-            f"""SELECT count(*) FROM {GRAPH}."FACT"
-                 WHERE (properties ->> '"group_id"'::agtype) LIKE %s""",
+            """SELECT count(*) FROM public.graph_edge
+                 WHERE group_id LIKE %s""",
             (f"%{SCOPE}%",),
         ).fetchone()[0]
 
@@ -147,11 +146,13 @@ def test_retain_enforce_without_confirm_removes_nothing(migrated_db, monkeypatch
     main(["--scope", SCOPE, "retain", "--days", "1",
           "--reason", "the dispute window", "--by", "ayush"])
     with connect(migrated_db) as conn:
+        # `retention.due` reads `public.graph_edge`, which is the one copy of
+        # the fact, so backdating that row is the whole of the tampering.
+        # See test_attestation._set_property.
         conn.execute(
-            f"""UPDATE {GRAPH}."FACT"
-                   SET properties = properties || ('{{"t_valid": ' ||
-                       (extract(epoch FROM now())::bigint - 864000)::text || '}}')::agtype
-                 WHERE (properties ->> '"group_id"'::agtype) LIKE %s""",
+            """UPDATE public.graph_edge
+                  SET t_valid = extract(epoch FROM now())::bigint - 864000
+                WHERE group_id LIKE %s""",
             (f"%{SCOPE}%",),
         )
     before = _facts(migrated_db)
@@ -172,11 +173,13 @@ def test_retain_enforce_with_confirm_removes_what_is_overdue(migrated_db, monkey
     main(["--scope", SCOPE, "retain", "--days", "1",
           "--reason", "the dispute window", "--by", "ayush"])
     with connect(migrated_db) as conn:
+        # `retention.due` reads `public.graph_edge`, which is the one copy of
+        # the fact, so backdating that row is the whole of the tampering.
+        # See test_attestation._set_property.
         conn.execute(
-            f"""UPDATE {GRAPH}."FACT"
-                   SET properties = properties || ('{{"t_valid": ' ||
-                       (extract(epoch FROM now())::bigint - 864000)::text || '}}')::agtype
-                 WHERE (properties ->> '"group_id"'::agtype) LIKE %s""",
+            """UPDATE public.graph_edge
+                  SET t_valid = extract(epoch FROM now())::bigint - 864000
+                WHERE group_id LIKE %s""",
             (f"%{SCOPE}%",),
         )
     capsys.readouterr()
@@ -220,11 +223,11 @@ def test_verify_exits_nonzero_when_a_fact_was_changed(migrated_db, monkeypatch, 
     config, fact_id = _seed(migrated_db)
     _env(monkeypatch, config)
     with connect(migrated_db) as conn:
+        # One copy, the way `test_attestation._set_property` explains:
+        # `graph_edge` is what `claims_of` and every retrieval path read.
         conn.execute(
-            f"""UPDATE {GRAPH}."FACT"
-                   SET properties = properties || '{{"fact": "billing uses Stripe"}}'::agtype
-                 WHERE id = %s::graphid""",
-            (fact_id,),
+            "UPDATE public.graph_edge SET fact = %s WHERE edge_id = %s::bigint",
+            ("billing uses Stripe", fact_id),
         )
 
     code = main(["--scope", SCOPE, "verify"])

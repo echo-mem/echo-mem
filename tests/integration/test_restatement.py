@@ -18,16 +18,12 @@ from __future__ import annotations
 
 from fake_embedder import REFERENCE, VectorEmbedder
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 
 GROUP = "g1"
 FACT = "the ground averages 188 in the first innings"
 OTHER = "the ground averages 192 in the first innings"
-
-_GROUP_PROP = """(properties ->> '"group_id"'::agtype)"""
-_FACT_PROP = """(properties ->> '"fact"'::agtype)"""
 
 
 def _embedder():
@@ -51,7 +47,7 @@ def _write(conn, embedder, session, text=FACT, confidence="extracted", hint=None
 
 def _versions(conn):
     return conn.execute(
-        f"""SELECT count(*) FROM {GRAPH}."FACT" WHERE {_GROUP_PROP} = %s""", (GROUP,)
+        "SELECT count(*) FROM public.graph_edge WHERE group_id = %s", (GROUP,)
     ).fetchone()[0]
 
 
@@ -77,8 +73,8 @@ def test_three_identical_writes_leave_one_version(migrated_db):
         _write(conn, embedder, f"s{i}")
 
     texts = conn.execute(
-        f"""SELECT count(DISTINCT {_FACT_PROP}) FROM {GRAPH}."FACT"
-             WHERE {_GROUP_PROP} = %s""", (GROUP,)
+        """SELECT count(DISTINCT fact) FROM public.graph_edge
+            WHERE group_id = %s""", (GROUP,)
     ).fetchone()[0]
 
     assert _versions(conn) == 1

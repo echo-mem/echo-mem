@@ -36,8 +36,6 @@ somebody.
 
 from __future__ import annotations
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
-
 # Enough for an agent to notice a word it should have used, few enough that the
 # response does not become something to skim. Suggestions past the fifth have
 # never been the reason anyone reused a name.
@@ -75,7 +73,7 @@ def _clean(value) -> str:
     return "" if value is None else str(value)
 
 
-def _endpoints(conn, edge_ids: list[str]) -> list[dict]:
+def _endpoints(conn, group_id: str, edge_ids: list[str]) -> list[dict]:
     """The two entities each of these facts connects, in one query.
 
     Ordered by the caller's list rather than by the database, so the nearest
@@ -100,17 +98,15 @@ def _endpoints(conn, edge_ids: list[str]) -> list[dict]:
     if not edge_ids:
         return []
     rows = conn.execute(
-        f"""SELECT e.id::text,
-                   e.properties ->> '"fact"'::agtype,
-                   s.id::text,
-                   s.properties ->> '"name"'::agtype,
-                   t.id::text,
-                   t.properties ->> '"name"'::agtype
-            FROM {GRAPH}."FACT" e
-            JOIN {GRAPH}."Node" s ON s.id = e.start_id
-            JOIN {GRAPH}."Node" t ON t.id = e.end_id
-            WHERE e.id = ANY(SELECT unnest(%s::text[])::graphid)""",
-        ([str(i) for i in edge_ids],),
+        """SELECT e.edge_id::text, e.fact,
+                  s.node_id::text, s.name,
+                  t.node_id::text, t.name
+             FROM public.graph_edge e
+             JOIN public.graph_node s ON s.node_id = e.start_id
+             JOIN public.graph_node t ON t.node_id = e.end_id
+            WHERE e.group_id = %s
+              AND e.edge_id = ANY(%s::text[]::bigint[])""",
+        (group_id, [str(i) for i in edge_ids]),
     ).fetchall()
 
     by_edge = {
@@ -143,13 +139,13 @@ def _adjacent(conn, group_id: str, node_ids: list[str]) -> set[str]:
         return set()
     ids = [str(i) for i in node_ids]
     rows = conn.execute(
-        f"""SELECT end_id::text FROM {GRAPH}."FACT"
-            WHERE (properties ->> '"group_id"'::agtype) = %s
-              AND start_id = ANY(SELECT unnest(%s::text[])::graphid)
+        """SELECT end_id::text FROM public.graph_edge
+            WHERE group_id = %s
+              AND start_id = ANY(%s::text[]::bigint[])
             UNION
-            SELECT start_id::text FROM {GRAPH}."FACT"
-            WHERE (properties ->> '"group_id"'::agtype) = %s
-              AND end_id = ANY(SELECT unnest(%s::text[])::graphid)""",
+            SELECT start_id::text FROM public.graph_edge
+            WHERE group_id = %s
+              AND end_id = ANY(%s::text[]::bigint[])""",
         (group_id, ids, group_id, ids),
     ).fetchall()
     return {str(r[0]) for r in rows}
@@ -193,7 +189,7 @@ def related_entities(
 
     out: list[dict] = []
     seen: set[str] = set()
-    for neighbour in _endpoints(conn, edge_ids):
+    for neighbour in _endpoints(conn, group_id, edge_ids):
         for node_id, name in neighbour["ends"]:
             if node_id in skip or node_id in seen:
                 continue
