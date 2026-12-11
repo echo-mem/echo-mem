@@ -194,3 +194,96 @@ def test_the_baseline_never_mentions_the_extension_it_exists_to_avoid(two_instal
             f"baseline.sql contains {forbidden!r}, so a fresh install would "
             f"need Apache AGE after all"
         )
+
+# --------------------------------------------------------------------------
+# Which path `init-db` actually takes
+# --------------------------------------------------------------------------
+#
+# The comparison above proves the two paths agree. It says nothing about
+# whether `upgrade()` picks the right one, which is the part a user meets.
+
+ROUTING_DB = "echo_memory_install_routing"
+
+
+def test_an_empty_database_takes_the_baseline(monkeypatch):
+    """And it must not run a single migration to do it.
+
+    The chain is what needs Apache AGE. A fresh install that quietly fell
+    back to it would work on the developer's machine, where the image has
+    the extension, and fail on the customer's managed Postgres - which is
+    the one place the difference matters and the one place this is not run.
+    """
+    from alembic import command
+
+    from echo_memory.cli import initdb
+
+    ran: list[str] = []
+    monkeypatch.setattr(
+        command, "upgrade", lambda *a, **k: ran.append("chain"),
+    )
+    _recreate(ROUTING_DB)
+    try:
+        initdb.upgrade(_url(ROUTING_DB))
+        assert not ran, "an empty database was sent through the migration chain"
+        with psycopg.connect(_url(ROUTING_DB)) as conn:
+            tables = conn.execute(
+                """SELECT count(*) FROM information_schema.tables
+                    WHERE table_schema = 'public'"""
+            ).fetchone()[0]
+            stamped = conn.execute(
+                "SELECT version_num FROM public.alembic_version"
+            ).fetchone()
+        assert tables > 20, f"the baseline installed {tables} tables"
+        assert stamped == (head_revision(),), (
+            f"stamped {stamped} rather than the chain's head; the next "
+            f"init-db would re-run a migration this schema already has"
+        )
+    finally:
+        _drop(ROUTING_DB)
+
+
+def test_a_database_with_our_tables_takes_the_chain(monkeypatch):
+    """The other half. An upgrade must never run the baseline over the top."""
+    from alembic import command
+
+    from echo_memory.cli import initdb
+
+    ran: list[str] = []
+    monkeypatch.setattr(command, "upgrade", lambda *a, **k: ran.append("chain"))
+    monkeypatch.setattr(
+        initdb, "install_baseline",
+        lambda url: pytest.fail("the baseline ran over an existing schema"),
+    )
+    _recreate(ROUTING_DB)
+    try:
+        with psycopg.connect(_url(ROUTING_DB)) as conn:
+            conn.execute("CREATE TABLE public.graph_edge (edge_id bigint)")
+            conn.commit()
+        initdb.upgrade(_url(ROUTING_DB))
+        assert ran == ["chain"]
+    finally:
+        _drop(ROUTING_DB)
+
+
+def test_an_explicit_revision_always_takes_the_chain(monkeypatch):
+    """Asking for a point in the history is asking for the history.
+
+    `init-db --revision 0012` on an empty database means "build me a store at
+    0012", and the baseline can only ever produce head.
+    """
+    from alembic import command
+
+    from echo_memory.cli import initdb
+
+    ran: list[str] = []
+    monkeypatch.setattr(command, "upgrade", lambda *a, **k: ran.append("chain"))
+    monkeypatch.setattr(
+        initdb, "install_baseline",
+        lambda url: pytest.fail("an explicit revision was answered with the baseline"),
+    )
+    _recreate(ROUTING_DB)
+    try:
+        initdb.upgrade(_url(ROUTING_DB), "0012")
+        assert ran == ["chain"]
+    finally:
+        _drop(ROUTING_DB)
