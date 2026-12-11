@@ -139,12 +139,24 @@ def test_the_refusal_reaches_the_one_place_the_value_is_lost(migrated_db):
         server._state.pool.connection() as conn,
         pytest.raises(ValidationError, match="agent_id"),
     ):
+        # Named, not positional. This call used to pass eleven values in a
+        # row, and when 0049 inserted `t_created` between `t_valid` and the
+        # embedder, the only thing that stopped every later value landing one
+        # place to the left was that the count came out short.
         module._create_edge(
-                conn, "user:ayush:shared", "1", "2",
-                {"relation_type": "is", "fact": FACT, "confidence": "extracted"},
-                "session-3", "episode-1", 0, server._state.embedder,
-                "echo-mem", "",
-            )
+            conn,
+            group_id="user:ayush:shared",
+            source_id="1",
+            target_id="2",
+            fact={"relation_type": "is", "fact": FACT, "confidence": "extracted"},
+            session_id="session-3",
+            episode_id="episode-1",
+            t_valid=0,
+            t_created=0,
+            embedder=server._state.embedder,
+            project="echo-mem",
+            agent_id="",
+        )
 
 
 def test_an_ambiguity_deferral_leaves_no_orphan_node(migrated_db):
