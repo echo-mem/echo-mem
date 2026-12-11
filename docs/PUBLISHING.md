@@ -60,12 +60,30 @@ PyPI first. That is why the workflow does PyPI, then the GitHub Release, then
 the registry, and why the first automated publish is the first release after
 the rename.
 
+### When the tag published but the registry step did not
+
+Run the **Registry** workflow from the Actions tab with the version as its
+input. It checks `server.json` against what you typed, checks PyPI's simple
+index actually serves that version, and then publishes. It cannot republish to
+PyPI and cannot cut a Release, so it is safe to press twice.
+
+This exists because of 0.7.0 on 2026-12-11. PyPI and the GitHub Release both
+succeeded and the registry step died fetching `mcp-publisher`: upstream had
+just cut v1.8.25 with no release assets, so `releases/latest/download/` 404'd.
+Re-running the tag workflow would not have helped, because a tag-triggered run
+reads its workflow file from the tagged commit, and the only other way to
+finish the release was to delete and re-push a tag that had already shipped a
+package to PyPI.
+
+`scripts/get_mcp_publisher.sh` now pins the publisher version and passes
+`--fail`, so neither half of that can repeat quietly.
+
 ### Doing it by hand, if the workflow is ever the problem
 
 ```bash
-brew install mcp-publisher     # or download from the registry's releases
-mcp-publisher login dns --domain echo-mem.com --private-key <hex>
-mcp-publisher publish
+scripts/get_mcp_publisher.sh   # pinned; MCP_PUBLISHER_VERSION overrides
+./mcp-publisher login dns --domain echo-mem.com --private-key <hex>
+./mcp-publisher publish
 ```
 
 ### The old listing has to be DELETED first, not deprecated
