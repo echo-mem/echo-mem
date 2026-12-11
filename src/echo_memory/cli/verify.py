@@ -12,6 +12,7 @@ quotes.
 """
 
 from echo_memory import attestation
+from echo_memory.retrieval import index_recall
 
 
 def _strength_note(report) -> str:
@@ -55,6 +56,26 @@ def _backfill(conn, group_id: str) -> int:
     return 0
 
 
+def _recall(conn, group_id: str, probes: int | None) -> int:
+    """A different question from the rest of this command, deliberately here.
+
+    Attestation answers "has a stored fact been altered". This answers "did a
+    stored fact reach the caller". Both are ways of losing memory you believe
+    you have, and both fail silently, which is why they share a verb. A fact
+    that is attested, correct and unreachable is not memory.
+
+    Exit 1 when the index is demonstrably losing rows, so this is usable as a
+    gate. Not when the measurement was vacuous: "no index was used" is a true
+    answer, not a failure, and exiting non-zero on it would train people to
+    ignore the command.
+    """
+    report = index_recall.measure(
+        conn, group_id, probes=probes or index_recall.DEFAULT_PROBES,
+    )
+    print(index_recall.render(report), end="")
+    return 0 if report.lossless else 1
+
+
 def run(args, config, conn) -> int:
     group_id = config.group_id(args.scope)
 
@@ -62,6 +83,8 @@ def run(args, config, conn) -> int:
         return _head(conn, group_id)
     if args.backfill:
         return _backfill(conn, group_id)
+    if getattr(args, "recall", False):
+        return _recall(conn, group_id, getattr(args, "probes", None))
 
     report = attestation.report(conn, group_id)
     pending = attestation.unattested(conn, group_id)

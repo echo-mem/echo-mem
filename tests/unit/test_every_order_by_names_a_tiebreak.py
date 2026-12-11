@@ -26,10 +26,19 @@ unique, or appear in `DELIBERATE` with a reason. `DELIBERATE` is a total
 mapping, not an allowlist of names: a new unordered `ORDER BY` fails until
 somebody writes down why, and an entry whose statement has gone also fails,
 so the file cannot rot into a list of things that used to be true.
+
+Only statements are scanned. A bare string expression - a docstring, or a
+comment written as one - is skipped, because a module that explains an
+ordering is not a module that performs one. That rule found its own first
+case: `query_memory` had a DELIBERATE entry for `ORDER BY random()`, a
+statement replaced long ago and surviving only in the paragraph that
+describes replacing it. Reading prose as SQL had kept the rot test blind to
+exactly the rot it exists to find.
 """
 
 from __future__ import annotations
 
+import ast
 import pathlib
 import re
 
@@ -47,8 +56,6 @@ UNIQUE = {
 #: Statements that end on a non-unique term on purpose. The key is the file
 #: and the ORDER BY tail exactly as it appears; the value says why.
 DELIBERATE = {
-    ("retrieval/query_memory.py", "random()"):
-        "a random sample is the point; a tiebreak would defeat it",
     ("retrieval/query_memory.py", "md5(edge_id::text) LIMIT %s"):
         "a deterministic pseudo-random sample, already keyed on the unique id",
     ("retrieval/query_memory.py", "sim)"):
@@ -87,10 +94,35 @@ DELIBERATE = {
         "the full trial list, printed whole; no LIMIT and no selection",
     ("intelligence/lessons.py", "node_id"):
         "the unique key itself",
+    ("retrieval/index_recall.py", "md5(edge_id::text) LIMIT %s"):
+        "a deterministic pseudo-random sample, already keyed on the unique id",
 }
 
 _ORDER_BY = re.compile(r"\bORDER BY\b(.*)", re.IGNORECASE)
 _TRAILING = re.compile(r"\s*(?:LIMIT\b.*)?$", re.IGNORECASE)
+
+
+def _prose_lines(source: str) -> set[int]:
+    """Every line held by a bare string expression: a docstring or a comment
+    written as one.
+
+    A module that EXPLAINS an ordering is not a module that performs one, and
+    this file is read by people who write about SQL in prose. The distinction
+    is structural rather than a word match: SQL reaches the database as an
+    argument to `execute`, never as a statement whose whole value is a string
+    nobody binds. An earlier version skipped one sentence by its first word,
+    which only ever hid the sentence somebody had already written.
+    """
+    lines: set[int] = set()
+    for node in ast.walk(ast.parse(source)):
+        if (
+            isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+            and node.end_lineno is not None
+        ):
+            lines.update(range(node.lineno, node.end_lineno + 1))
+    return lines
 
 
 def _clauses() -> list[tuple[str, int, str]]:
@@ -99,9 +131,11 @@ def _clauses() -> list[tuple[str, int, str]]:
         if "migrations" in path.parts:
             continue
         rel = str(path.relative_to(SRC))
-        for n, line in enumerate(path.read_text().splitlines(), 1):
+        source = path.read_text()
+        prose = _prose_lines(source)
+        for n, line in enumerate(source.splitlines(), 1):
             stripped = line.strip()
-            if stripped.startswith("#"):
+            if stripped.startswith("#") or n in prose:
                 continue
             m = _ORDER_BY.search(line)
             if not m:
@@ -109,8 +143,8 @@ def _clauses() -> list[tuple[str, int, str]]:
             # Strip whatever ends the Python literal the SQL is written in:
             # a quote, a comma, a closing backtick in an f-string.
             tail = m.group(1).strip().rstrip('`"\',').strip()
-            if not tail or tail.lower().startswith("construction"):
-                continue  # prose in a docstring, not SQL
+            if not tail:
+                continue
             out.append((rel, n, tail))
     return out
 
@@ -126,6 +160,27 @@ def test_the_scan_finds_the_statements_it_is_meant_to_check():
     found = _clauses()
     assert len(found) > 40, f"only {len(found)} ORDER BY clauses found"
     assert any(f == "eval/sweep.py" for f, _, _ in found), "sweep not scanned"
+
+
+def test_a_sentence_about_an_ordering_is_not_an_ordering():
+    """The prose skip must actually skip, and must not swallow real SQL.
+
+    Without the first half this guard reports a docstring; without the second
+    it stops reading the file that explains itself best.
+    """
+    source = (
+        '''"""Every retrieval ends ORDER BY embedding <#> %s, which is prose."""\n'''
+        "def go(conn):\n"
+        '    return conn.execute("SELECT 1 FROM t ORDER BY score DESC")\n'
+    )
+    prose = _prose_lines(source)
+    assert prose == {1}, prose
+    kept = [
+        n
+        for n, line in enumerate(source.splitlines(), 1)
+        if _ORDER_BY.search(line) and n not in prose
+    ]
+    assert kept == [3], kept
 
 
 def test_every_order_by_ends_on_a_unique_term_or_says_why_not():
