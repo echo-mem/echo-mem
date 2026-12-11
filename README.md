@@ -45,6 +45,22 @@ echo-memory quickstart
 line that registers it, filled in with the port it actually used. The Postgres image is
 published, so nothing compiles.
 
+Or point it at a Postgres you already have. A fresh install needs `pgvector`
+and nothing else - no extension a managed provider might not offer, and no
+custom image:
+
+```bash
+pipx install echo-mem
+export ECHO_MEMORY_DATABASE_URL=postgresql://user:pass@your-host:5432/yourdb
+echo-memory init-db
+```
+
+`init-db` installs the whole schema in one step on an empty database. A
+database that already holds an older Echo Memory schema is upgraded through
+the migration chain instead, and that chain still needs Apache AGE, because
+those stores were built when the extension was required and the chain has to
+retrace how they got here.
+
 Or use the hosted service and run no database at all:
 
 ```bash

@@ -57,6 +57,16 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "echo_memory.skill" = ["SKILL.md"]
+# `baseline.sql` is the fresh-install schema and `init-db` reads it out of the
+# installed package. The migration scripts ship because they are .py files in
+# a namespace package; a .sql file does not, so it has to be declared or a pip
+# install can create a database only on a server with Apache AGE - which is
+# the exact thing the baseline exists to stop requiring.
+#
+# `script.py.mako` is here for a smaller reason: without it `alembic revision`
+# fails from an installed package, which is the one Alembic command a
+# contributor runs that this package did not carry.
+"echo_memory.migrations" = ["baseline.sql", "script.py.mako"]
 
 [tool.pytest.ini_options]
 markers = [

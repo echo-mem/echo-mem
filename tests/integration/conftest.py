@@ -162,9 +162,46 @@ def _assert_clean_base() -> None:
         admin.execute("CREATE SCHEMA public")
 
 
+#: Apache AGE caches label relation OIDs per backend, and the cache goes bad
+#: under repeated create/drop cycles. A full suite run does `upgrade head`
+#: and `downgrade base` once per test, so migration 0046's
+#: `DROP EXTENSION IF EXISTS age CASCADE` meets a stale cache often enough to
+#: matter: six fixture errors in one 1,950-test run, every one of which
+#: passed when the same test was run alone.
+#:
+#: This is the bug the whole move off AGE is about, arriving in the migration
+#: that removes it.
+_AGE_LABEL_CACHE_BUG = "label (relation) cache corrupted"
+
+
 def _alembic(*argv: str) -> None:
+    """Run alembic, retrying ONCE and only on AGE's label cache bug.
+
+    Each run is a new subprocess and therefore a new backend with an empty
+    label cache, which is what makes the retry meaningful rather than
+    hopeful. `upgrade head` and `downgrade base` both resume from whatever
+    `alembic_version` says, so a partially applied first attempt is not a
+    problem for the second.
+
+    Matched on that exact message and nothing else. A blanket retry would
+    turn a real migration failure into an intermittent one, which is a worse
+    place to be than a red run.
+    """
     env = {**os.environ, "ECHO_MEMORY_DATABASE_URL": DATABASE_URL}
-    subprocess.run([sys.executable, "-m", "alembic", *argv], cwd=REPO_ROOT, env=env, check=True)
+    for attempt in (1, 2):
+        done = subprocess.run(
+            [sys.executable, "-m", "alembic", *argv],
+            cwd=REPO_ROOT, env=env, capture_output=True, text=True,
+            check=False,  # the retry decides, not subprocess
+        )
+        if done.returncode == 0:
+            return
+        output = (done.stdout or "") + (done.stderr or "")
+        if attempt == 1 and _AGE_LABEL_CACHE_BUG in output:
+            continue
+        raise subprocess.CalledProcessError(
+            done.returncode, done.args, done.stdout, done.stderr
+        )
 
 
 @pytest.fixture

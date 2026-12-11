@@ -13,7 +13,19 @@ config = context.config
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-database_url = os.environ.get("ECHO_MEMORY_DATABASE_URL")
+# A url the CALLER set wins over the environment. It used to be the other way
+# round, unconditionally, and that is a worse default than it looks: a caller
+# that builds a config and sets `sqlalchemy.url` on it - `cli/initdb._config`
+# does, and echo-mem-cloud drives it per tenant - had its url silently
+# replaced by whatever `ECHO_MEMORY_DATABASE_URL` happened to hold in that
+# process. Migrating the wrong database is not a failure anything reports.
+#
+# `alembic upgrade head` from a clone still reads the environment, because
+# alembic.ini sets no url at all, so nothing is lost by preferring the
+# explicit one.
+database_url = config.get_main_option("sqlalchemy.url") or os.environ.get(
+    "ECHO_MEMORY_DATABASE_URL"
+)
 if database_url:
     # force the psycopg3 dialect: pyproject depends on psycopg[binary]>=3, not psycopg2
     if database_url.startswith("postgresql://"):

@@ -133,7 +133,22 @@ def run(args, config, conn) -> int:
         print(f"error: {e}")
         return 1
 
-    erasure.vacuum(conn, group_id)
+    # The vacuum runs inside a try for a reason specific to this command:
+    # `erase()` has already committed and there is no undo. An exception here
+    # used to escape as a traceback printed INSTEAD of the summary below, so
+    # the one run where something went wrong was the one run that never told
+    # the operator what had been erased.
+    #
+    # `erasure.vacuum`'s docstring says a failure "leaves the data logically
+    # erased and physically recoverable by someone with the raw files, so it
+    # is reported rather than swallowed". That is still true: the report is
+    # the paragraph below the summary, and the exit status is 1. What changes
+    # is that reporting it no longer costs the receipt.
+    vacuum_error: Exception | None = None
+    try:
+        erasure.vacuum(conn, group_id)
+    except Exception as e:  # noqa: BLE001 - reported, never swallowed
+        vacuum_error = e
 
     print(
         f"Erased {result['edges']} fact(s) and {result['nodes']} entit(y/ies) "
@@ -153,4 +168,16 @@ def run(args, config, conn) -> int:
         "\nBackups taken before now still contain this data, and restoring one "
         "brings it back. Replay the erasure after any restore."
     )
+    if vacuum_error is not None:
+        print(
+            f"\nerror: the erasure committed but the vacuum did not run: "
+            f"{vacuum_error}\n"
+            f"The rows are gone from every query. Postgres does not zero a "
+            f"page on DELETE, so until a vacuum runs their bytes remain in "
+            f"the table files and are recoverable by anyone with those files. "
+            f"Run `VACUUM` over {group_id}'s tables, or re-run this command "
+            f"with the same arguments - the erasure is idempotent and will "
+            f"reach the vacuum with nothing left to delete."
+        )
+        return 1
     return 0

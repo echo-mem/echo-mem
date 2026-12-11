@@ -532,8 +532,15 @@ def _add_project_parsers(sub) -> None:
     idx_build = index_sub.add_parser(
         "build", help="rebuild segments from Postgres",
     )
+    # `group_ids`, not `scope`. The global `--scope solo|shared` above takes
+    # that dest, and a positional with the same one silently overwrites it:
+    # `echo-memory --scope shared index build` parsed to `scope=[]`, which
+    # every reader of args.scope then read as "no scopes named", so it built
+    # EVERY scope while the operator had named one. The metavar keeps the
+    # help and the command line unchanged; only the attribute moves.
     idx_build.add_argument(
-        "scope", nargs="*", help="group ids to build (default: every scope)",
+        "group_ids", nargs="*", metavar="scope",
+        help="group ids to build (default: every scope)",
     )
     idx_build.add_argument(
         "--stale",
@@ -553,7 +560,7 @@ def _add_project_parsers(sub) -> None:
             "Run it before trusting the index with reads"
         ),
     )
-    idx_verify.add_argument("scope", nargs="*")
+    idx_verify.add_argument("group_ids", nargs="*", metavar="scope")
     idx_verify.add_argument(
         "--trials", type=int, default=50, help="queries per scope (default: 50)",
     )
@@ -563,7 +570,7 @@ def _add_project_parsers(sub) -> None:
     idx_prune = index_sub.add_parser(
         "prune", help="remove superseded segment files, never the live one",
     )
-    idx_prune.add_argument("scope", nargs="*")
+    idx_prune.add_argument("group_ids", nargs="*", metavar="scope")
     idx_prune.add_argument(
         "--keep",
         type=int,
@@ -1200,7 +1207,7 @@ def main(argv: list[str] | None = None) -> int:
             conn = connect(config.database_url)
             failed: list[tuple[str, str]] = []
             built = index_cmd.build(
-                conn, root, list(args.scope), only_stale=args.stale,
+                conn, root, list(args.group_ids), only_stale=args.stale,
                 failed=failed,
             )
             print(index_cmd.render_build(built, failed), end="")
@@ -1210,7 +1217,7 @@ def main(argv: list[str] | None = None) -> int:
             from echo_memory.index import verify as index_verify
 
             conn = connect(config.database_url)
-            wanted = list(args.scope) or [
+            wanted = list(args.group_ids) or [
                 s.group_id for s in index_cmd.status(conn, root)
             ]
             reports = [
@@ -1224,7 +1231,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.index_command == "prune":
             conn = connect(config.database_url)
-            wanted = list(args.scope) or [
+            wanted = list(args.group_ids) or [
                 s.group_id for s in index_cmd.status(conn, root)
             ]
             removed = index_cmd.prune(root, wanted, keep=args.keep)
