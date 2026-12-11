@@ -77,9 +77,9 @@ def _texts(conn, edge_ids: list[str]) -> list[str]:
     if not edge_ids:
         return []
     rows = conn.execute(
-        """SELECT (properties ->> '"fact"'::agtype)
-             FROM "echo_memory"."FACT"
-            WHERE id = ANY(%s::text[]::graphid[])""",
+        """SELECT fact
+             FROM public.graph_edge
+            WHERE edge_id = ANY(%s::text[]::bigint[])""",
         (edge_ids,),
     ).fetchall()
     return [r[0] for r in rows]
