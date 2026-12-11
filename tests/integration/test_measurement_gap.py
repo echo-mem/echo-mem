@@ -8,15 +8,12 @@ to a terminal and type a CLI command. `write_episode` fires dozens of times a
 day precisely because an agent can call it inline. See the CEO plan
 2026-08-23-close-the-measurement-gap.md."""
 
-import json
-
 import pytest
 from fake_embedder import REFERENCE, VectorEmbedder, unit_vector_at_angle
 
 from echo_memory import server
 from echo_memory.cli.main import main
 from echo_memory.infra.config import Config
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.trial import check, observations
 
@@ -205,15 +202,19 @@ def test_other_observation_kinds_still_raise_on_conflict(migrated_db):
     # worked only because nothing checked them - the same gap that let the
     # trial's one recorded duplicate be a pair from two different scopes.
     group = "g"
+    # `_node_in_group` reads `graph_node`, which is the one copy of a node, so
+    # this insert is the whole of the create - the same row every real writer
+    # produces. A node that is not really in `g` raises "not in g" and the
+    # test fails for a reason that has nothing to do with what it checks.
     ids = [
-        str(value)
-        for value in conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                CREATE (a:Node {{name: 'one', group_id: $gid}}),
-                       (b:Node {{name: 'two', group_id: $gid}})
-                RETURN id(a), id(b) $$, %s) AS (a agtype, b agtype)""",
-            (json.dumps({"gid": group}),),
-        ).fetchone()
+        str(row[0])
+        for row in conn.execute(
+            """INSERT INTO public.graph_node (node_id, group_id, name, type)
+               VALUES (nextval('public.graph_node_id_seq'), %s, 'one', 'thing'),
+                      (nextval('public.graph_node_id_seq'), %s, 'two', 'thing')
+            RETURNING node_id""",
+            (group, group),
+        ).fetchall()
     ]
     pair = observations.sort_pair(ids)
     observations.record(conn, group, observations.NOT_DUPLICATE, "distinct", node_ids=pair)

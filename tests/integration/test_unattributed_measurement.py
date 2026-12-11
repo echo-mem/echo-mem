@@ -2,23 +2,23 @@
 
 `unattributed_facts` counted only `agent_id = 'unknown'`, the literal string
 migration 0003 backfilled. A fact written with no agent_id at all is a
-different shape: Apache AGE drops a null-valued property at CREATE, so the key
-is absent rather than null, and an equality test against 'unknown' never
-matches it.
+different shape: Apache AGE, which held the graph then, dropped a null-valued
+property at CREATE, so the key was absent rather than null, and an equality
+test against 'unknown' never matched it.
 
 Thirty such facts sat in the author's own store while `echo-memory health`
 reported "every fact has a recorded author" and the criterion 6 gate's
 `unattributed == 0` condition passed. A blind spot in the tool built to do the
 measuring is worse than no measurement: it reads as a clean bill of health.
 
-`IS NULL` in AGE matches an absent key as well as a null value, so one clause
-covers both shapes."""
+On `graph_edge` the second shape is a real SQL NULL in a nullable column, so
+one `IS NULL` clause still covers both shapes - for a different reason than it
+used to."""
 
 from fake_embedder import REFERENCE, VectorEmbedder
 
 from echo_memory import server
 from echo_memory.infra.config import Config
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.trial.check import unattributed_facts
 
 FACT = "a fact whose writer was never recorded"
@@ -55,17 +55,16 @@ def _write_fact(session_id="session-1", subject="probe", fact=FACT):
 
 
 def _set_agent(conn, edge_id, value):
-    """`value=None` removes the key, reproducing what a pre-agent_id server
-    wrote; a string sets it, reproducing the 0003 placeholder."""
-    conn.execute("LOAD 'age'")
-    conn.execute('SET search_path = ag_catalog, "$user", public')
-    clause = "REMOVE e.agent_id" if value is None else f"SET e.agent_id = '{value}'"
+    """`value=None` nulls the column, reproducing what a pre-agent_id server
+    wrote; a string sets it, reproducing the 0003 placeholder.
+
+    Both shapes land on `graph_edge`, which is the one copy of the fact and
+    where `unattributed_facts` counts them. A NULL `agent_id` is the second of
+    the two shapes the counter's one clause covers.
+    """
     conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->() WHERE id(e) = {int(edge_id)}
-            {clause}
-            RETURN id(e)
-        $$) AS (n agtype)"""
+        "UPDATE public.graph_edge SET agent_id = %s WHERE edge_id = %s::bigint",
+        (value, edge_id),
     )
 
 

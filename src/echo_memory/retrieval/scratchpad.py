@@ -42,16 +42,12 @@ what the conversation is *about*.
 
 from __future__ import annotations
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
-
 #: How many facts a scratchpad carries by default. LIGHT compresses its own
 #: to a 15K token budget; at this store's fact lengths that is some hundreds
 #: of facts, and a conversation's worth of current belief is usually far
 #: fewer. Small on purpose: the whole argument for a scratchpad is that it is
 #: cheaper than the context it replaces.
 DEFAULT_FACTS = 40
-
-_GROUP = """(properties ->> '"group_id"'::agtype)"""
 
 
 def scratchpad(
@@ -75,7 +71,7 @@ def scratchpad(
     Returns dicts shaped like `query_memory`'s facts, so a caller can put the
     two together without knowing which produced which.
     """
-    # A second copy of query_memory.live_clause, and the only reason it is a
+    # A second copy of query_memory.live_clause_sql, and the only reason it is a
     # copy is the parameter style: that one interpolates the instant as an
     # integer because its statements bind positionally and psycopg allows
     # positional or named in one statement but not both. This statement is
@@ -87,12 +83,11 @@ def scratchpad(
     # the instant is excluded by both. A change to one is a change to what
     # "the past" means and has to reach the other.
     live = (
-        "(e.properties ->> '\"t_invalid\"'::agtype) IS NULL"
+        "e.t_invalid IS NULL"
         if as_of is None
         else (
-            "(e.properties ->> '\"t_valid\"'::agtype)::bigint <= %(as_of)s "
-            "AND ((e.properties ->> '\"t_invalid\"'::agtype) IS NULL "
-            "     OR (e.properties ->> '\"t_invalid\"'::agtype)::bigint > %(as_of)s)"
+            "e.t_valid <= %(as_of)s "
+            "AND (e.t_invalid IS NULL OR e.t_invalid > %(as_of)s)"
         )
     )
     named = ""
@@ -104,19 +99,18 @@ def scratchpad(
             # who asked for two named entities and got none.
             return []
         named = """
-            AND (a.properties ->> '"name"'::agtype = ANY(%(about)s)
-                 OR b.properties ->> '"name"'::agtype = ANY(%(about)s))"""
+            AND (a.name = ANY(%(about)s) OR b.name = ANY(%(about)s))"""
         params["about"] = list(about)
 
     rows = conn.execute(
         f"""
         WITH live_facts AS (
-            SELECT e.id, e.start_id, e.end_id,
-                   (e.properties ->> '"fact"'::agtype) AS fact,
-                   (e.properties ->> '"t_valid"'::agtype)::bigint AS t_valid,
-                   (e.properties ->> '"agent_id"'::agtype) AS agent_id
-              FROM {GRAPH}."FACT" e
-             WHERE {_GROUP.replace("properties", "e.properties")} = %(gid)s
+            SELECT e.edge_id AS id, e.start_id, e.end_id,
+                   e.fact     AS fact,
+                   e.t_valid  AS t_valid,
+                   e.agent_id AS agent_id
+              FROM public.graph_edge e
+             WHERE e.group_id = %(gid)s
                AND {live}
         ),
         degree AS (
@@ -127,12 +121,12 @@ def scratchpad(
             ) touched GROUP BY node
         )
         SELECT f.id::text, f.fact, f.t_valid, f.agent_id,
-               (a.properties ->> '"name"'::agtype) AS source,
-               (b.properties ->> '"name"'::agtype) AS target,
+               a.name AS source,
+               b.name AS target,
                (coalesce(da.n, 0) + coalesce(db.n, 0)) AS centrality
           FROM live_facts f
-          JOIN {GRAPH}."Node" a ON a.id = f.start_id
-          JOIN {GRAPH}."Node" b ON b.id = f.end_id
+          JOIN public.graph_node a ON a.node_id = f.start_id
+          JOIN public.graph_node b ON b.node_id = f.end_id
           LEFT JOIN degree da ON da.node = f.start_id
           LEFT JOIN degree db ON db.node = f.end_id
          WHERE TRUE {named}

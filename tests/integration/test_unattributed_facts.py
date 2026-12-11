@@ -2,9 +2,11 @@
 
 Thirty facts in the author's own store carry no `agent_id` key. They were
 written by a long-lived MCP server process that imported this package before
-`agent_id` existed on 2026-08-23 and kept running until 2026-09-03; Apache AGE
-drops a null-valued property at CREATE, so the key is absent rather than null,
-which is why migration 0007's `WHERE e.agent_id = 'unknown'` never matched them.
+`agent_id` existed on 2026-08-23 and kept running until 2026-09-03; Apache AGE,
+which held the graph then, dropped a null-valued property at CREATE, so the key
+was absent rather than null, which is why migration 0007's `WHERE e.agent_id =
+'unknown'` never matched them. Those facts are rows in `graph_edge` now and
+their missing writer is a SQL NULL in `agent_id`.
 
 Until 2026-09-07 `record_recall_save` answered such a fact with "no fact <id>
 in this scope - pass the fact_id from a query_memory result, not a remembered
@@ -19,7 +21,6 @@ from fake_embedder import REFERENCE, VectorEmbedder
 
 from echo_memory import server
 from echo_memory.infra.config import Config
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.ingestion.write_episode import ValidationError, write_episode
 
 FACT = "a fact whose writer was never recorded"
@@ -45,15 +46,13 @@ def _write_fact():
 
 
 def _strip_agent_id(conn, edge_id):
-    """Reproduce what the stale server wrote: the key absent, not null."""
-    conn.execute("LOAD 'age'")
-    conn.execute('SET search_path = ag_catalog, "$user", public')
+    """Reproduce what the stale server wrote: no writer recorded at all."""
+    # `graph_edge.agent_id` is the one copy and `server._agent_of` reads it.
+    # It is a nullable column, so a SQL NULL is the condition the absent AGE
+    # key used to be - see `reattribute.agent_evidence`.
     conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->() WHERE id(e) = {int(edge_id)}
-            REMOVE e.agent_id
-            RETURN id(e)
-        $$) AS (n agtype)"""
+        "UPDATE public.graph_edge SET agent_id = NULL WHERE edge_id = %s::bigint",
+        (edge_id,),
     )
 
 
@@ -112,8 +111,9 @@ def test_an_unattributed_fact_cannot_evidence_a_cross_tool_save(migrated_db):
 
 
 def test_writing_a_fact_without_an_agent_id_is_refused(migrated_db):
-    """AGE drops a null property silently, so nothing downstream would notice.
-    The write has to fail where the value is lost."""
+    """A null agent_id lands as a NULL column, which is exactly the state the
+    stale server left thirty facts in, so nothing downstream would notice. The
+    write has to fail where the value is lost."""
     config = _serve(migrated_db)
     with server._state.pool.connection() as conn:
         result = write_episode(
@@ -199,12 +199,8 @@ def test_an_ambiguity_deferral_leaves_no_orphan_node(migrated_db):
     assert not result.get("edges_created")
 
     with server._state.pool.connection() as conn:
-        conn.execute("LOAD 'age'")
-        conn.execute('SET search_path = ag_catalog, "$user", public')
         rows = conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH (n) WHERE n.name = 'bystander' RETURN id(n)
-            $$) AS (i agtype)"""
+            "SELECT node_id::text FROM public.graph_node WHERE name = 'bystander'"
         ).fetchall()
 
     assert rows == [], (

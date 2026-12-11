@@ -79,19 +79,13 @@ def unreturned(conn, group_ids: list[str], days: int = 30) -> dict:
     see reads recorded since. A shorter history reads as a larger unreturned
     share, which is a floor on the estimate rather than a measurement of decay.
     """
-    import json as _json
-
-    from echo_memory.infra.db import GRAPH_NAME as GRAPH
-
     active = {
         str(edge_id)
         for group_id in group_ids
         for (edge_id,) in conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH ()-[e:FACT]->()
-                WHERE e.group_id = $g AND e.t_invalid IS NULL
-                RETURN id(e) $$, %s) AS (i agtype)""",
-            (_json.dumps({"g": group_id}),),
+            """SELECT edge_id FROM public.graph_edge
+                WHERE group_id = %s AND t_invalid IS NULL""",
+            (group_id,),
         ).fetchall()
     }
     if not active:

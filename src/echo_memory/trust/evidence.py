@@ -131,7 +131,7 @@ def link(conn, group_id: str, edge_id: str, evidence_id: str) -> None:
         )
     conn.execute(
         """INSERT INTO public.fact_evidence (edge_id, evidence_id, group_id)
-           VALUES (%s::graphid, %s, %s)
+           VALUES (%s::bigint, %s, %s)
            ON CONFLICT DO NOTHING""",
         (edge_id, evidence_id, group_id),
     )
@@ -179,7 +179,7 @@ def for_fact(conn, group_id: str, edge_id: str) -> list[dict]:
                   e.received_at, fe.linked_at
              FROM public.fact_evidence fe
              JOIN public.evidence e ON e.id = fe.evidence_id
-            WHERE fe.group_id = %s AND fe.edge_id = %s::graphid
+            WHERE fe.group_id = %s AND fe.edge_id = %s::bigint
             ORDER BY e.received_at DESC, e.id""",
         (group_id, edge_id),
     ).fetchall()
@@ -225,7 +225,7 @@ def count_for(conn, group_id: str, edge_ids: list[str]) -> dict[str, int]:
         """SELECT fe.edge_id::text, count(*)
              FROM public.fact_evidence fe
             WHERE fe.group_id = %s
-              AND fe.edge_id = ANY(%s::text[]::graphid[])
+              AND fe.edge_id = ANY(%s::text[]::bigint[])
             GROUP BY 1""",
         (group_id, list(edge_ids)),
     ).fetchall()

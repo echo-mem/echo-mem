@@ -24,13 +24,11 @@ a thing to withhold from the person whose data it is."""
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
 
 from echo_memory.cli import adopt
 from echo_memory.cli.graph import fetch_graph
 from echo_memory.graph import communities
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.project import UNKNOWN as UNKNOWN_AGENT
 from echo_memory.trial import check as trial_check
 from echo_memory.trial import reads as trial_reads
@@ -72,12 +70,9 @@ def _writers(conn, group_ids: list[str]) -> dict[str, int]:
     """Facts written per agent id, read from the graph rather than from
     `fetch_graph`, whose rows do not carry the author."""
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH ()-[e:FACT]->()
-            WHERE e.group_id IN $gids AND e.t_invalid IS NULL
-            RETURN e.agent_id
-        $$, %s) AS (agent_id agtype)""",
-        (json.dumps({"gids": list(group_ids)}),),
+        """SELECT agent_id FROM public.graph_edge
+            WHERE group_id = ANY(%s) AND t_invalid IS NULL""",
+        (list(group_ids),),
     ).fetchall()
     counts: dict[str, int] = {}
     for (agent_id,) in rows:
@@ -86,7 +81,10 @@ def _writers(conn, group_ids: list[str]) -> dict[str, int]:
         # that. Apache AGE drops a null-valued property at CREATE, so this is
         # the shape a fact written without an author actually has. Fold it into
         # the same placeholder migration 0003 used, so one name means one thing.
-        name = UNKNOWN_AGENT if agent_id is None else str(agent_id).strip('"')
+        # `agent_id` is a text column. `server._agent_of` stopped
+        # stripping it for the reason that applies here too: a quote in an
+        # agent name is data, not agtype packaging.
+        name = UNKNOWN_AGENT if agent_id is None else str(agent_id)
         counts[name] = counts.get(name, 0) + 1
     return counts
 
@@ -120,7 +118,7 @@ def stale_writer(conn, group_ids: list[str]) -> str | None:
             WHERE ae.group_id = ANY(%s)
               AND (ae.writer_version IS NOT NULL
                    OR (m.occurred_at IS NOT NULL AND ae."timestamp" > m.occurred_at))
-            ORDER BY ae."timestamp" DESC LIMIT 1""",
+            ORDER BY ae."timestamp" DESC, ae.id DESC LIMIT 1""",
         (group_ids,),
     ).fetchone()
     if row is None or row[0] == __writer_version__:

@@ -14,7 +14,6 @@ erasure accounts for must not read as evidence removal.
 
 from __future__ import annotations
 
-import json
 import os
 
 import pytest
@@ -22,7 +21,6 @@ from fake_embedder import REFERENCE, VectorEmbedder
 from hash_embedder import HashEmbedder
 
 from echo_memory import attestation, erasure
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.write_episode import write_episode
 
@@ -45,12 +43,23 @@ def _write(conn, fact: str, source: str = "billing", target: str = "Razorpay") -
 
 def _set_property(conn, edge_id: str, key: str, value: str) -> None:
     """Edit a fact the way somebody with SQL access would: straight at the
-    table, with nothing in this package involved."""
+    table, with nothing in this package involved.
+
+    One statement, because there is one copy of the graph. `claims_of` reads
+    `public.graph_edge`, which is also what every retrieval path serves from,
+    so this is the edit a tamper has to make to change what the store says.
+
+    While AGE was still the system of record this had to write both copies,
+    and the asymmetry was worth stating: an edit to AGE alone was invisible to
+    attestation AND to every reader, so it changed nothing anyone saw, while
+    an edit to `graph_edge` alone changed what readers serve and WAS caught.
+    Nothing is served from a copy the digest does not cover - which is now
+    structural rather than a property of the transition, because there is no
+    other copy.
+    """
     conn.execute(
-        f"""UPDATE {GRAPH}."FACT"
-               SET properties = properties || ('{{"{key}": "{value}"}}')::agtype
-             WHERE id = %s::graphid""",
-        (edge_id,),
+        f"UPDATE public.graph_edge SET {key} = %s WHERE edge_id = %s::bigint",
+        (value, edge_id),
     )
 
 
@@ -66,7 +75,7 @@ def test_a_written_fact_is_attested_without_being_asked(migrated_db):
 
         row = conn.execute(
             "SELECT seq, prev_digest, digest FROM public.fact_attestation "
-            "WHERE edge_id = %s::graphid",
+            "WHERE edge_id = %s::bigint",
             (edge_id,),
         ).fetchone()
 
@@ -171,12 +180,12 @@ def test_moving_an_edge_to_another_entity_is_detected(migrated_db):
         edge_id = _write(conn, "billing uses Razorpay")
         _write(conn, "payments use Stripe", source="payments", target="Stripe")
 
+        # Straight at the table, for the reason in `_set_property`.
         conn.execute(
-            f"""UPDATE {GRAPH}."FACT" SET end_id = (
-                    SELECT id FROM {GRAPH}."Node"
-                     WHERE (properties ->> '"name"'::agtype) = 'Stripe'
-                       AND (properties ->> '"group_id"'::agtype) = %s)
-                 WHERE id = %s::graphid""",
+            """UPDATE public.graph_edge SET end_id = (
+                    SELECT node_id FROM public.graph_node
+                     WHERE name = 'Stripe' AND group_id = %s)
+                 WHERE edge_id = %s::bigint""",
             (GROUP, edge_id),
         )
 
@@ -232,11 +241,9 @@ def test_supersession_is_not_tampering(migrated_db):
     with connect(migrated_db) as conn:
         edge_id = _write(conn, "billing uses Razorpay")
         conn.execute(
-            f"""UPDATE {GRAPH}."FACT"
-                   SET properties = properties ||
-                       ('{{"t_invalid": ' || extract(epoch FROM now())::bigint::text
-                        || '}}')::agtype
-                 WHERE id = %s::graphid""",
+            """UPDATE public.graph_edge
+                   SET t_invalid = extract(epoch FROM now())::bigint
+                 WHERE edge_id = %s::bigint""",
             (edge_id,),
         )
 
@@ -258,7 +265,7 @@ def test_a_recorded_mutation_is_labelled_rather_than_called_tampering(migrated_d
                    (group_id, session_id, writer_version, mutation_type,
                     affected_edge_ids, summary)
                VALUES (%s, 's1', '0.0.0', 'entity_resolved',
-                       %s::text[]::graphid[], 'agent_id corrected by hand')""",
+                       %s::text[]::bigint[], 'agent_id corrected by hand')""",
             (GROUP, [edge_id]),
         )
 
@@ -296,7 +303,9 @@ def test_a_fact_that_vanished_with_no_erasure_is_reported(migrated_db):
     finding: a fact gone from the graph with no erasure recorded anywhere."""
     with connect(migrated_db) as conn:
         edge_id = _write(conn, "billing uses Razorpay")
-        conn.execute(f'DELETE FROM {GRAPH}."FACT" WHERE id = %s::graphid', (edge_id,))
+        conn.execute(
+            "DELETE FROM public.graph_edge WHERE edge_id = %s::bigint", (edge_id,)
+        )
 
         out = attestation.report(conn, GROUP)
 
@@ -369,56 +378,79 @@ def test_backfill_attests_what_predates_it_and_says_so(migrated_db):
 
 
 def test_attesting_a_fact_that_is_not_there_is_refused(migrated_db):
-    with connect(migrated_db) as conn, \
+    """Inside a transaction, because `attest` now requires one.
+
+    It takes a transaction-scoped advisory lock so two writers cannot read
+    the same chain head, and on an autocommit connection that lock is
+    released by the statement that takes it. `graphlock.require_transaction`
+    refuses rather than pretending, so a bare call raises about the missing
+    transaction before it can say anything about the missing fact.
+    """
+    with connect(migrated_db) as conn, conn.transaction(), \
             pytest.raises(attestation.AttestationError, match="no fact"):
+        attestation.attest(conn, GROUP, "999999")
+
+
+def test_attesting_outside_a_transaction_is_refused(migrated_db):
+    """The contract itself, pinned where somebody will read it.
+
+    Without this, the only record that `attest` needs a transaction is a
+    line inside `graphlock`, and the next caller to get it wrong finds out
+    from a RuntimeError in production rather than from a test.
+    """
+    with connect(migrated_db) as conn, \
+            pytest.raises(RuntimeError, match="needs an open transaction"):
         attestation.attest(conn, GROUP, "999999")
 
 
 # --- the two readers must agree, forever ---------------------------------
 
 
-def _claims_through_cypher(conn, group_id: str, edge_id: str) -> dict:
-    """What `claims_of` used to do, kept here on purpose.
+def _claims_read_without_a_decoder(conn, group_id: str, edge_id: str) -> dict:
+    """A second reader of the same two tables, kept here on purpose.
 
-    `claims_of` reads the edge and node tables now, because asking through
-    Cypher left the pattern unbound and AGE expanded every FACT edge in the
-    graph before filtering by id: 6.785 ms against 0.694 ms at 5,807 edges, on
-    the write path, once per fact.
+    `claims_of` used to have a Cypher twin that this compared it against.
+    Asking through Cypher left the pattern unbound and AGE expanded every FACT
+    edge in the graph before filtering by id - 6.785 ms against 0.694 ms at
+    5,807 edges, on the write path, once per fact - so the reader moved onto
+    the tables. The two reads did not return the same bytes either: Cypher
+    returned JSON quoted agtype and `->>` returned raw text, and 51 of 63
+    fields differed in their raw form across facts containing newlines,
+    quotes, backslashes, unicode, tabs and JSON-looking text. They agreed once
+    decoded, and that agreement is what made the move safe.
 
-    The two reads do not return the same bytes. Cypher returns JSON quoted
-    agtype and `->>` returns raw text, and 51 of 63 fields differ in their raw
-    form across facts containing newlines, quotes, backslashes, unicode, tabs
-    and JSON-looking text. They agree once decoded, and that agreement is what
-    makes the change safe, because this function feeds the digest.
+    AGE holds nothing now, so there is no second store to ask. The second
+    reader is this one: the same columns in their native types, with no
+    `::text` round trip and no decoder. That is still worth having, because
+    `claims_of` casts every covered property to text and puts it back through
+    `_decoded`, and a fidelity bug would live in exactly that round trip.
+    Without this the failure mode is silent and total: every fact in every
+    store reports as altered, and nothing says why.
 
-    So the old reader lives in the test rather than in the module. If either
-    side drifts, this fails. Without it the failure mode is silent and total:
-    every fact in every store reports as altered, and nothing says why.
+    One disagreement is deliberate and must stay: `_decoded` maps the four
+    characters `null` to None, so a fact whose text IS `null` reads as None
+    through `claims_of` and as "null" here. Every stored digest depends on
+    that mapping, so HOSTILE_FACTS does not contain it.
     """
+    props = ", ".join(f"e.{key}" for key in attestation.COVERED)
     row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a)-[e:FACT]->(b)
-            WHERE id(e) = $eid AND e.group_id = $gid
-            RETURN a.name, b.name, e.relation_type, e.fact, e.confidence,
-                   e.causal_hint, e.t_valid, e.agent_id, e.project,
-                   e.provenance
-        $$, %s) AS (source agtype, target agtype, relation_type agtype,
-                     fact agtype, confidence agtype, causal_hint agtype,
-                     t_valid agtype, agent_id agtype, project agtype,
-                     provenance agtype)""",
-        (json.dumps({"eid": int(edge_id), "gid": group_id}),),
+        f"""SELECT a.name, b.name, {props},
+                   e.provenance ->> 'session_id'
+              FROM public.graph_edge e
+              JOIN public.graph_node a ON a.node_id = e.start_id
+              JOIN public.graph_node b ON b.node_id = e.end_id
+             WHERE e.edge_id = %s::bigint
+               AND e.group_id = %s""",
+        (str(edge_id), group_id),
     ).fetchone()
     assert row is not None
-    values = [attestation._value(x) for x in row]
-    covered = dict(zip(attestation.COVERED, values[2:9], strict=True))
-    provenance = values[9] or {}
+    covered = dict(zip(attestation.COVERED, row[2:-1], strict=True))
     return {
         "group_id": group_id,
-        "source": values[0],
-        "target": values[1],
+        "source": row[0],
+        "target": row[1],
         **covered,
-        "session_id": provenance.get("session_id")
-        if isinstance(provenance, dict) else None,
+        "session_id": row[-1],
     }
 
 
@@ -457,10 +489,10 @@ def test_both_readers_decode_a_fact_identically(migrated_db):
         assert edge_id != "None", f"{name} was not stored: {out}"
 
         from_tables = attestation.claims_of(conn, GROUP, edge_id)
-        from_cypher = _claims_through_cypher(conn, GROUP, edge_id)
-        assert from_tables == from_cypher, (
+        undecoded = _claims_read_without_a_decoder(conn, GROUP, edge_id)
+        assert from_tables == undecoded, (
             f"the readers disagree on {name!r}: "
-            f"{ {k: (from_tables.get(k), from_cypher.get(k)) for k in set(from_tables) | set(from_cypher) if from_tables.get(k) != from_cypher.get(k)} }"
+            f"{ {k: (from_tables.get(k), undecoded.get(k)) for k in set(from_tables) | set(undecoded) if from_tables.get(k) != undecoded.get(k)} }"
         )
 
 

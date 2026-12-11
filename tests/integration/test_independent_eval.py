@@ -155,15 +155,11 @@ def test_coverage_says_pooled_until_the_grid_is_complete(conn):
     for edge_id in independent.pool(conn, question["id"]):
         independent.judge(conn, question["id"], edge_id, False)
     # Everything the configuration did not return, too.
-    import json as _json
-
-    from echo_memory.infra.db import GRAPH_NAME as GRAPH
     every = [
         str(r[0]) for r in conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH ()-[e:FACT]->() WHERE e.group_id = $g AND e.t_invalid IS NULL
-                RETURN id(e) $$, %s) AS (i agtype)""",
-            (_json.dumps({"g": GROUP}),),
+            """SELECT e.edge_id FROM public.graph_edge e
+                WHERE e.group_id = %s AND e.t_invalid IS NULL""",
+            (GROUP,),
         ).fetchall()
     ]
     for edge_id in every:

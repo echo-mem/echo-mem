@@ -23,7 +23,7 @@ is the version that stays correct."""
 import time
 from typing import Any
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
+from echo_memory.index import graph_reader
 from echo_memory.infra.logging import get_logger
 from echo_memory.ingestion.write_episode import CAUSE_IS_SOURCE
 from echo_memory.retrieval.query_memory import _fetch_facts
@@ -116,10 +116,10 @@ def _node_names(conn, group_id: str, node_ids: list[str]) -> dict[str, str]:
     if not node_ids:
         return {}
     rows = conn.execute(
-        f"""SELECT n.id::text, (n.properties ->> '"name"'::agtype)
-            FROM {GRAPH}."Node" n
-            WHERE n.id = ANY(SELECT unnest(%s::text[])::graphid)
-              AND (n.properties ->> '"group_id"'::agtype) = %s""",
+        """SELECT n.node_id::text, n.name
+             FROM public.graph_node n
+            WHERE n.node_id = ANY(%s::text[]::bigint[])
+              AND n.group_id = %s""",
         (list(node_ids), group_id),
     ).fetchall()
     return {str(nid): name for nid, name in rows}
@@ -139,26 +139,42 @@ def _causal_step(conn, group_id: str, nodes: list[str], upstream: bool) -> list[
     walking it would grow a chain in a direction causality does not run."""
     if not nodes:
         return []
+
+    # Echo Graph first, when it holds this scope and is exact for now.
+    #
+    # A traversal is all-or-nothing against the CSR: an edge written since the
+    # build creates a path rather than reordering one, so there is no delta to
+    # apply afterwards and `graph_reader` returns None rather than a partial
+    # answer. None is the ordinary case for a scope written to since its last
+    # build, not an error.
+    #
+    # Wiring it HERE rather than in `_walk` is deliberate: `_walk` calls this
+    # once per hop, so one swap moves every hop of every chain, and the parity
+    # tests that compare this function against the CSR cover the walk above it
+    # by construction.
+    from_csr = graph_reader.causal_step(
+        conn, None, group_id, nodes, upstream=upstream, moment=int(time.time()),
+    )
+    if from_csr is not None:
+        return from_csr
     source_is_cause = list(CAUSE_IS_SOURCE)
-    cause = """CASE WHEN (e.properties ->> '"causal_hint"'::agtype) = ANY(%s)
-                    THEN e.start_id ELSE e.end_id END"""
-    effect = """CASE WHEN (e.properties ->> '"causal_hint"'::agtype) = ANY(%s)
-                     THEN e.end_id ELSE e.start_id END"""
+    cause = "CASE WHEN e.causal_hint = ANY(%s) THEN e.start_id ELSE e.end_id END"
+    effect = "CASE WHEN e.causal_hint = ANY(%s) THEN e.end_id ELSE e.start_id END"
     # Walking upstream means finding edges whose EFFECT is a node already
     # reached and taking their cause. Downstream is the mirror.
     known, wanted = (effect, cause) if upstream else (cause, effect)
     rows = conn.execute(
-        f"""SELECT e.id::text,
+        f"""SELECT e.edge_id::text,
                    ({known})::text AS from_node,
                    ({wanted})::text AS to_node,
-                   (e.properties ->> '"causal_hint"'::agtype) AS hint
-            FROM {GRAPH}."FACT" e
-            WHERE (e.properties ->> '"group_id"'::agtype) = %s
-              AND (e.properties ->> '"t_invalid"'::agtype) IS NULL
-              AND (e.properties ->> '"causal_hint"'::agtype) IS NOT NULL
-              AND (e.properties ->> '"causal_hint"'::agtype) <> 'contradicts'
+                   e.causal_hint AS hint
+            FROM public.graph_edge e
+            WHERE e.group_id = %s
+              AND e.t_invalid IS NULL
+              AND e.causal_hint IS NOT NULL
+              AND e.causal_hint <> 'contradicts'
               AND ({known})::text = ANY(%s)
-            ORDER BY e.id""",
+            ORDER BY e.edge_id""",
         # Five placeholders, in the order they appear: the two CASE
         # expressions in SELECT, the group, the same CASE re-bound in WHERE,
         # and the frontier.
@@ -170,14 +186,21 @@ def _causal_step(conn, group_id: str, nodes: list[str], upstream: bool) -> list[
 def _contradictions(conn, group_id: str, nodes: list[str]) -> list[str]:
     if not nodes:
         return []
+    from_csr = graph_reader.contradictions(
+        conn, None, group_id, nodes, moment=int(time.time()),
+    )
+    if from_csr is not None:
+        return from_csr
+    if not nodes:
+        return []
     rows = conn.execute(
-        f"""SELECT e.id::text
-            FROM {GRAPH}."FACT" e
-            WHERE (e.properties ->> '"group_id"'::agtype) = %s
-              AND (e.properties ->> '"t_invalid"'::agtype) IS NULL
-              AND (e.properties ->> '"causal_hint"'::agtype) = 'contradicts'
+        """SELECT e.edge_id::text
+             FROM public.graph_edge e
+            WHERE e.group_id = %s
+              AND e.t_invalid IS NULL
+              AND e.causal_hint = 'contradicts'
               AND (e.start_id::text = ANY(%s) OR e.end_id::text = ANY(%s))
-            ORDER BY e.id""",
+            ORDER BY e.edge_id""",
         (group_id, list(nodes), list(nodes)),
     ).fetchall()
     return [str(edge) for (edge,) in rows]
@@ -312,7 +335,7 @@ def trace_cause(
     wanted = set(contradicting)
     for chain in causes + effects:
         wanted.update(edge for edge, _ in chain)
-    facts = _fetch_facts(conn, sorted(wanted))
+    facts = _fetch_facts(conn, group_id, sorted(wanted))
 
     result: dict[str, Any] = {
         "anchors": matched,

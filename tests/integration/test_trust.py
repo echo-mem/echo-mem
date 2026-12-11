@@ -124,7 +124,7 @@ def test_the_newest_row_is_the_current_state(migrated_db):
 
         assert verify.state_of(conn, GROUP, edge_id) == states.DISPUTED
         (n,) = conn.execute(
-            "SELECT count(*) FROM public.fact_verification WHERE edge_id = %s::graphid",
+            "SELECT count(*) FROM public.fact_verification WHERE edge_id = %s::bigint",
             (edge_id,),
         ).fetchone()
 

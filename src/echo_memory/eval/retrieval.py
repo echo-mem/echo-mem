@@ -76,13 +76,11 @@ computed. Every comparison now carries a paired bootstrap interval, and
 
 from __future__ import annotations
 
-import json
 import random
 import re
 import statistics
 from dataclasses import dataclass, field
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.retrieval.query_memory import query_memory
 
 # Roughly 4 characters per token for English prose. The same constant the read
@@ -349,20 +347,15 @@ def build_cases(
     """
     if shape not in SHAPES:
         raise ValueError(f"shape must be one of {SHAPES}, got {shape!r}")
-    raw = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a:Node)-[e:FACT]->(b:Node)
-            WHERE e.group_id = $gid AND e.t_invalid IS NULL
-            RETURN id(e), id(a), a.name, id(b), b.name, e.fact
-        $$, %s) AS (edge_id agtype, a_id agtype, a agtype,
-                     b_id agtype, b agtype, fact agtype)""",
-        (json.dumps({"gid": group_id}),),
+    rows = conn.execute(
+        """SELECT e.edge_id::text, e.start_id::text, a.name,
+                  e.end_id::text, b.name, e.fact
+             FROM public.graph_edge e
+             JOIN public.graph_node a ON a.node_id = e.start_id
+             JOIN public.graph_node b ON b.node_id = e.end_id
+            WHERE e.group_id = %s AND e.t_invalid IS NULL""",
+        (group_id,),
     ).fetchall()
-    rows = [
-        (str(edge_id), str(a_id), str(a).strip('"'), str(b_id), str(b).strip('"'),
-         str(fact).strip('"'))
-        for edge_id, a_id, a, b_id, b, fact in raw
-    ]
 
     if shape == SHAPE_MULTIHOP:
         return _multihop_cases(rows, limit)
@@ -442,14 +435,11 @@ def corpus_tokens(conn, group_id: str) -> tuple[int, int]:
     everything it holds is the same shape and the same cost.
     """
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a:Node)-[e:FACT]->(b:Node)
-            WHERE e.group_id = $gid AND e.t_invalid IS NULL
-            RETURN e.fact
-        $$, %s) AS (fact agtype)""",
-        (json.dumps({"gid": group_id}),),
+        """SELECT fact FROM public.graph_edge
+            WHERE group_id = %s AND t_invalid IS NULL""",
+        (group_id,),
     ).fetchall()
-    facts = [str(f).strip('"') for (f,) in rows]
+    facts = [f for (f,) in rows]
     return len(facts), sum(len(f) for f in facts) // CHARS_PER_TOKEN
 
 

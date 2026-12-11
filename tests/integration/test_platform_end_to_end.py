@@ -17,7 +17,6 @@ deployment gets all six.
 
 from __future__ import annotations
 
-import json
 from datetime import UTC, datetime
 
 import pytest
@@ -344,15 +343,14 @@ def test_superseding_a_supporting_outcome_weakens_the_lesson(migrated_db):
     assert before, "precondition: a lesson exists before anything is superseded"
     support_before = max(r["support"] for r in before)
 
-    # Supersede one supporting outcome the way the store always does it.
+    # Supersede one supporting outcome the way the store does it: one UPDATE
+    # of `graph_edge.t_invalid`, which is the column `lessons` reads. There is
+    # no second copy to reconcile afterwards - the edge table IS the store -
+    # so this single statement is the whole supersession.
     conn.execute(
-        """SELECT * FROM cypher('echo_memory', $$
-               MATCH ()-[e:FACT]->() WHERE id(e) = $eid
-               SET e.t_invalid = 1
-               RETURN id(e)
-           $$, %s) AS (id agtype)""",
-        (json.dumps({"eid": int(observed[0])}),),
-    ).fetchone()
+        """UPDATE public.graph_edge SET t_invalid = 1 WHERE edge_id = %s::bigint""",
+        (observed[0],),
+    )
 
     after = lessons.candidates(conn, PROD)
     support_after = max((r["support"] for r in after), default=0)

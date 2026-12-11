@@ -1,0 +1,208 @@
+# The MCP surface
+
+The engine registers seven MCP tools over stdio. The hosted endpoint serves a
+subset of them, named below rather than counted: this document lives in the
+engine, and the engine cannot read the cloud repository to check a figure about
+it. A number nothing can verify is the kind this project keeps having to
+withdraw.
+
+Every schema below was read from the live registry
+(`asyncio.run(echo_memory.server.server.list_tools())`) rather than from the
+source, because the source is where a parameter gets added and the registry is
+what an agent actually sees. `tests/unit/test_readme_claims.py` pins the count
+for the same reason.
+
+---
+
+## Connecting a client
+
+```bash
+echo-memory adopt                   # every MCP client on the machine, each with its own agent id
+echo-memory install --for claude    # one client, project scoped: claude, cursor, codex, or all
+echo-memory connect <key>           # the hosted service instead of a local Postgres
+```
+
+### Claude Desktop needs a different shape, and used to be told the wrong one
+
+Claude Code and Cursor accept an HTTP entry:
+
+```json
+{ "type": "http", "url": "https://api.echo-mem.com/mcp",
+  "headers": { "Authorization": "Bearer <key>" } }
+```
+
+**Claude Desktop does not.** It reads that entry, rejects it, writes
+
+```
+Skipped invalid MCP server config entries: [echo-memory]
+```
+
+to `~/Library/Logs/Claude/main.log`, and starts with no memory at all. Until
+0.6.3 `echo-memory connect` wrote the HTTP entry to every client and printed
+`replaced Claude Desktop`, so the failure was invisible: the command reported
+success and the symptom arrived days later as "it does not remember anything",
+with nothing connecting the two.
+
+Desktop now gets a stdio bridge instead, written for you:
+
+```json
+{ "command": "/abs/path/to/node",
+  "args": ["/abs/path/to/npx-cli.js", "-y", "mcp-remote@0.16.7",
+           "https://api.echo-mem.com/mcp",
+           "--header", "Authorization:${AUTH}"],
+  "env": { "AUTH": "Bearer <key>" } }
+```
+
+Three details are deliberate. The paths are absolute because Desktop launches
+servers without a login shell, so a node installed by fnm, nvm or Homebrew is
+not on the PATH it inherits. The token is in `env` rather than `args` because
+an argument vector is visible to every process through `ps`. And `mcp-remote`
+is pinned rather than `@latest`, which resolves at every client launch and
+would break every install at once on one bad upstream release.
+
+Desktop therefore needs Node 18+. Claude Code does not.
+
+---
+
+## The tools
+
+`scope` is `"solo"` or `"shared"` on a self-hosted install and raises on
+anything else. Hosted keys resolve it against the account and its memories.
+
+### `write_episode`
+
+| | |
+|---|---|
+| required | `scope`, `session_id`, `entities`, `facts` |
+| optional | `entity_resolutions`, `assume_new` (default `false`) |
+
+A fact is `{source, target, relation_type, fact, confidence}` where `source`
+and `target` must both name an entity in the same call, and `confidence` is one
+of **`extracted`**, **`inferred`**, **`ambiguous`**. An optional `causal_hint`
+takes one of `caused_by`, `led_to`, `enabled_by`, `blocked_by`, `contradicts`,
+or is omitted; a value outside that set is refused rather than dropped, because
+a hint nothing can traverse makes a fact read as causally typed while answering
+nothing.
+
+**A write that returns is not a write that stored.** Three outcomes come back
+with no exception:
+
+- `stored: false, not_stored: "deferred"` — an entity mention matched several
+  existing nodes and the call wrote nothing. Resolve it by passing
+  `entity_resolutions: {"<mention>": {"resolved_to": "new"}}` or the id of the
+  node you meant.
+- `stored: false, not_stored: "refused"` — a validation failure, with the
+  reason in `error`.
+- `restated` — the claim already existed; the existing edge was kept.
+
+Check `stored` on every call. This is the single most common way a caller
+believes it has written something it has not.
+
+### `query_memory`
+
+| | |
+|---|---|
+| required | `scope` |
+| optional | `query`, `top_k` (10), `digest` (false), `as_of`, `about` |
+
+Vector and lexical channels fused by reciprocal rank. `digest: true` ignores
+`query` and returns the most recently valid facts instead of ranking — an
+opt-in "catch me up", never automatic.
+
+`as_of` is a unix second and reads the store as it stood then:
+`t_valid <= as_of` and the fact not yet superseded. This is the capability most
+competitors do not have, and it is why a retracted claim stops being returned
+without anything being deleted.
+
+**`query_memory` has no entity scoping.** `about` filters by entity where
+supported; there is no parameter that restricts a read to one subject the way
+`trace_cause` does. Callers filter on fact text today.
+
+### `trace_cause`
+
+| | |
+|---|---|
+| required | `scope`, `subject` |
+| optional | `direction` (`"both"`), `max_hops` (3) |
+
+Walks `causal_hint` edges from a subject. `direction` is **`upstream`**
+(what led here), **`downstream`** (what this led to) or **`both`**; anything
+else is refused with the valid set named. Orientation is folded:
+`(A) -[led_to]-> (B)` and `(B) -[caused_by]-> (A)` are the same claim and
+traverse identically.
+
+The return is `{matched, causes, effects, contradictions}` — the entities the
+subject anchored on, the chains running into them, the chains running out,
+and anything explicitly recorded as contradicting one. An empty result is a
+real answer: it means nobody asserted a cause, not that there isn't one.
+
+Worth knowing before relying on it: in the author's live store 12 of 2,035
+facts carry a causal hint, and the longest chain is 3. **Depth is not the
+constraint; density is.** A store whose facts do not state causes will get
+little from this however many hops you allow.
+
+### `record_recall_save`
+
+| | |
+|---|---|
+| required | `scope`, `fact_id`, `note` |
+
+Records that a recalled fact saved work. It refuses a `fact_id` no read ever
+returned, so it cannot be used to manufacture evidence that memory helped.
+
+### `get_audit_log`
+
+| | |
+|---|---|
+| required | `scope` |
+| optional | `since` |
+
+Every mutation, hash-chained.
+
+### `pending_documents` and `mark_ingested`
+
+| | |
+|---|---|
+| `pending_documents` | optional `project` |
+| `mark_ingested` | required `paths`; optional `session_id` |
+
+**Not on the hosted endpoint**, and the reason is structural rather than a
+gap: the queue they work on is filled by a hook on the caller's own machine,
+and a hosted server cannot see that filesystem.
+
+---
+
+## What the hosted endpoint serves
+
+```
+POST https://api.echo-mem.com/mcp
+Authorization: Bearer <key>
+```
+
+`write_episode`, `query_memory`, `trace_cause`, `record_recall_save` and
+`get_audit_log`. The authority is `echo_cloud.tools.register()`, and
+`echo-mem-web/lib/engine-manifest.json` mirrors it for the website's own guard.
+
+A hosted key carries a `memories` argument for reading across several graphs on
+one account. None of the other platform capabilities — machine-reported
+outcomes, the agent registry, verification states, routing and budgeting,
+knowledge exchange — has an HTTP route yet. `public/docs/integration.md` on the
+website carries the per-capability table.
+
+---
+
+## Writing an agent against this
+
+`docs/INTEGRATIONS.md` has worked examples for a support bot, a DevOps agent
+and a booking agent, and the one rule that does not change between them.
+
+Two things that are easy to get wrong and expensive to debug:
+
+**Scope is a decision, not a default.** `shared` is what makes memory shared;
+`solo` is per-agent. A team that writes everything to `solo` has N private
+notebooks and will conclude the product does not work.
+
+**Restatement is not duplication.** Writing the same claim twice keeps one
+edge and reports `restated`. A test that writes the same fact twice and expects
+two edges will fail on `edges_created[0]`, and the fix is to vary both the
+subject and the text.

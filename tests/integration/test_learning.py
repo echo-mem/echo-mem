@@ -40,7 +40,6 @@ import pytest
 from hash_embedder import HashEmbedder
 
 from echo_memory.events import envelope as envelope_module
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.intelligence import lessons, outcomes, vocabulary
 from echo_memory.retrieval.causality import trace_cause
@@ -368,8 +367,8 @@ def test_superseding_a_supporter_weakens_the_lesson_and_deletes_nothing(
         # Nothing was deleted. The retired edge is still there, still readable
         # as history, carrying the end of its validity.
         rows = conn.execute(
-            f"""SELECT (properties ->> '"t_invalid"'::agtype)
-                  FROM {GRAPH}."FACT" WHERE id = %s::text::graphid""",
+            """SELECT t_invalid
+                 FROM public.graph_edge WHERE edge_id = %s::bigint""",
             (supporters[1],),
         ).fetchall()
         assert len(rows) == 1, "the superseded edge was removed from the graph"

@@ -78,8 +78,8 @@ def test_a_causal_hint_is_stored_and_returned(migrated_db):
     assert len(result["edges_created"]) == 1
 
     (hint,) = conn.execute(
-        """SELECT (e.properties ->> '"causal_hint"'::agtype)
-             FROM echo_memory."FACT" e WHERE e.id = %s::graphid""",
+        """SELECT e.causal_hint
+             FROM public.graph_edge e WHERE e.edge_id = %s::bigint""",
         (result["edges_created"][0],),
     ).fetchone()
     assert hint == "led_to"

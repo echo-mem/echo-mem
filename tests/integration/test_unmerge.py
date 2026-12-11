@@ -16,13 +16,10 @@ could land on an embedding table's lesson.
 
 from __future__ import annotations
 
-import json
-
 import pytest
 from fake_embedder import REFERENCE, VectorEmbedder
 
 from echo_memory.cli.unmerge import UnmergeError, foreign_aliases, unmerge
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.resolution import _exact_match
 from echo_memory.ingestion.write_episode import write_episode
@@ -52,23 +49,28 @@ def _node(conn, group, name, fact):
         _embedder(), agent_id="claude-code",
     )
     row = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node {{group_id: $gid}}) WHERE n.name = $name RETURN id(n)
-        $$, %s) AS (i agtype)""",
-        (json.dumps({"gid": group, "name": name}),),
+        """SELECT node_id::text FROM public.graph_node
+            WHERE group_id = %s AND name = %s""",
+        (group, name),
     ).fetchone()
-    return str(row[0])
+    return row[0]
 
 
 def _absorb(conn, node_id, alias):
-    """What a confirmed resolved_to does to the node it points at."""
+    """What a confirmed resolved_to does to the node it points at.
+
+    Written straight at `graph_node.aliases`, which is the column entity
+    resolution reads. There is one copy of the graph to write, so this is a
+    single UPDATE; while AGE was still the system of record the same helper
+    had to write the label table and reconcile it across, or it built a store
+    the engine could not see and asserted that unmerge fixed something the
+    reader never read.
+    """
     conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node) WHERE id(n) = $nid
-            SET n.aliases = $aliases RETURN id(n)
-        $$, %s) AS (i agtype)""",
-        (json.dumps({"nid": int(node_id), "aliases": [alias]}),),
-    ).fetchall()
+        """UPDATE public.graph_node SET aliases = %s::text[]
+            WHERE node_id = %s::bigint""",
+        ([alias], node_id),
+    )
 
 
 def _merged_store(conn):
@@ -107,12 +109,16 @@ def test_unmerging_stops_the_alias_resolving_onto_the_wrong_node(migrated_db):
 
         # Retire the rightful owner, so the alias is the only match left and
         # the landmine is visible rather than masked by the node's own name.
+        #
+        # Written at `graph_node.name`, because that is where `_exact_match`
+        # looks. A rename that did not reach the column the reader reads would
+        # leave the name match winning and the alias landmine this test exists
+        # to expose masked - the test would pass for the wrong reason.
         conn.execute(
-            f"""SELECT * FROM cypher('{GRAPH}', $$
-                MATCH (n:Node) WHERE id(n) = $nid SET n.name = 'renamed' RETURN id(n)
-            $$, %s) AS (i agtype)""",
-            (json.dumps({"nid": int(billing)}),),
-        ).fetchall()
+            """UPDATE public.graph_node SET name = 'renamed'
+                WHERE node_id = %s::bigint""",
+            (billing,),
+        )
 
         before = _exact_match(conn, GROUP, BILLING)
         assert before is not None and before[0] == table, "the merge was not reproduced"

@@ -23,7 +23,6 @@ be the thing retrieval runs against in production.
 
 from __future__ import annotations
 
-import json
 import uuid
 from dataclasses import dataclass
 
@@ -34,7 +33,6 @@ from echo_memory.eval.retrieval import (
     corpus_tokens,
     run,
 )
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.ingestion.write_episode import write_episode
 
 # Halving down from the full store rather than fixed absolute sizes: the
@@ -79,25 +77,27 @@ def read_corpus(conn, group_id: str) -> list[tuple[str, str, str, str]]:
     actually was at that size, not a random sample of the store as it is now.
     """
     rows = conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (a:Node)-[e:FACT]->(b:Node)
-            WHERE e.group_id = $gid AND e.t_invalid IS NULL
-            RETURN a.name, b.name, e.relation_type, e.fact, e.t_valid
-        $$, %s) AS (a agtype, b agtype, rel agtype, fact agtype, t agtype)""",
-        (json.dumps({"gid": group_id}),),
+        """SELECT a.name, b.name, e.relation_type, e.fact
+             FROM public.graph_edge e
+             JOIN public.graph_node a ON a.node_id = e.start_id
+             JOIN public.graph_node b ON b.node_id = e.end_id
+            WHERE e.group_id = %s AND e.t_invalid IS NULL
+            ORDER BY e.t_valid, e.edge_id""",
+        (group_id,),
     ).fetchall()
-    unpacked = [
-        (
-            str(a).strip('"'),
-            str(b).strip('"'),
-            str(rel).strip('"'),
-            str(fact).strip('"'),
-            int(str(t)) if str(t).isdigit() else 0,
-        )
-        for a, b, rel, fact, t in rows
-    ]
-    unpacked.sort(key=lambda r: r[4])
-    return [(a, b, rel, fact) for a, b, rel, fact, _ in unpacked]
+    # Ordered by the database now, and `edge_id` is not decoration. t_valid
+    # is a whole second, so a seeded corpus or a busy minute puts several
+    # facts on the same instant and the order among them is whatever the
+    # plan happens to produce. The Python sort this replaced was stable, so
+    # ties kept the order AGE returned them in - which is itself unspecified,
+    # so that was luck rather than a guarantee. Edge ids ascend with
+    # insertion, so this is the tiebreak that makes "oldest first" mean what
+    # the docstring above says it means.
+    #
+    # The old form also scored an unparseable instant as 0 with
+    # `int(str(t)) if str(t).isdigit() else 0`, sorting it to the front of a
+    # prefix. A bigint column cannot be unparseable.
+    return [tuple(r) for r in rows]
 
 
 def materialise(conn, scope: str, corpus, embedder) -> None:
@@ -162,6 +162,14 @@ SCOPE_TABLES = (
     "fact_attestation",
     "fact_embedding",
     "fact_verification",
+    # The graph itself. Edges before nodes: there is no foreign key between
+    # them today, but `graph_build` refuses to project a CSR over an edge
+    # whose endpoint is missing rather than inventing a node, and a list that
+    # happens to be safe is worse documentation than one deliberately
+    # ordered. This used to be preceded by a Cypher DETACH DELETE over AGE,
+    # which is where the ordering requirement came from.
+    "graph_edge",
+    "graph_node",
     "group_state",
     "lexical_scope",
     "lexical_term",
@@ -186,15 +194,9 @@ def drop_scope(conn, scope: str) -> None:
             f"(SELECT id FROM public.eval_question WHERE group_id = %s)",
             (scope,),
         )
-    # The graph before the tables that describe it, so a failure part way
-    # through cannot leave rows pointing at nodes that are already gone.
-    conn.execute(
-        f"""SELECT * FROM cypher('{GRAPH}', $$
-            MATCH (n:Node) WHERE n.group_id = $gid
-            DETACH DELETE n RETURN 1
-        $$, %s) AS (x agtype)""",
-        (json.dumps({"gid": scope}),),
-    ).fetchall()
+    # `graph_edge` before `graph_node`, which SCOPE_TABLES already orders,
+    # so a failure part way through cannot leave an edge pointing at a node
+    # that is already gone.
     for table in SCOPE_TABLES:
         conn.execute(f"DELETE FROM public.{table} WHERE group_id = %s", (scope,))
 

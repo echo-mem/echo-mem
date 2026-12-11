@@ -56,7 +56,6 @@ from collections import defaultdict
 from datetime import UTC, datetime
 from typing import Any
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
 from echo_memory.infra.logging import get_logger
 from echo_memory.intelligence import vocabulary
 from echo_memory.intelligence.naming import outcome_subject, sign_of_node_name
@@ -100,13 +99,16 @@ def _decisions(conn, group_id: str) -> list[tuple[str, str]]:
     Migration 0034's partial index on (group_id) WHERE type = 'decision' is
     what makes this cheap. Without it this is a sequential scan of every node
     the scope has ever held, and the node table grows with the customer.
+    Migration 0041 created the same partial index on `graph_node`, which is
+    what this reads now - it was one of seven that 0039 had not carried
+    across.
     """
     rows = conn.execute(
-        f"""SELECT id::text, (properties ->> '"name"'::agtype)
-              FROM {GRAPH}."Node"
-             WHERE (properties ->> '"group_id"'::agtype) = %s
-               AND (properties ->> '"type"'::agtype) = %s
-             ORDER BY id""",
+        """SELECT node_id::text, name
+              FROM public.graph_node
+             WHERE group_id = %s
+               AND type = %s
+             ORDER BY node_id""",
         (group_id, vocabulary.DECISION),
     ).fetchall()
     return [(str(node_id), name) for node_id, name in rows]
@@ -130,19 +132,19 @@ def _observations(conn, group_id: str, decision_ids: list[str]) -> list[dict]:
     if not decision_ids:
         return []
     rows = conn.execute(
-        f"""SELECT e.id::text,
-                   e.start_id::text,
-                   n.id::text,
-                   (n.properties ->> '"name"'::agtype),
-                   (e.properties ->> '"fact"'::agtype)
-              FROM {GRAPH}."FACT" e
-              JOIN {GRAPH}."Node" n ON n.id = e.end_id
-             WHERE (e.properties ->> '"group_id"'::agtype) = %s
-               AND (e.properties ->> '"t_invalid"'::agtype) IS NULL
-               AND (e.properties ->> '"causal_hint"'::agtype) = %s
-               AND (n.properties ->> '"type"'::agtype) = %s
-               AND e.start_id::text = ANY(%s)
-             ORDER BY e.id""",
+        """SELECT e.edge_id::text,
+                  e.start_id::text,
+                  n.node_id::text,
+                  n.name,
+                  e.fact
+             FROM public.graph_edge e
+             JOIN public.graph_node n ON n.node_id = e.end_id
+            WHERE e.group_id = %s
+              AND e.t_invalid IS NULL
+              AND e.causal_hint = %s
+              AND n.type = %s
+              AND e.start_id::text = ANY(%s)
+            ORDER BY e.edge_id""",
         (group_id, LED_TO, vocabulary.OUTCOME, list(decision_ids)),
     ).fetchall()
     return [
@@ -383,14 +385,14 @@ def _outcome_edges_among(conn, group_id: str, edge_ids: list[str]) -> set[str]:
     contain none, does no lesson work.
     """
     rows = conn.execute(
-        f"""SELECT e.id::text
-              FROM {GRAPH}."FACT" e
-              JOIN {GRAPH}."Node" n ON n.id = e.end_id
-             WHERE (e.properties ->> '"group_id"'::agtype) = %s
-               AND (e.properties ->> '"t_invalid"'::agtype) IS NULL
-               AND (e.properties ->> '"causal_hint"'::agtype) = %s
-               AND (n.properties ->> '"type"'::agtype) = %s
-               AND e.id::text = ANY(%s)""",
+        """SELECT e.edge_id::text
+              FROM public.graph_edge e
+              JOIN public.graph_node n ON n.node_id = e.end_id
+             WHERE e.group_id = %s
+               AND e.t_invalid IS NULL
+               AND e.causal_hint = %s
+               AND n.type = %s
+               AND e.edge_id::text = ANY(%s)""",
         (group_id, LED_TO, vocabulary.OUTCOME, list(edge_ids)),
     ).fetchall()
     return {str(edge_id) for (edge_id,) in rows}
