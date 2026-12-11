@@ -269,6 +269,7 @@ clamped to zero length rather than being allowed to close before it opened,
 because `t_invalid < t_valid` would make every as-of predicate in the read
 path exclude it by accident instead of by statement. Its transaction window
 still records that the store believed it, and for how long.
+
 **Multi hop retrieval: the chain between two named entities, as its own ranked
 list.** This is the v1b feature the README has been publishing a number for
 since the harness could score the shape, and it is the first time graph
@@ -367,6 +368,52 @@ estimable from this data. A 20 pair random draw from below the bar returned 20
 obvious non duplicates, which is what a rare positive looks like in a space of
 269,000 pairs, and says the sampling has to be stratified near the bar rather
 than uniform.
+
+**The vector index was losing a third of your facts in a multi-tenant scope,
+and nothing said so.** `hnsw.iterative_scan` is now `relaxed_order` rather
+than `strict_order`.
+
+Every retrieval here filters before it ranks: `WHERE group_id = %s` and then
+`ORDER BY embedding <#> %s`. That is the shape HNSW handles worst, and the
+worse it gets the more selective the filter is - which means it gets worse
+exactly as an account accumulates scopes. Measured on 20,010 vectors with 10
+in the scope being searched, which is 0.05% selectivity and an ordinary
+shape, at depth 10:
+
+    iterative_scan   ef_search   mean recall
+    off                     40         0.000
+    strict_order            40         0.300
+    strict_order           200         0.633
+    relaxed_order           40         1.000
+
+`strict_order` at `ef_search` 200 is what shipped. Two facts in three came
+back; the third did not, and the answer looked no different from a complete
+one.
+
+It was chosen because a retrieval result ought to come back in distance
+order. It does not have to: every caller reaches the index through
+`_vector_candidates`, which re-sorts by `(-score, edge_id)` in Python
+unconditionally. The ordering `strict_order` preserved was thrown away a
+microsecond later, and it was being paid for in recall.
+
+Nothing about your stored facts changes, and nothing needs re-indexing.
+Queries against a scope that is a small fraction of the database will return
+more than they did.
+
+**`echo-memory verify --recall` asks the question that found it.** It runs
+the shipped vector query twice - once as the planner would, once with index
+scans disabled so the answer is exact by construction - and reports the
+difference. Exit 1 if rows are being lost, so it can gate a deploy.
+
+It reports when the measurement is vacuous rather than hiding it. On a scope
+small enough that the planner never consults the index, both arms are the
+same scan and recall is 1.0 for a reason that says nothing about HNSW. The
+command says that, instead of printing a number that reads as assurance.
+
+A fact that is stored, attested and unreachable is not memory you have. This
+is the read-path counterpart to `verify`'s existing question about whether a
+stored fact has been altered: both are ways of losing memory you believe you
+have, and both fail silently.
 
 ## 0.6.2
 
@@ -1176,6 +1223,7 @@ proximity to what the query already matched spends a top slot on a fact the
 query did not ask for.
 
 Half of that is now confirmed. At a weight of 0.2 the expansion costs
+
 **-0.0002 MRR** on entity_pair, where the unweighted hop costs -0.2409, with
 an interval of [-0.0070, +0.0068]. The damage can be dialled out entirely.
 
