@@ -142,6 +142,8 @@ echo-memory index status           # Echo Index: which scopes are built, and how
 echo-memory index build [scope...] # build or rebuild segments; --stale acts only on drift
 echo-memory index prune [scope...] # drop superseded segments, never the live one
 
+echo-memory embedding              # which model the vectors came from, and changing it
+
 echo-memory graph                  # a scope's graph, as text or JSON
 echo-memory merge                  # fold one node into another, once confirmed to be one entity
 echo-memory unmerge                # take back an alias a node absorbed from a different entity
@@ -155,6 +157,13 @@ echo-memory install-hooks          # register every capture hook in ~/.claude/se
 echo-memory skill                  # print the usage instructions, for a client with no config file
 echo-memory trial                  # record and review v1a exit criteria observations
 ```
+
+`embedding` is the one command here that changes a column's type. pgvector will
+not cast a 384-vector to a 768-vector, so a different model means recomputing
+every vector; the command loads the model first, embeds everything, and then
+does the widening, the write-back and the index rebuild in a single
+transaction. A store holding vectors from two models does not error, it ranks
+worse than either model alone, and nothing short of an eval would show it.
 
 Answering for the data, which is the part a compliance review asks about:
 
@@ -565,7 +574,7 @@ and the v1a to v1b plan.
 
 | | |
 |---|---|
-| **v1a, built** | Basic recall. Seven MCP tools, 41 CLI commands, on PyPI and in the MCP registry. |
+| **v1a, built** | Basic recall. Seven MCP tools, 42 CLI commands, on PyPI and in the MCP registry. |
 | **v1b, part built** | Causal typing and `trace_cause` shipped in 0.5.0. Multi hop associative retrieval has not: 259 questions no single fact answers score MRR 0.242 today, and that number is what the rest of v1b has to beat. |
 | **v1c, designed** | Consolidation: hot, consolidated and archived tiers, so retrieval cost stops tracking total facts written. Nothing implemented. |
 | **v1.1, planned** | Organisation wide tenancy: per agent, per team, or org wide graphs. |

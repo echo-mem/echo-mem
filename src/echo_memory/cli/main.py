@@ -18,6 +18,7 @@ from echo_memory.cli import (
     adopt,
     calibrate,
     distil,
+    embedding_cmd,
     exchange,
     forget,
     health,
@@ -322,6 +323,11 @@ def _add_project_parsers(sub) -> None:
     # these is an MCP tool: handing an organisation's memory to another
     # organisation is a person's decision, not a step in an agent's loop.
     exchange.add_parser(sub)
+
+    # Also its own, and also not an MCP tool: it rewrites both embedding
+    # columns and blocks writes while it runs, which is an operator's decision
+    # about a store rather than a step in anybody's agent loop.
+    embedding_cmd.add_parser(sub)
 
     # Same shape and the same rule, one notch stronger. Verification decides
     # WHICH facts a read returns rather than their order, so a tool for it
@@ -875,6 +881,7 @@ _PROJECT_COMMANDS = {
     "distil": distil.run,
     "forget": forget.run,
     "exchange": exchange.run,
+    "embedding": embedding_cmd.run,
     "trust": trust.run,
     "retain": retain.run,
     "verify": verify.run,

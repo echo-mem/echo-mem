@@ -300,7 +300,7 @@ def trace_cause(
 @_tool
 def query_memory(
     scope: str, query: str | None = None, top_k: int = 10,
-    digest: bool = False, as_of: int | None = None,
+    digest: bool = False, as_of: int | None = None, known_at: int | None = None,
     about: list[str] | None = None,
 ) -> dict:
     """Recall prior facts relevant to query, from this agent's own memory
@@ -311,10 +311,9 @@ def query_memory(
     digest=True ignores query and returns the most recently written active
     facts, an opt-in "catch me up"; never automatic.
 
-    as_of (optional): unix seconds. Answers with what this scope believed at
-    that moment, including facts later superseded. Nothing here is ever
-    rewritten, so use it for "what did we think was true when this was
-    decided".
+    as_of (optional): unix seconds. What was TRUE then, superseded facts
+    included. known_at (optional): unix seconds. What this scope ASSERTED
+    then - a fact backdated today was true then but was not yet known.
 
     about (optional): one or two entity names. Returns only facts that ARE
     about them, not facts resembling your query. One name gives that entity's
@@ -345,7 +344,7 @@ def query_memory(
         with _state.pool.connection() as conn:
             result = _query_memory(
                 conn, group_id, query, top_k, _state.embedder,
-                digest=digest, as_of=as_of, about=about,
+                digest=digest, as_of=as_of, known_at=known_at, about=about,
             )
         # The other read surface. Counted the same way so the ratio in
         # `echo-memory health` covers both, not just the hook.

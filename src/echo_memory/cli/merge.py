@@ -133,9 +133,18 @@ def _retire_collisions(
             # by a test rather than by reading, because at human speed the
             # clock usually hides it.
             instant = max(now, t_valid + 1)
+            # Both times, not just one. `t_invalid` says the world stopped
+            # matching the fact; `t_expired` says this store stopped asserting
+            # it, and this store stopped asserting it NOW - when the merge ran
+            # - whatever instant the valid window had to be clamped to. A
+            # retirement that moved only the valid window would leave
+            # `t_expired` NULL, and every `known_at` read would go on
+            # returning the retired duplicate as currently asserted, for ever.
             conn.execute(
-                "UPDATE public.graph_edge SET t_invalid = %s WHERE edge_id = %s",
-                (instant, edge_id),
+                """UPDATE public.graph_edge
+                      SET t_invalid = %s, t_expired = %s
+                    WHERE edge_id = %s""",
+                (instant, now, edge_id),
             )
             retired.append((str(edge_id), fact_text))
     return retired
