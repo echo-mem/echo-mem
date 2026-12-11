@@ -81,6 +81,11 @@ RELATIONAL_ONLY = {
     "graph_edge_session_idx",     # 0039, on (provenance ->> 'session_id'),
                                   # which reattribute.py matches on
     "graph_edge_fact_fts_idx",    # 0039, the GIN index BM25 reads
+    # 0049 added transaction time, which is a second pair of columns a read
+    # can be bounded by. Valid time already had graph_edge_live_idx; these are
+    # its counterparts, and a known_at read is a sequential scan without them.
+    "graph_edge_tcreated_idx",    # 0049, (group_id, t_created)
+    "graph_edge_texpired_idx",    # 0049, partial on t_expired for live rows
 }
 
 
