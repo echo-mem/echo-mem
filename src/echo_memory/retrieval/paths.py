@@ -228,12 +228,15 @@ MAX_PATHS_PER_PAIR = 3
 MAX_NAMED_NODES = 2
 
 
-def _live(alias: str, as_of: int | None) -> str:
+def _live(alias: str, as_of: int | None, known_at: int | None = None) -> str:
     # Deferred: query_memory imports this module, so a top level import the
     # other way is a cycle. Same reasoning as authored.py.
     from echo_memory.retrieval.query_memory import live_clause_sql
 
-    return live_clause_sql(alias, as_of)
+    # Both axes. This channel is fused with the content channels, so a walk
+    # bound to valid time alone would trace the chain through the graph as it
+    # stands today while they answered at the belief the caller asked for.
+    return live_clause_sql(alias, as_of, known_at)
 
 
 #: An entity name shorter than this is not evidence that a query named it.
@@ -300,7 +303,8 @@ def named_nodes(conn, group_id: str, query: str) -> list[str]:
 
 
 def _any_adjacent(
-    conn, group_id: str, nodes: list[str], as_of: int | None
+    conn, group_id: str, nodes: list[str], as_of: int | None,
+    known_at: int | None = None,
 ) -> bool:
     """Whether a live edge already joins any two of these nodes.
 
@@ -312,7 +316,7 @@ def _any_adjacent(
     """
     if len(nodes) < 2:
         return False
-    live = _live("e", as_of)
+    live = _live("e", as_of, known_at)
     (joined,) = conn.execute(
         f"""SELECT count(*)
               FROM public.graph_edge e
@@ -327,7 +331,8 @@ def _any_adjacent(
 
 
 def _incident(
-    conn, group_id: str, nodes: list[str], as_of: int | None
+    conn, group_id: str, nodes: list[str], as_of: int | None,
+    known_at: int | None = None,
 ) -> dict[str, list[tuple[str, str]]]:
     """node -> [(edge_id, far_node)], for live in-scope edges touching `nodes`.
 
@@ -340,7 +345,7 @@ def _incident(
     """
     if not nodes:
         return {}
-    live = _live("e", as_of)
+    live = _live("e", as_of, known_at)
     # Cast the frontier TOWARD the column's type, never the column away from
     # it. `e.start_id::text = n.node` is the same answer and cannot use
     # graph_edge_start_idx, which is what this whole channel's cost estimate
@@ -373,6 +378,7 @@ def _expand(
     reached: dict[str, list[str]],
     frontier: list[str],
     as_of: int | None,
+    known_at: int | None = None,
 ) -> tuple[dict[str, list[str]], list[str]]:
     """One frontier level outward. Returns (reached, next frontier).
 
@@ -381,7 +387,7 @@ def _expand(
     the first time a BFS arrives somewhere is by a shortest route, and
     overwriting it with a longer one would report a chain nobody asked for.
     """
-    incident = _incident(conn, group_id, frontier, as_of)
+    incident = _incident(conn, group_id, frontier, as_of, known_at)
     nxt: list[str] = []
     for node in frontier:
         for edge_id, far in incident.get(node, ()):
@@ -396,7 +402,8 @@ def _expand(
 
 
 def _pair_paths(
-    conn, group_id: str, a: str, b: str, max_depth: int, as_of: int | None
+    conn, group_id: str, a: str, b: str, max_depth: int, as_of: int | None,
+    known_at: int | None = None,
 ) -> list[list[str]]:
     """Edge id chains joining node `a` to node `b`, shortest first.
 
@@ -412,12 +419,16 @@ def _pair_paths(
         # Forward first, then check, then backward, then check. Expanding both
         # before looking would find chains one edge longer than the shortest.
         if depth < max_depth:
-            fwd, f_frontier = _expand(conn, group_id, fwd, f_frontier, as_of)
+            fwd, f_frontier = _expand(
+                conn, group_id, fwd, f_frontier, as_of, known_at
+            )
             depth += 1
             if (found := _meet(fwd, bwd, a, b)) is not None:
                 return found
         if depth < max_depth and b_frontier:
-            bwd, b_frontier = _expand(conn, group_id, bwd, b_frontier, as_of)
+            bwd, b_frontier = _expand(
+                conn, group_id, bwd, b_frontier, as_of, known_at
+            )
             depth += 1
             if (found := _meet(fwd, bwd, a, b)) is not None:
                 return found
@@ -461,6 +472,7 @@ def candidates(
     limit: int,
     as_of: int | None = None,
     max_depth: int = DEFAULT_MAX_DEPTH,
+    known_at: int | None = None,
 ) -> list[str]:
     """Edge ids along the chains joining the entities this query named.
 
@@ -498,7 +510,7 @@ def candidates(
     # declined and the search then carried on to depth two and returned every
     # detour through some other middle. A question one fact answers does not
     # become a chain question because a longer route also exists.
-    if _any_adjacent(conn, group_id, nodes, as_of):
+    if _any_adjacent(conn, group_id, nodes, as_of, known_at):
         return []
 
     pairs = [(nodes[0], nodes[1])]
@@ -507,7 +519,9 @@ def candidates(
     seen: set[str] = set()
     by_length: list[tuple[int, int, list[str]]] = []
     for order, (a, b) in enumerate(pairs):
-        for chain in _pair_paths(conn, group_id, a, b, max_depth, as_of):
+        for chain in _pair_paths(
+            conn, group_id, a, b, max_depth, as_of, known_at
+        ):
             by_length.append((len(chain), order, chain))
     for _, _, chain in sorted(by_length, key=lambda t: (t[0], t[1])):
         for edge_id in chain:

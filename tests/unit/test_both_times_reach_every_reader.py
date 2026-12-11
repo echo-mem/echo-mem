@@ -42,6 +42,13 @@ VALID_TIME_ONLY = {
     "index/graph_reader.py:contradictions":
         "the CSR holds valid time only, and trace_cause has no known_at to "
         "pass it",
+    "consolidation/invariants.py:_live_at":
+        "it reads a source dict's valid_from and valid_until, not a row: "
+        "there is no transaction time in what it is given",
+    "consolidation/invariants.py:check":
+        "whether a summary may stand in for its sources is a question about "
+        "what was TRUE, and the contributed fixtures specify it in valid "
+        "time; it takes no connection and has no second axis to read",
     "retrieval/scratchpad.py:scratchpad":
         "its own public signature offers one axis; giving it two is a "
         "decision about the scratchpad's surface, not a consequence of 0049",
