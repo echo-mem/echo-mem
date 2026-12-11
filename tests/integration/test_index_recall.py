@@ -93,7 +93,7 @@ def _bulk_noise(conn, rows: int = 20_000) -> None:
     """
     conn.execute(
         """INSERT INTO public.fact_embedding (edge_id, group_id, embedding)
-           SELECT (1000000 + i)::text::graphid, 'bulk-noise',
+           SELECT (1000000 + i)::bigint, 'bulk-noise',
                   (SELECT array_agg(random())::vector(384)
                      FROM generate_series(1, 384) d
                     WHERE d IS NOT NULL OR i IS NOT NULL)
