@@ -551,7 +551,8 @@ SESSION_SEEDS = 3
 
 
 def _session_candidates(
-    conn, group_id: str, seed_edge_ids: list[str], limit: int, as_of: int | None = None
+    conn, group_id: str, seed_edge_ids: list[str], limit: int,
+    as_of: int | None = None, known_at: int | None = None,
 ) -> list[str]:
     """The rest of the conversation the best-ranked facts came from.
 
@@ -587,7 +588,11 @@ def _session_candidates(
     """
     if not seed_edge_ids:
         return []
-    live = live_clause_sql("f", as_of)
+    # Both axes, because this channel is fused with the content channels
+    # and a reader that bound only valid time would walk the session as it
+    # stands today while they answered at an earlier belief - two states of
+    # knowledge in one answer, with nothing in it saying so.
+    live = live_clause_sql("f", as_of, known_at)
     rows = conn.execute(
         f"""WITH seeds AS (
                 SELECT e.edge_id AS seed,
@@ -1494,7 +1499,7 @@ def query_memory(
         if sessions_on:
             seeds = sorted(content, key=content.get, reverse=True)[:SESSION_SEEDS]
             members = _session_candidates(
-                conn, group_id, seeds, LIST_DEPTH, as_of=as_of
+                conn, group_id, seeds, LIST_DEPTH, as_of=as_of, known_at=known_at
             )
             if only is not None:
                 allowed = set(only)
