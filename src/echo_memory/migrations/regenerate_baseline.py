@@ -53,6 +53,52 @@ HEADER = '''--
 '''
 
 
+#: Session knobs `pg_dump` sets so that ITS OWN session cannot be interrupted
+#: while dumping. None of them is part of a schema, and applying a schema is
+#: not dumping one, so all four are dropped rather than carried.
+#:
+#: `transaction_timeout` is why this exists rather than being a tidy-up.
+#: It arrived in PostgreSQL 17, and a dump taken with pg_dump 17 opens by
+#: setting it. Fed to a PostgreSQL 16 server - this project's own image is
+#: `pgvector/pgvector:pg16` - that line raises `unrecognized configuration
+#: parameter` on statement one, and the whole fresh-install path fails before
+#: a single table is created. The file that exists so echo-mem runs on any
+#: Postgres would have run only on the newest one, decided by whichever
+#: pg_dump happened to be on the regenerating machine's PATH.
+DROPPED_SETTINGS = {
+    "statement_timeout",
+    "lock_timeout",
+    "idle_in_transaction_session_timeout",
+    "transaction_timeout",
+}
+
+#: Settings the baseline may carry, with the release each arrived in. The
+#: newest is `default_table_access_method` at PostgreSQL 12, which is below
+#: anything pgvector supports, so this set is safe on every server that could
+#: run echo-mem at all.
+#:
+#: A total mapping, not a filter: a setting in neither set stops the
+#: regeneration and names itself. A future pg_dump adding another GUC is then
+#: a decision somebody makes here, rather than a failure a customer meets on
+#: an older server.
+KEPT_SETTINGS = {
+    "client_encoding": "7.1",
+    "standard_conforming_strings": "8.2",
+    "check_function_bodies": "7.4",
+    "xmloption": "8.3",
+    "client_min_messages": "7.1",
+    "row_security": "9.5",
+    "default_tablespace": "8.0",
+    "default_table_access_method": "12",
+}
+
+_SET = re.compile(r"^SET\s+([a-z_]+)\s*=")
+
+
+class UnknownSetting(Exception):
+    """A `SET` nobody has decided about. See KEPT_SETTINGS."""
+
+
 def _admin(url: str, database: str) -> str:
     parts = urlparse(url)
     return urlunparse(parts._replace(path=f"/{database}"))
@@ -65,6 +111,9 @@ def clean(dump: str) -> str:
     on; the two `Dumped by` lines name a version and would make this file
     change for no reason on a different machine; `ag_catalog` is AGE's, and a
     fresh install has never heard of it.
+
+    The `SET` lines are the part that decides which servers this file runs on,
+    so they are sorted rather than copied: see DROPPED_SETTINGS.
     """
     kept = []
     for line in dump.split("\n"):
@@ -76,6 +125,18 @@ def clean(dump: str) -> str:
             continue
         if "Name: ag_catalog; Type: SCHEMA" in line:
             continue
+        setting = _SET.match(line)
+        if setting:
+            name = setting.group(1)
+            if name in DROPPED_SETTINGS:
+                continue
+            if name not in KEPT_SETTINGS:
+                raise UnknownSetting(
+                    f"pg_dump emitted `SET {name}`, which nobody has decided "
+                    f"about. If every supported server has it, add it to "
+                    f"KEPT_SETTINGS with the release it arrived in; if it is "
+                    f"a dump-session knob, add it to DROPPED_SETTINGS."
+                )
         kept.append(line)
     body = "\n".join(kept)
     body = body.replace("--\n--\n\n\n\n", "--\n")
