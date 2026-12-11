@@ -9,6 +9,7 @@ import math
 import os
 import re
 import time
+from typing import NamedTuple
 
 import numpy as np
 
@@ -81,12 +82,38 @@ class ValidationError(Exception):
     pass
 
 
+def _listing(query: str | None, digest: bool, about: list[str] | None) -> bool:
+    """Is this the unranked shape: facts chosen by structure, not by content.
+
+    True for `about` with no query. A digest is the same shape over the whole
+    scope and takes the same path; this names the entity form because that is
+    the one a caller has to be allowed to ask for by leaving something out.
+
+    `about=[]` is NOT a listing. `_validate` refuses an empty list before this
+    is reached, so the distinction is unreachable today - and it is written
+    here anyway, because the two readings are opposites. An empty filter means
+    "nothing matches"; a listing over no entity would mean "the whole scope".
+    A change in validation order should not be able to turn one into the other.
+    """
+    return not digest and bool(about) and not (query or "").strip()
+
+
 def _validate(
     query: str | None, top_k: int, digest: bool, as_of: int | None = None,
     about: list[str] | None = None, known_at: int | None = None,
+    lexical_only: bool = False,
 ) -> None:
-    if not digest and (not query or not query.strip()):
+    # A query is required unless something else says WHICH facts. A digest
+    # says "all of them, newest first"; `about` says "these entities'".
+    # Demanding a query string alongside `about` is what forced callers to
+    # invent one broad enough to match everything, which is the fact-text
+    # workaround `about` exists to replace.
+    if not digest and about is None and (not query or not query.strip()):
         raise ValidationError("query must not be empty")
+    if _listing(query, digest, about) and lexical_only:
+        # Refused rather than ignored. lexical_only ranks by full text search,
+        # and there is no text to search for.
+        raise ValidationError("lexical_only needs a query")
     if not isinstance(top_k, int) or top_k < 1:
         raise ValidationError(f"top_k must be a positive integer, got {top_k!r}")
     if top_k > MAX_TOP_K:
@@ -133,13 +160,13 @@ def _validate(
                 raise ValidationError(
                     f"about entity names must be non-empty strings, got {name!r}"
                 )
-        if digest:
-            # Refused rather than ignored. A digest is built by a Cypher query
-            # that does not carry this filter, so accepting it would return
-            # facts about other entities while the caller believed it was
-            # scoped - which is exactly the wrong-entity answer this parameter
-            # exists to prevent.
-            raise ValidationError("about and digest cannot be combined")
+        # `about` with `digest` used to be refused, on the grounds that the
+        # digest statement did not carry the filter and would return other
+        # entities' facts while the caller believed the answer was scoped.
+        # That was true and is not any more: one statement serves both, so
+        # the combination now answers correctly instead of erroring. It means
+        # the same as `about` with no query, and a test asserts the two return
+        # the same ids so they cannot drift into two answers.
 
 
 # Bi-temporal reads.
@@ -957,10 +984,28 @@ def needs_expansion(conn, group_id: str, query: str) -> bool:
 MAX_ABOUT = 2
 
 
+class AboutScope(NamedTuple):
+    """What an `about` resolution found, both halves of it.
+
+    `edge_ids` empty means "no fact here"; `unresolved` non-empty means "no
+    entity here". They used to be the same empty list, and a caller could not
+    tell "we hold nothing about this customer" from "you spelled the customer
+    wrong" - which are opposite instructions about what to do next.
+
+    Both come out of the one resolution rather than a second query that
+    re-derives which names exist. A second copy of a derivation has gone blind
+    twice in this codebase; one pass that returns both answers cannot
+    disagree with itself.
+    """
+
+    edge_ids: list[str]
+    unresolved: list[str]
+
+
 def _about_edge_ids(
     conn, group_id: str, about: list[str], as_of: int | None = None,
     known_at: int | None = None,
-) -> list[str]:
+) -> AboutScope:
     """The facts that ARE about these entities, structurally.
 
     One name is the edges incident to that node. Two names is the edges whose
@@ -1001,8 +1046,10 @@ def _about_edge_ids(
         if not ids:
             # One unresolvable name empties the whole answer, for both shapes:
             # a single name nobody has heard of has no facts, and a pair is a
-            # claim about both ends.
-            return []
+            # claim about both ends. Which name failed is carried out, because
+            # the caller's next move depends on it: a typo is fixed, an absence
+            # is not.
+            return AboutScope([], [name])
         per_name.append(ids)
 
     live = live_clause_sql("e", as_of, known_at)
@@ -1026,7 +1073,7 @@ def _about_edge_ids(
                      OR (e.start_id::text = ANY(%s) AND e.end_id::text = ANY(%s)))""",
             (group_id, first, second, second, first),
         ).fetchall()
-    return [str(r[0]) for r in rows]
+    return AboutScope([str(r[0]) for r in rows], [])
 
 
 def _lexical_any_candidates(
@@ -1097,7 +1144,7 @@ def _lexical_any_candidates(
 
 def _digest_candidates(
     conn, group_id: str, limit: int, as_of: int | None = None,
-    known_at: int | None = None,
+    known_at: int | None = None, only: list[str] | None = None,
 ) -> list[str]:
     """No query text to rank against: a digest is "catch me up," not "answer
     this," so it's the most recently valid active facts, chronological, not
@@ -1113,21 +1160,35 @@ def _digest_candidates(
     not have, while transaction time is two columns on the row already being
     read. A digest that ignored it would answer "catch me up" with today's
     belief while the caller asked for an earlier one, and say nothing about
-    the substitution."""
+    the substitution.
+
+    `only` narrows it to a set of edge ids, which is what makes this one
+    statement serve two questions: "catch me up on this scope" and "everything
+    about this entity, newest first". They differ in which facts, never in how
+    they are ordered, so they are one query rather than two that could drift
+    into two orders. The refusal to combine `about` with `digest` was written
+    when this filter did not exist; it does now, and the two spellings return
+    the same ids, which a test asserts."""
     # `graph_edge_live_idx` is (group_id, t_valid DESC) WHERE t_invalid IS
     # NULL, which is this query's ORDER BY and its predicate, so the current
     # case is an index scan that stops at LIMIT rather than a sort. A
     # `known_at` read adds a predicate that index does not carry, which is
     # what `graph_edge_tcreated_idx` is for.
     live = live_clause_sql("e", as_of, known_at)
+    narrow = "" if only is None else "AND e.edge_id::text = ANY(%s)"
+    params: list = [group_id]
+    if only is not None:
+        params.append([str(e) for e in only])
+    params.append(limit)
     rows = conn.execute(
         f"""SELECT e.edge_id::text
               FROM public.graph_edge e
              WHERE e.group_id = %s
                AND {live}
+               {narrow}
              ORDER BY e.t_valid DESC, e.edge_id DESC
              LIMIT %s""",
-        (group_id, limit),
+        tuple(params),
     ).fetchall()
     return [str(edge_id) for (edge_id,) in rows]
 
@@ -1364,7 +1425,10 @@ def query_memory(
     retrieval and bad."""
     start = time.perf_counter()
     try:
-        _validate(query, top_k, digest, as_of, about, known_at)
+        _validate(
+            query, top_k, digest, as_of, about,
+            known_at=known_at, lexical_only=lexical_only,
+        )
     except ValidationError as e:
         log_query_memory(
             _logger, group_id, 0, 0, 0, (time.perf_counter() - start) * 1000, error=str(e)
@@ -1375,14 +1439,33 @@ def query_memory(
     # indexed lookup rather than an embedding call and two ranked queries.
     only: list[str] | None = None
     if about is not None:
-        only = _about_edge_ids(
+        scope = _about_edge_ids(
             conn, group_id, list(about), as_of=as_of, known_at=known_at
         )
+        only = scope.edge_ids
         if not only:
             log_query_memory(
                 _logger, group_id, 0, 0, 0, (time.perf_counter() - start) * 1000
             )
-            return {"facts": [], "about": list(about), "scoped": True}
+            empty: dict = {"facts": [], "about": list(about), "scoped": True}
+            # Two different facts about the store, said apart. An empty list
+            # used to mean both, so a caller could not tell a misspelled name
+            # from a customer nobody has written anything about, and those are
+            # opposite instructions about what to do next. trace_cause has
+            # always distinguished them; this now does too.
+            if scope.unresolved:
+                empty["note"] = (
+                    "no entity in this scope is named "
+                    + ", ".join(repr(n) for n in scope.unresolved)
+                    + ". Names match exactly, ignoring case."
+                )
+            else:
+                empty["note"] = (
+                    "every name resolves, and no live fact is recorded about "
+                    + ("them together" if len(about) > 1 else "it")
+                    + "."
+                )
+            return empty
 
     similarity: dict[str, float] = {}
     query_embedding: list[float] | None = None
@@ -1392,9 +1475,12 @@ def query_memory(
     # and lexical_only paths too, where neither channel exists.
     graph_ids: list[str] = []
     path_ids: list[str] = []
-    if digest:
+    listing = _listing(query, digest, about)
+    if digest or listing:
+        # One statement for both. A digest is the scope's recent facts; a
+        # listing is one entity's, which is the same question with `only` set.
         ranked_ids = _digest_candidates(
-            conn, group_id, top_k, as_of=as_of, known_at=known_at
+            conn, group_id, top_k, as_of=as_of, known_at=known_at, only=only
         )
         vector_ids, lexical_ids = [], []
     elif lexical_only:
@@ -1690,7 +1776,15 @@ def query_memory(
         len(facts),
         (time.perf_counter() - start) * 1000,
     )
-    result = {"facts": facts}
+    result: dict = {"facts": facts}
+    if digest or listing:
+        # Said rather than implied. Nothing was ranked, so there is no score
+        # and the list order is the whole of the answer's opinion; a caller
+        # that does not know the order is defined has to assume it is not.
+        result["ordered_by"] = "recency"
+    if about is not None:
+        result["about"] = list(about)
+        result["scoped"] = True
 
     # An as_of answer is a claim about what was believed at a past moment, and
     # erasure makes that claim incomplete without saying so. Reported rather

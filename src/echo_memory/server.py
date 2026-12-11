@@ -308,34 +308,38 @@ def query_memory(
     (scope="shared"). Call this at session start, and any other time recalling
     prior context would save the user from re-explaining something.
 
-    digest=True ignores query and returns the most recently written active
-    facts, an opt-in "catch me up"; never automatic.
+    digest=True ignores query and returns the scope's most recent active
+    facts, an opt-in "catch me up", never automatic.
 
     as_of (optional): unix seconds. What was TRUE then, superseded facts
     included. known_at (optional): unix seconds. What this scope ASSERTED
     then - a fact backdated today was true then but was not yet known.
 
-    about (optional): one or two entity names. Returns only facts that ARE
-    about them, not facts resembling your query. One name gives that entity's
-    facts, two gives the facts between them, either direction: about=["Kohli"]
-    or about=["Kohli", "Bumrah"]. At most two names, matched exactly and
-    case-insensitively, never partially. A name nothing is recorded under
-    returns no facts rather than the nearest thing, and so does a pair with no
-    fact joining them: real absence, not something adjacent. Use it when you
-    know whose fact you want, because resemblance cannot tell one entity from a
-    similar one.
+    about (optional): one or two entity names, matched exactly and
+    case-insensitively. Returns only facts that ARE about them, not facts
+    resembling your query: about=["Kohli"] is that entity's facts,
+    about=["Kohli", "Bumrah"] the facts between them, either direction. Use it
+    when you know whose fact you want; resemblance cannot tell one entity
+    from a similar one. An empty answer is real absence, never the
+    nearest thing, and note says whether the name is unknown or has nothing
+    recorded.
 
-    Each fact carries rank (1 first), score and matched. If you must drop facts
-    to fit a budget, drop by rank: it is the fused result of every channel, and
-    re-sorting by score throws that away. score is cosine similarity to your
-    query, comparable across queries, diagnostic not a correctness test:
-    a keyword match can be right at a low score. matched names the
-    channels that found it; full text search is not the weaker one.
+    about with NO query is everything you hold about that entity, newest
+    first, honouring top_k and as_of. Ask it that way rather than inventing a
+    broad query. The response says ordered_by="recency" and its facts carry no
+    score: nothing was ranked.
+
+    A ranked answer gives each fact rank (1 first), score and matched. Drop by
+    rank to fit a budget: it fuses every channel, and re-sorting by score
+    throws that away. score is cosine similarity to your query, diagnostic not
+    a correctness test, since a keyword match can be right at a low score.
+    matched names the channels that found it; full text search is not the
+    weaker one.
 
     pending_ingest appears when memory files exist that the graph hasn't heard
-    about. Read each listed file, call write_episode with what it states, then
-    `echo-memory pending --done <path>`. The queue exists because extraction
-    needs a model and this server never calls one."""
+    about. Read each, call write_episode with what it states, then
+    `echo-memory pending --done <path>`. Extraction needs a model and this
+    server never calls one."""
     try:
         group_id = _state.config.group_id(scope)
     except ConfigError as e:
