@@ -40,6 +40,23 @@ operation with no undo. The failure is still reported, now as a paragraph
 after the summary that says what remains physically recoverable and how to
 finish, with exit status 1.
 
+**`about` can be asked without a query.** `query_memory(about=["X"])` with no query
+string returns everything this scope holds about that entity, newest first, honouring
+`top_k` and `as_of`. It was previously impossible: `about` narrowed a ranked search, so
+it needed a query, and the closest thing was inventing one broad enough to match
+everything, which is the fact-text workaround `about` exists to replace, with resemblance
+left to decide which entity the answer was about. That shape is how a multi-user product
+keeps its users apart inside one memory, and it is the retrieval the hosted integration
+guide asks for.
+
+The response carries `ordered_by: "recency"`, and its facts have no `score` because
+nothing was ranked. `about` with `digest` is no longer refused: one statement serves both
+now, so the combination answers instead of erroring, and a test asserts the two spellings
+return the same ids.
+
+An empty `about` answer now says which kind of empty it is. A name nobody has heard of
+and a name with nothing recorded against it were the same empty list, and they are
+opposite instructions to the caller: one is a typo, the other is an absence.
 
 **Echo Graph is wired into `trace_cause`.** The CSR had been built and
 parity-proven against every AGE reader and used by nothing. It now serves
