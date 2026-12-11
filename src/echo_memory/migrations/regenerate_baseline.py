@@ -159,7 +159,18 @@ def main() -> int:
         conn.execute(f'CREATE DATABASE "{SCRATCH}"')
 
     scratch_url = _admin(url, SCRATCH)
-    command.upgrade(_config(scratch_url), "head")
+    # Belt as well as braces. env.py prefers a url the caller set, so passing
+    # one is enough - but this script exists to be run by hand against a
+    # server whose maintenance database is one typo away, and the first time
+    # it ran it put the whole schema into `postgres` because env.py did not
+    # prefer it yet. Removing the variable for the duration means there is
+    # nothing left for a future edit to prefer by accident.
+    previous = os.environ.pop("ECHO_MEMORY_DATABASE_URL", None)
+    try:
+        command.upgrade(_config(scratch_url), "head")
+    finally:
+        if previous is not None:
+            os.environ["ECHO_MEMORY_DATABASE_URL"] = previous
 
     parts = urlparse(scratch_url)
     env = dict(os.environ)
