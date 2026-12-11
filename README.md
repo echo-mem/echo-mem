@@ -269,6 +269,21 @@ absence and it means nobody recorded this, not here is something adjacent. More 
 names is refused rather than answered empty, because an edge has two endpoints and a fact
 about three entities is a question this model cannot express.
 
+**`about` on its own is "everything you hold about this entity."** No query string, newest
+first, honouring `top_k` and `as_of` like any other read. That is the shape a multi-user
+product most wants and the one that used to be missing: the hosted integration guide tells
+a support chatbot to encode its end user as an entity name and recall against it, which is
+how one memory keeps many users apart, and "give me this user's facts" could not be asked.
+The closest thing was inventing a query string broad enough to match everything, which is
+the fact-text workaround `about` exists to replace, with resemblance left deciding which
+entity the answer was about. The response says `ordered_by: recency` and its facts carry
+no `score`, because nothing was ranked and a number that means nothing is worse than no
+number.
+
+An empty answer now says which kind of empty it is. A name nobody has heard of and a name
+with nothing recorded against it used to be the same empty list, and they are opposite
+instructions: one is a typo to fix, the other is an absence to accept.
+
 **The history the store has always kept is readable.** Every fact has carried `t_valid`
 and `t_invalid` since the first migration, and the read path had only ever asked whether a
 fact is current, so the store paid to keep the whole record of what a scope believed and
