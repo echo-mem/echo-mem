@@ -7,7 +7,7 @@ and test work do not.
 Versions before 0.4.0 predate this file. Their history is in the git log and in
 the pull requests, which carry the reasoning rather than just the diff.
 
-## Unreleased
+## 0.7.0
 
 **A fresh install runs on any Postgres with pgvector, and needs no graph
 extension.** `init-db` now installs `migrations/baseline.sql` - the whole
@@ -247,8 +247,6 @@ the schema.
 **No default changes.** Which model is best on a given store is a
 measurement, not a preference, and this is the change that makes the
 measurement runnable at all.
-
-## Unreleased
 
 **A fact now records when this store learned it, not only when it was true.**
 `t_valid` and `t_invalid` have been on every fact since migration 0001 and
