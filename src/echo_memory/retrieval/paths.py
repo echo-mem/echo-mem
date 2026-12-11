@@ -173,8 +173,6 @@ from __future__ import annotations
 
 import re
 
-from echo_memory.infra.db import GRAPH_NAME as GRAPH
-
 #: How far apart two named entities may be and still be called related.
 #:
 #: Two is the shape the harness scores and the shape the README describes: X
@@ -233,9 +231,9 @@ MAX_NAMED_NODES = 2
 def _live(alias: str, as_of: int | None) -> str:
     # Deferred: query_memory imports this module, so a top level import the
     # other way is a cycle. Same reasoning as authored.py.
-    from echo_memory.retrieval.query_memory import live_clause
+    from echo_memory.retrieval.query_memory import live_clause_sql
 
-    return live_clause(alias, as_of)
+    return live_clause_sql(alias, as_of)
 
 
 #: An entity name shorter than this is not evidence that a query named it.
@@ -281,12 +279,12 @@ def named_nodes(conn, group_id: str, query: str) -> list[str]:
     if not text:
         return []
     rows = conn.execute(
-        f"""SELECT n.id::text, lower(n.properties ->> '"name"'::agtype) AS name
-              FROM {GRAPH}."Node" n
-             WHERE (n.properties ->> '"group_id"'::agtype) = %s
-               AND length(n.properties ->> '"name"'::agtype) >= %s
-               AND position(lower(n.properties ->> '"name"'::agtype) IN %s) > 0
-             ORDER BY n.id
+        """SELECT n.node_id::text, lower(n.name) AS name
+              FROM public.graph_node n
+             WHERE n.group_id = %s
+               AND length(n.name) >= %s
+               AND position(lower(n.name) IN %s) > 0
+             ORDER BY n.node_id
              LIMIT 16""",
         (group_id, MIN_NAME, text),
     ).fetchall()
@@ -317,8 +315,8 @@ def _any_adjacent(
     live = _live("e", as_of)
     (joined,) = conn.execute(
         f"""SELECT count(*)
-              FROM {GRAPH}."FACT" e
-             WHERE (e.properties ->> '"group_id"'::agtype) = %s
+              FROM public.graph_edge e
+             WHERE e.group_id = %s
                AND {live}
                AND e.start_id::text = ANY(%s)
                AND e.end_id::text = ANY(%s)
@@ -343,21 +341,22 @@ def _incident(
     if not nodes:
         return {}
     live = _live("e", as_of)
-    # Cast the frontier TOWARD graphid, never the column away from it.
-    # `e.start_id::text = n.node` is the same answer and cannot use
-    # fact_group_start_idx, which is what this whole channel's cost estimate
+    # Cast the frontier TOWARD the column's type, never the column away from
+    # it. `e.start_id::text = n.node` is the same answer and cannot use
+    # graph_edge_start_idx, which is what this whole channel's cost estimate
     # rests on. That is the defect `_graph_candidates` documents at 58,356ms
-    # against 44ms, arriving by a different route.
+    # against 44ms, arriving by a different route. The type on this side used
+    # to be AGE's graphid and is now bigint; the rule did not change with it.
     rows = conn.execute(
-        f"""SELECT n.node, e.id::text,
-                   CASE WHEN e.start_id = n.node::graphid
+        f"""SELECT n.node, e.edge_id::text,
+                   CASE WHEN e.start_id = n.node::bigint
                         THEN e.end_id::text ELSE e.start_id::text END AS far
               FROM unnest(%s::text[]) AS n(node)
-              JOIN {GRAPH}."FACT" e
-                ON (e.start_id = n.node::graphid OR e.end_id = n.node::graphid)
-             WHERE (e.properties ->> '"group_id"'::agtype) = %s
+              JOIN public.graph_edge e
+                ON (e.start_id = n.node::bigint OR e.end_id = n.node::bigint)
+             WHERE e.group_id = %s
                AND {live}
-             ORDER BY n.node, e.id""",
+             ORDER BY n.node, e.edge_id""",
         (nodes, group_id),
     ).fetchall()
     out: dict[str, list[tuple[str, str]]] = {}
