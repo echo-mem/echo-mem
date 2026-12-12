@@ -9,6 +9,16 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+**A benchmark run now says why it cannot be compared.** `backends/mem0.py`
+talks to Mem0's hosted service, on a model and an embedder Mem0 chooses, and
+Zep, cognee and Letta are the same shape, while the echo backend calls no
+model and embeds locally. Retrieval numbers from the two are not like-for-like
+and the gap runs both ways. Runs now carry `comparable_to_other_backends` and
+`not_comparable_because`, in the emitted JSON rather than in a docstring, so a
+number copied out of a results file carries the reason it cannot sit in a
+table beside a vendor's. The confound itself is unfixed: self-hosting the
+vendors behind one model, as graphify's harness does, is the real repair.
+
 **A failed rebuild deleted the segment it was rebuilding.** Shipped earlier
 today and caught by review before anyone ran it. `rebuild_after_reembed`
 discards a scope and projects again when `publish` refuses a width change,
