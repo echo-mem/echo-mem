@@ -9,6 +9,28 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+**A failed rebuild deleted the segment it was rebuilding.** Shipped earlier
+today and caught by review before anyone ran it. `rebuild_after_reembed`
+discards a scope and projects again when `publish` refuses a width change,
+and it decided that by catching `EchoIndexError` - which `index/errors.py`
+makes an alias of `StoreError`, the base of everything this layer raises,
+`BuildError` included. So any build failure at all was read as a dimension
+change and answered with `shutil.rmtree`.
+
+The ordinary path reached it. `echo-memory embedding set` NULLs every
+vector, refills only ACTIVE facts, and deliberately leaves retired ones
+NULL. The build raised `BuildError` on the first retired fact, the clause
+deleted the scope directory, rebuilt, raised again uncaught, and left no
+segment, no Echo Graph CSR and a traceback - after the transaction had
+committed. One superseded fact was enough.
+
+Two changes. The catch now re-raises anything that is not a width refusal,
+so the failure mode of that predicate going stale is a command that stops
+rather than one that destroys. And `build_scope` skips a fact with no
+vector instead of failing on it, which matches the SQL path, where
+`ORDER BY embedding <#> %s` sorts a NULL last and the LIMIT never reaches
+it.
+
 **A read of an unchanged scope no longer asks the database anything.**
 Echo Index decided freshness by `as_of <= watermark`, which can only ever
 help a HISTORICAL read: `now` is always past the watermark, so every
