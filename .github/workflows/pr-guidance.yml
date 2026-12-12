@@ -1,0 +1,136 @@
+# Tell a contributor what this repository will ask of them, on their PR.
+#
+# Two contributor pull requests arrived on 2026-12-12 within hours of the
+# issues inviting them, #237 and #240. Both got `no checks reported`: not a
+# red check, not a pending one, NOTHING. Workflow runs from forks are gated by
+# an organisation setting, so ci.yml, the DCO gate and the changelog gate all
+# stayed silent. Neither author could have known that sign-off is required,
+# that a changelog entry is required, or that the absence of checks was not a
+# pass. One of them shipped a failing test that nothing told them about.
+#
+# ## Why this is allowed to use pull_request_target
+#
+# That trigger is dangerous for two reasons TOGETHER: it carries this
+# repository's secrets and write token, AND it is usually paired with a
+# checkout of the contributor's branch. The danger is the pair.
+#
+# This job NEVER checks out the pull request. It does check out THIS
+# repository, with no `ref:` - and under `pull_request_target` the default ref
+# is the BASE branch, which is our own code, not the contributor's. That is
+# what makes it safe, and it is the only reason a checkout appears at all: the
+# prose below lives in `.github/pr-guidance-*.md` so it can be edited without
+# touching YAML.
+#
+# **The line is `ref:`.** Adding `ref: ${{ github.event.pull_request.head.sha }}`
+# or `refs/pull/N/merge` to that checkout hands this job's write token to code
+# a stranger controls, and every protection here disappears in one line. Same
+# for any step that builds, installs or executes something fetched from the
+# pull request. If that is ever needed, it belongs in `pull_request` or in the
+# maintainer dispatched `validate-pr.yml`, not here.
+#
+# Permissions are the minimum that lets it speak: write on pull requests, read
+# on contents. No packages, no actions, no id-token.
+name: PR guidance
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  guidance:
+    runs-on: ubuntu-latest
+    steps:
+      # No `ref:`. Under pull_request_target this is the base branch, i.e.
+      # our code. See the header: adding a ref is the one change that makes
+      # this dangerous.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github
+          sparse-checkout-cone-mode: false
+
+      - name: Say what is missing, and what will not run by itself
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          IS_FORK: ${{ github.event.pull_request.head.repo.fork }}
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          set -euo pipefail
+
+          # ---- what the gates will say, computed from the API ----------
+          # Every commit needs a Signed-off-by. This mirrors dco.yml rather
+          # than guessing: the gate reads trailers on each commit in the PR.
+          total=$(gh api --paginate "repos/$REPO/pulls/$PR/commits" \
+                    --jq 'length' | awk '{s+=$1} END {print s+0}')
+          unsigned=$(gh api --paginate "repos/$REPO/pulls/$PR/commits" \
+                    --jq '.[] | select((.commit.message | test("(?m)^Signed-off-by: ")) | not) | .sha[0:8]' \
+                    | tr '\n' ' ')
+
+          # changelog.yml: anything outside tests/ and .github/ needs an entry
+          # or the `no changelog` label.
+          files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename')
+          outside=$(printf '%s\n' "$files" | grep -vE '^(tests/|\.github/)' || true)
+          has_changelog=$(printf '%s\n' "$files" | grep -cx 'CHANGELOG.md' || true)
+          labels=$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name] | join(",")')
+
+          # ---- compose ---------------------------------------------------
+          B=$(mktemp)
+          {
+            echo "<!-- echo-bot:guidance -->"
+            echo "### What this repository will ask of you"
+            echo
+
+            if [ "$IS_FORK" = "true" ]; then
+              cat .github/pr-guidance-fork.md
+              echo
+            fi
+
+            echo "#### Sign-off"
+            if [ -z "${unsigned// }" ]; then
+              echo "All $total commit(s) carry \`Signed-off-by\`."
+            else
+              echo "These commits have no \`Signed-off-by\` trailer, and the DCO gate will fail:"
+              echo
+              for s in $unsigned; do echo "- \`$s\`"; done
+              echo
+              echo "\`git commit -s\` adds it. To fix a branch you already pushed:"
+              echo '```'
+              echo 'git rebase --signoff main && git push --force-with-lease'
+              echo '```'
+              echo "It certifies you wrote the code or may submit it ([DCO.md](../blob/main/DCO.md)). There is no CLA and no bot to reply to."
+            fi
+            echo
+
+            echo "#### Changelog"
+            if [ -z "${outside// }" ]; then
+              echo "Nothing outside \`tests/\` and \`.github/\`, so no entry is needed."
+            elif [ "${has_changelog:-0}" != "0" ]; then
+              echo "\`CHANGELOG.md\` is in the diff."
+            elif printf '%s' "$labels" | grep -q 'no changelog'; then
+              echo "Labelled \`no changelog\`, which is the documented way to skip this."
+            else
+              echo "This changes files outside \`tests/\` and \`.github/\` and does not touch \`CHANGELOG.md\`, so that gate will fail."
+              echo
+              echo "Add an entry under \`## Unreleased\`. The rule is the one the file states: anything that changes what a user gets, what a number means, or what the database looks like. If it genuinely changes nothing a user can see, ask for the **\`no changelog\`** label - that is the only way to skip it, and it stays visible beside the check."
+            fi
+            echo
+
+            cat .github/pr-guidance-always.md
+          } > "$B"
+
+          # One comment, updated, rather than a new one on every push.
+          id=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+                 --jq '.[] | select(.body | startswith("<!-- echo-bot:guidance -->")) | .id' \
+               | head -1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$REPO/issues/comments/$id" -F body=@"$B" >/dev/null
+            echo "updated comment $id"
+          else
+            gh pr comment "$PR" --repo "$REPO" --body-file "$B"
+          fi
