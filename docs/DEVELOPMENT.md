@@ -12,7 +12,7 @@ contract section for why.
 ## First-time setup
 
 ```bash
-git clone git@github.com:ayushcodes10/echo-mem.git
+git clone git@github.com:echo-mem/echo-mem.git
 cd echo-mem
 
 # Start Postgres with pgvector + Apache AGE (built from source on top of
