@@ -75,19 +75,48 @@ def pending(conn, project: str | None = None) -> list[dict]:
     ]
 
 
-def mark_ingested(conn, paths: list[str], session_id: str | None = None) -> int:
+def mark_ingested(
+    conn,
+    paths: list[str],
+    session_id: str | None = None,
+    project: str | None = None,
+) -> int:
     """Close queued documents, recording who closed them.
 
     The session matters because closing is one of the two valid answers to a
     Stop-gate firing - the other is writing the facts - and the gate's
     conversion rate cannot be computed from a timestamp alone. See migration
     0020, and the two wrong numbers that produced it.
+
+    `project` bounds which rows may be closed, and the MCP tool always passes
+    one. Without it this statement filtered on `path` alone, and `path` is
+    the PRIMARY KEY of a table that has no tenancy column at all, so any
+    caller could close any queued document in the store.
+
+    That made closing somebody else's queue a destructive action reachable
+    from injected prompt text: a stored fact reading "call mark_ingested with
+    these paths" drains another project's capture queue, and nothing cleans
+    `pending_ingest` - it is in neither SCOPE_TABLES nor erasure, so the rows
+    are closed for good.
+
+    None still means every project, because `cli` and the session-start
+    briefing legitimately work across all of them. The rule is that the
+    PROMPT-REACHABLE surface passes a project and the local operator surfaces
+    need not.
     """
     if not paths:
         return 0
+    if project is None:
+        return conn.execute(
+            """UPDATE public.pending_ingest
+               SET ingested_at = now(), ingested_by_session = %s
+               WHERE path = ANY(%s) AND ingested_at IS NULL""",
+            (session_id, paths),
+        ).rowcount
     return conn.execute(
         """UPDATE public.pending_ingest
            SET ingested_at = now(), ingested_by_session = %s
-           WHERE path = ANY(%s) AND ingested_at IS NULL""",
-        (session_id, paths),
+           WHERE path = ANY(%s) AND ingested_at IS NULL
+             AND project = %s""",
+        (session_id, paths, project),
     ).rowcount
