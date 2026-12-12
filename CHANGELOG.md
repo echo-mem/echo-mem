@@ -25,6 +25,17 @@ fetch as the step it recovers. Both now call
 `--fail`, and the recovery workflow's PyPI precondition moved from the JSON
 API to the simple index, which is what the registry and `pip` actually
 resolve from.
+**The README described the substrate and never named what reads it.** Echo
+Index, Echo Graph and echo-segment are three packages in this repository, each
+installable on its own, and the only mentions of any of them were three CLI
+lines under Usage. A reader came away thinking the answer to "what is this
+built on" was "Postgres", which is true of the system of record and not of the
+read path.
+
+Architecture now carries a section naming all three, with the measurements
+already published for each, and says the thing that makes the layering safe:
+segments are derived, never written through, and never the only copy, so you
+can delete every one of them and get them back from the database.
 
 ## 0.7.0
 
