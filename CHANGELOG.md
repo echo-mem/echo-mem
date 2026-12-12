@@ -7,6 +7,23 @@ and test work do not.
 Versions before 0.4.0 predate this file. Their history is in the git log and in
 the pull requests, which carry the reasoning rather than just the diff.
 
+## Unreleased
+
+**0.7.0 reached PyPI and did not reach the MCP registry.** The release
+workflow fetched its publisher from `releases/latest/download/`, somebody
+else's moving target: on 2026-12-11 the registry project cut v1.8.25 carrying
+no release assets, the URL 404'd, and `curl` without `--fail` wrote the error
+page into the archive so the step died at `gzip: stdin: not in gzip format`
+three lines later, naming neither the URL nor the status. PyPI and the GitHub
+Release had already succeeded, and a tag re-run reads its workflow file from
+the tagged commit, so there was no way to finish the release from main.
+
+`scripts/get_mcp_publisher.sh` now pins the publisher version and passes
+`--fail`, and a dispatchable **Registry** workflow publishes a version that is
+already on PyPI without re-running the rest of the release. It refuses a
+version that disagrees with `server.json`, and one that PyPI's simple index
+does not serve yet.
+
 ## 0.7.0
 
 **A fresh install runs on any Postgres with pgvector, and needs no graph
