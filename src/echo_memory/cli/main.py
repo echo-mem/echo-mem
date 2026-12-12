@@ -56,7 +56,7 @@ from echo_memory.cli.status import fetch_status, render_status
 from echo_memory.cli.why import render_history
 from echo_memory.eval.backends.registry import BACKENDS as external_backends
 from echo_memory.eval.external import DATASETS as external_datasets
-from echo_memory.infra.config import ConfigError, _database_url, load_config
+from echo_memory.infra.config import ConfigError, database_url, load_config
 from echo_memory.infra.db import connect
 from echo_memory.infra.project import detect_project
 from echo_memory.ingestion import bootstrap as bootstrap_mod
@@ -1109,7 +1109,7 @@ def main(argv: list[str] | None = None) -> int:
     # the database URL only, resolved the way load_config resolves it.
     if args.command == "init-db":
         try:
-            database_url = _database_url(os.environ)
+            url = database_url(os.environ)
         except KeyError:
             print(
                 "error: missing required environment variable(s): "
@@ -1122,9 +1122,9 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         try:
             if args.check:
-                initdb.current(database_url)
+                initdb.current(url)
             else:
-                initdb.upgrade(database_url)
+                initdb.upgrade(url)
                 print("Schema is at head. Echo Memory is ready to use.")
         except Exception as e:
             hint = initdb.explain(e)
