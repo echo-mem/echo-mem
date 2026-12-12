@@ -54,8 +54,6 @@ using this index: ECHO_MEMORY_INDEX is unset", but unset means on, so the only
 way to see that line was to have set it to `0`. It now prints the value it
 found.
 
-## Unreleased
-
 **Re-embedding never reached Echo Index, so `reindex` left the index serving
 the vectors it had just replaced.** `echo-memory reindex` exists because the
 embedding text changed and mixed vectors "quietly rank worse";
