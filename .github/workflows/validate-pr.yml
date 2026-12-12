@@ -1,0 +1,116 @@
+# Run the full suite against a pull request a maintainer names.
+#
+# This exists because contributor pull requests arrive with NO checks at all.
+# On 2026-12-12 two arrived within hours of the issues inviting them, #237 and
+# #240, and `gh pr checks` reported "no checks reported" on both. Workflow runs
+# on pull requests from forks are gated by an organisation setting, so `ci.yml`
+# - which triggers on `pull_request` - never started. A reviewer reading the
+# checks list saw an absence of red and no way to tell it from green.
+#
+# That is not a theoretical cost. #237 shipped a failing integration test, and
+# it was found only because somebody ran the branch by hand.
+#
+# Deliberately NOT `pull_request_target`. That trigger runs with this
+# repository's secrets and write token against code the contributor controls,
+# which turns "validate a stranger's patch" into "execute a stranger's patch
+# with our credentials". The whole reason fork runs are gated is to prevent
+# exactly that, and routing around the gate with the one trigger that ignores
+# it would be worse than the gap.
+#
+# So: `workflow_dispatch`, a maintainer names the PR, and the checkout is the
+# PR's MERGE ref - what the code becomes after merging, not what the branch
+# holds in isolation. A branch can pass alone and fail against a main that
+# moved under it, which is the failure `strict: true` protects main from and
+# which a reviewer should see before approving rather than after merging.
+#
+# Permissions are read-only and no secret is exposed to the job.
+name: Validate PR
+
+on:
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: "Pull request number to validate"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The MERGE ref, not the head. See the header.
+          ref: refs/pull/${{ inputs.pr }}/merge
+          persist-credentials: false
+
+      - name: Say what is actually being tested
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ inputs.pr }}
+        run: |
+          # A run that validated a different commit than the reviewer is
+          # looking at is worse than no run, so the resolved sha is printed
+          # before anything else happens.
+          echo "PR #$PR"
+          echo "merge ref resolves to $(git rev-parse HEAD)"
+          gh pr view "$PR" --repo "$GITHUB_REPOSITORY" \
+            --json headRefOid,isCrossRepository,author \
+            --jq '"head=\(.headRefOid) fork=\(.isCrossRepository) author=\(.author.login)"'
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.11"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      # The SAME image ci.yml builds, from docker/postgres.Dockerfile. A plain
+      # pgvector image is not enough: the integration suite runs the alembic
+      # chain from base, and 0001 opens with `CREATE EXTENSION age`. I wrote
+      # this with `pgvector/pgvector:pg16` first and it would have failed every
+      # integration run on the first migration.
+      - name: Build Postgres + pgvector + Apache AGE image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: docker/postgres.Dockerfile
+          tags: echo-mem-db:ci
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Start database
+        run: |
+          docker run -d --name echo-mem-db \
+            -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=echo_memory_test \
+            -p 5433:5432 echo-mem-db:ci
+          for i in $(seq 1 30); do
+            docker exec echo-mem-db pg_isready -U postgres && break
+            sleep 2
+          done
+
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ".[dev]"
+
+      - name: Lint
+        run: ruff check src/ tests/
+
+      - name: Unit tests
+        run: pytest tests/unit -q
+
+      # Integration last and not fail-fast-skipped: #237's only failing test
+      # was an integration one, and a validation job that stopped at unit
+      # tests would have called it green.
+      - name: Integration tests
+        env:
+          ECHO_MEMORY_DATABASE_URL: postgresql://postgres:postgres@localhost:5433/echo_memory_test
+          ECHO_MEMORY_USER_ID: ci
+          ECHO_MEMORY_AGENT_ID: ci
+        run: pytest tests/integration -q -m "not eval"
