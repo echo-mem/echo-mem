@@ -111,6 +111,11 @@ class Manifest:
     n: int
     dim: int
     watermark: int
+    #: The scope's `graph_epoch` when this segment was projected. None means
+    #: the segment predates the field; `matches_source` then returns False,
+    #: because an unknown version has to mean "ask the database", never
+    #: "assume nothing changed". Same contract as echo_graph's manifest.
+    source_version: int | None = None
 
     def to_json(self) -> str:
         return json.dumps(
@@ -121,6 +126,7 @@ class Manifest:
                 "n": self.n,
                 "dim": self.dim,
                 "watermark": self.watermark,
+                "source_version": self.source_version,
             },
             indent=2,
             sort_keys=True,
@@ -140,6 +146,13 @@ class Manifest:
                 n=int(d["n"]),
                 dim=int(d["dim"]),
                 watermark=int(d["watermark"]),
+                # Absent and null both read as None rather than being
+                # defaulted, so an older segment fails closed instead of
+                # matching some epoch by accident.
+                source_version=(
+                    None if d.get("source_version") is None
+                    else int(d["source_version"])
+                ),
             )
         except (KeyError, TypeError, ValueError) as exc:
             raise EchoIndexError(f"unreadable manifest: {exc}") from exc
@@ -255,6 +268,24 @@ class ScopeIndex:
     @property
     def watermark(self) -> int:
         return self.manifest.watermark
+
+    def matches_source(self, version: int | None) -> bool:
+        """Whether this segment was projected from exactly this version.
+
+        True means nothing has changed the scope since the build, so the
+        segment IS the answer and no delta query is needed for any `as_of`,
+        not merely for ones at or before the watermark.
+
+        A segment with no recorded version returns False. An unknown version
+        has to mean "ask the database"; defaulting it to a match would serve
+        a stale answer silently, which is the failure this whole layer is
+        built to make impossible.
+        """
+        return (
+            self.manifest.source_version is not None
+            and version is not None
+            and self.manifest.source_version == version
+        )
 
     @property
     def edge_ids(self) -> np.ndarray:
@@ -425,6 +456,7 @@ def publish(
     t_invalid: np.ndarray,
     conf: np.ndarray,
     watermark: int | None = None,
+    source_version: int | None = None,
 ) -> Manifest:
     """Write a new generation for one scope and make it current.
 
@@ -512,6 +544,7 @@ def publish(
             n=n,
             dim=dim,
             watermark=int(time.time()) if watermark is None else int(watermark),
+            source_version=source_version,
         )
         write_manifest_atomically(d, MANIFEST_NAME, manifest.to_json())
     return manifest

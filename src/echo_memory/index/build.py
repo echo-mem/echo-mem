@@ -38,6 +38,7 @@ import numpy as np
 
 from echo_index.format import T_OPEN
 from echo_index.search import Manifest, publish
+from echo_memory.graph import epoch as graph_epoch
 from echo_segment.errors import StoreError
 
 GRAPH: Final = "echo_memory"
@@ -169,6 +170,11 @@ def build_scope(
 
     with conn.transaction():
         conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        # INSIDE the snapshot, before the rows, for the reason graph_build
+        # states: read before the transaction and the version is older than
+        # the data; read after and it is newer, and newer is the dangerous
+        # direction, because a reader would believe a stale segment current.
+        source_version = graph_epoch.current_epoch(conn, group_id)
         cur = conn.execute(_SCOPE_SQL, (group_id,))
         while rows := cur.fetchmany(FETCH_BATCH):
             for edge_id, embedding, tv, ti, confidence in rows:
@@ -217,6 +223,7 @@ def build_scope(
         t_invalid=np.asarray(t_invalid, dtype=np.int64),
         conf=np.asarray(conf, dtype=np.float32),
         watermark=watermark,
+        source_version=source_version,
     )
 
 
