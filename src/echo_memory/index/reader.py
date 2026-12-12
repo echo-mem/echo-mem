@@ -51,6 +51,7 @@ from typing import Final
 import numpy as np
 
 from echo_index.search import DEFAULT_MAX_SCAN, EchoIndexError, Hit, ScopeIndex
+from echo_memory.graph import epoch as graph_epoch
 
 GRAPH: Final = "echo_memory"
 
@@ -193,7 +194,25 @@ def scoped_search(
 
     try:
         moment = now if as_of is None else as_of
-        fresh = moment <= idx.watermark
+
+        # Two independent ways the segment can be the whole answer.
+        #
+        # The watermark one is about the QUESTION: a moment at or before the
+        # build cannot be affected by anything written after it. It serves
+        # historical reads and never a current-time one, because `now` is
+        # always past the watermark.
+        #
+        # The epoch one is about the SCOPE: if nothing has changed it since
+        # the build, the segment is exact for every `as_of`, including now.
+        # That is the case the watermark can never cover and the common case
+        # in a read-heavy store, where most reads follow no write at all.
+        #
+        # Fails closed twice over: a segment with no recorded version never
+        # matches, and the epoch is read fresh rather than cached, so a write
+        # between two reads is seen by the second.
+        fresh = moment <= idx.watermark or idx.matches_source(
+            graph_epoch.current_epoch(conn, group_id)
+        )
 
         # The segment alone, over-fetched unless it is already exact, because
         # suppressions shorten the list after the fact.
