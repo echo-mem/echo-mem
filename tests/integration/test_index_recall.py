@@ -157,7 +157,15 @@ def test_detects_loss_and_pins_what_each_scan_mode_recovers(migrated_db):
         "with iterative_scan off the index returned everything a full scan "
         "did, so this checker cannot see loss at all"
     )
-    assert without.mean_recall < 0.2, without
+    # Inclusive, with a tolerance, and that is not slack. 0.2 is a designed
+    # ceiling: the fixture is built so this mode recovers at most one of five.
+    # Three probes each recovering exactly 0.2 average to 0.20000000000000004
+    # in IEEE754, so a strict `< 0.2` fails on the float representation while
+    # the property it checks holds. That is what failed contributor PR #237 in
+    # CI, printing `assert 0.20000000000000004 < 0.2`, and it would keep
+    # failing now that the probe sample is deterministic rather than failing
+    # only sometimes.
+    assert without.mean_recall <= 0.2 + 1e-9, without
     assert without.short > 0, without
     assert "returning less than the data holds" in index_recall.render(without)
 
