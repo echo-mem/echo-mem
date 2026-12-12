@@ -60,12 +60,32 @@ PyPI first. That is why the workflow does PyPI, then the GitHub Release, then
 the registry, and why the first automated publish is the first release after
 the rename.
 
+### When the tag published but the registry step did not
+
+Run the **Registry publish** workflow from the Actions tab. It publishes
+whatever version `server.json` names, after checking that PyPI's simple index
+already serves it. It cannot republish to PyPI and cannot cut a Release, so it
+is safe to press twice.
+
+That workflow has existed since v0.5.6 for exactly this. It did not save 0.7.0
+on 2026-12-11, because it carried the same fetch as the step it recovers:
+`releases/latest/download/`, no `--fail`, `_amd64` hardcoded. Upstream cut
+v1.8.25 with no release assets, the URL 404'd, `curl` wrote the error page
+into the archive and the step died at `gzip: stdin: not in gzip format` three
+lines later. A recovery path that fails the same way as the thing it recovers
+is not a recovery path, and that is the actual defect of that day.
+
+Both now call `scripts/get_mcp_publisher.sh`, which pins the version and
+passes `--fail`. Re-running the *tag* still cannot help, because a
+tag-triggered run reads its workflow file from the tagged commit, which is why
+a dispatchable path has to exist and has to work.
+
 ### Doing it by hand, if the workflow is ever the problem
 
 ```bash
-brew install mcp-publisher     # or download from the registry's releases
-mcp-publisher login dns --domain echo-mem.com --private-key <hex>
-mcp-publisher publish
+scripts/get_mcp_publisher.sh   # pinned; MCP_PUBLISHER_VERSION overrides
+./mcp-publisher login dns --domain echo-mem.com --private-key <hex>
+./mcp-publisher publish
 ```
 
 ### The old listing has to be DELETED first, not deprecated

@@ -36,14 +36,22 @@ jobs:
       # whose version is not on PyPI yet is refused, and the refusal reads as
       # an ownership problem rather than an ordering one, so it is worth
       # catching here with a message that says which it is.
+      #
+      # The SIMPLE index, not the JSON API. The JSON API serves a version's
+      # metadata before the index that pip and the registry resolve from
+      # lists its files, so asking the JSON API answers "does this version
+      # exist" when the question is "can anything install it yet".
       - name: The version in server.json must already be on PyPI
         run: |
           VERSION=$(python -c "import json;print(json.load(open('server.json'))['version'])")
           echo "server.json says $VERSION"
-          if ! curl -sf "https://pypi.org/pypi/echo-mem/$VERSION/json" >/dev/null; then
-            echo "echo-mem $VERSION is not on PyPI, so the registry will refuse" >&2
-            echo "it. Publish the release first; this workflow is the recovery" >&2
-            echo "path for when only the registry step failed." >&2
+          if ! curl --fail --silent --show-error --location \
+                 https://pypi.org/simple/echo-mem/ \
+               | grep -q "echo_mem-${VERSION}\.tar\.gz"; then
+            echo "PyPI's simple index does not serve echo-mem $VERSION yet, so" >&2
+            echo "the registry will refuse it. Publish the release first; this" >&2
+            echo "workflow is the recovery path for when only the registry step" >&2
+            echo "failed." >&2
             exit 1
           fi
 
@@ -51,8 +59,11 @@ jobs:
         env:
           DNS_KEY: ${{ secrets.MCP_REGISTRY_DNS_KEY }}
         run: |
-          curl -sSL -o mcp-publisher.tar.gz \
-            "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_amd64.tar.gz"
-          tar xzf mcp-publisher.tar.gz mcp-publisher
+          # Pinned and --fail'd; see the script for the outage that is about.
+          # This step is why 0.7.0 could not be recovered: the recovery path
+          # carried the same unpinned, unchecked fetch as the thing it
+          # recovers, so one upstream release with no assets took out both.
+          scripts/get_mcp_publisher.sh
+
           ./mcp-publisher login dns --domain echo-mem.com --private-key "$DNS_KEY"
           ./mcp-publisher publish
