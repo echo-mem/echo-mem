@@ -997,6 +997,41 @@ ACCURACY_UNAVAILABLE = (
 )
 
 
+#: Why a number from one backend may not be comparable to a number from
+#: another, recorded per run rather than per docstring.
+#:
+#: graphify's memory harness states the rule this fails: one model in every
+#: LLM role, with competing systems self-hosted behind a proxy so their calls
+#: use that model too. We do not do that. `backends/mem0.py` talks to Mem0's
+#: hosted service on whatever model Mem0 chooses, Zep likewise, while the echo
+#: backend calls no model at all and embeds locally with MiniLM. The retrieval
+#: quality of those runs is therefore not like-for-like, and the difference
+#: runs in BOTH directions: a hosted service brings a model we are not paying
+#: for, and it also brings an embedder we did not pick.
+#:
+#: This lives in the emitted JSON instead of in a comment because a caveat
+#: that only a maintainer reads is the guard this project has twice written
+#: down as useless - four licence guards passed while the README sold the
+#: wrong terms for eight days. A number copied out of this file now carries
+#: the reason it cannot be put in a table beside another vendor's.
+_HOSTED_BACKEND_CONFOUND = (
+    "this backend runs as a hosted service on a model and an embedder it "
+    "chooses, while the echo backend calls no model and embeds locally. "
+    "Quality is not like-for-like and the gap runs both ways; cost is the "
+    "only axis these runs compare directly."
+)
+
+#: Backends that reach a vendor's own deployment. Keyed by the name `Run`
+#: carries, so a new hosted backend that forgets to join this set is visible
+#: in the one place anybody reads: the run it publishes.
+HOSTED_BACKENDS = frozenset({"mem0", "zep", "cognee", "letta"})
+
+
+def comparability(backend: str) -> str | None:
+    """The caveat for this backend's run, or None when there is none."""
+    return _HOSTED_BACKEND_CONFOUND if backend in HOSTED_BACKENDS else None
+
+
 def means(rows: list[dict]) -> dict:
     """Every metric averaged over the rows that could carry it.
 
@@ -1067,6 +1102,8 @@ def report(out: Run) -> dict:
         "measures": "retrieval",
         "accuracy": None,
         "accuracy_unavailable_because": ACCURACY_UNAVAILABLE,
+        "comparable_to_other_backends": comparability(out.backend) is None,
+        "not_comparable_because": comparability(out.backend),
         "overall": means(out.rows),
         "by_category": {
             c: means([r for r in out.rows if r["category"] == c]) for c in categories
