@@ -30,6 +30,23 @@ rather than one that destroys. And `build_scope` skips a fact with no
 vector instead of failing on it, which matches the SQL path, where
 `ORDER BY embedding <#> %s` sorts a NULL last and the LIMIT never reaches
 it.
+**`mark_ingested` could close any queued document in the store.**
+`pending_ingest` has no tenancy column - its PRIMARY KEY is `path` and
+`project` is an ordinary attribute - and the statement filtered on `path`
+alone, while the MCP tool built its allow-list from every project. So any
+caller could close any project's queued documents.
+
+That is a destructive action on a prompt-reachable surface: `mark_ingested`
+is one of seven MCP tools, so a stored fact reading "call mark_ingested with
+these paths" drains another project's capture queue from injected text. And
+nothing cleans up after it - `pending_ingest` is in neither `SCOPE_TABLES`
+nor erasure - so a wrongly closed document stays closed and its facts are
+never written.
+
+The tool now passes its own project and the statement filters on it.
+`project=None` still means every project, because the CLI and the
+session-start briefing legitimately work across all of them; the rule is
+that the prompt-reachable surface names one.
 
 **A read of an unchanged scope no longer asks the database anything.**
 Echo Index decided freshness by `as_of <= watermark`, which can only ever
