@@ -178,6 +178,19 @@ def build_scope(
         cur = conn.execute(_SCOPE_SQL, (group_id,))
         while rows := cur.fetchmany(FETCH_BATCH):
             for edge_id, embedding, tv, ti, confidence in rows:
+                if embedding is None:
+                    # A fact with no vector cannot be a vector-search result,
+                    # so leaving it out of the segment matches what the SQL
+                    # path already does: `ORDER BY embedding <#> %s` sorts a
+                    # NULL last and the LIMIT never reaches it.
+                    #
+                    # These exist by design. `echo-memory embedding set`
+                    # re-embeds ACTIVE facts only and documents that a
+                    # retired fact keeps its row and gets no new vector, so
+                    # the column cannot go back to NOT NULL while one exists.
+                    # Before this, the first such row raised BuildError and
+                    # took the whole scope's build with it.
+                    continue
                 v = _as_vector(embedding, dim)
                 if dim is None:
                     dim = int(v.shape[0])
