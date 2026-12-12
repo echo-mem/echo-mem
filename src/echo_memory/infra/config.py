@@ -73,13 +73,13 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
     return Config(
         user_id=env["ECHO_MEMORY_USER_ID"],
         agent_id=env["ECHO_MEMORY_AGENT_ID"],
-        database_url=_database_url(env),
+        database_url=database_url(env),
         project=detect_project(env=env),
         solo_key=env.get("ECHO_MEMORY_SOLO_KEY") or None,
     )
 
 
-def _database_url(env: Mapping[str, str]) -> str:
+def database_url(env: Mapping[str, str]) -> str:
     """The connection string, from a file when one is named.
 
     `install` writes the URL - password inline - into config files and used to
