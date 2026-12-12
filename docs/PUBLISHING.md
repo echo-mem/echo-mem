@@ -62,21 +62,23 @@ the rename.
 
 ### When the tag published but the registry step did not
 
-Run the **Registry** workflow from the Actions tab with the version as its
-input. It checks `server.json` against what you typed, checks PyPI's simple
-index actually serves that version, and then publishes. It cannot republish to
-PyPI and cannot cut a Release, so it is safe to press twice.
+Run the **Registry publish** workflow from the Actions tab. It publishes
+whatever version `server.json` names, after checking that PyPI's simple index
+already serves it. It cannot republish to PyPI and cannot cut a Release, so it
+is safe to press twice.
 
-This exists because of 0.7.0 on 2026-12-11. PyPI and the GitHub Release both
-succeeded and the registry step died fetching `mcp-publisher`: upstream had
-just cut v1.8.25 with no release assets, so `releases/latest/download/` 404'd.
-Re-running the tag workflow would not have helped, because a tag-triggered run
-reads its workflow file from the tagged commit, and the only other way to
-finish the release was to delete and re-push a tag that had already shipped a
-package to PyPI.
+That workflow has existed since v0.5.6 for exactly this. It did not save 0.7.0
+on 2026-12-11, because it carried the same fetch as the step it recovers:
+`releases/latest/download/`, no `--fail`, `_amd64` hardcoded. Upstream cut
+v1.8.25 with no release assets, the URL 404'd, `curl` wrote the error page
+into the archive and the step died at `gzip: stdin: not in gzip format` three
+lines later. A recovery path that fails the same way as the thing it recovers
+is not a recovery path, and that is the actual defect of that day.
 
-`scripts/get_mcp_publisher.sh` now pins the publisher version and passes
-`--fail`, so neither half of that can repeat quietly.
+Both now call `scripts/get_mcp_publisher.sh`, which pins the version and
+passes `--fail`. Re-running the *tag* still cannot help, because a
+tag-triggered run reads its workflow file from the tagged commit, which is why
+a dispatchable path has to exist and has to work.
 
 ### Doing it by hand, if the workflow is ever the problem
 
