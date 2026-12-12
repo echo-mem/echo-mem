@@ -24,9 +24,7 @@ costs, and a number from this one should be reported as such.
 
 from __future__ import annotations
 
-import os
-
-from .base_client import env_int, env_str, require_env
+from .base_client import env_bool, env_int, env_str, require_env
 
 __all__ = ["EchoMemClient"]
 
@@ -58,6 +56,20 @@ class EchoMemClient:
         self._agent_id = env_str("ECHOMEM_AGENT_ID", "omnimemeval") or "omnimemeval"
         self._top_k_cap = env_int("ECHOMEM_TOP_K_CAP", 100)
 
+        # Which of the two real configurations this run measures. They are
+        # different systems and their numbers are not interchangeable; see the
+        # module docstring and the README beside this file.
+        self._extract = env_bool("ECHOMEM_EXTRACT", False)
+        self._deferred = 0
+        self._written = 0
+        if self._extract:
+            from echo_memory.cli import llm
+
+            # Both-or-neither, enforced by the engine: a key with no model
+            # names nothing to call, and a model with no key cannot call it.
+            self._provider = llm.provider_from_env()
+            self._complete = llm.complete
+
     # ── scope ────────────────────────────────────────────────────────────────
 
     @staticmethod
@@ -74,6 +86,80 @@ class EchoMemClient:
     # ── write ────────────────────────────────────────────────────────────────
 
     def add(self, messages, user_id, batch_size=None) -> None:
+        """Store this batch, in whichever configuration the run declared."""
+        if self._extract:
+            return self._add_extracted(messages, user_id)
+        return self._add_verbatim(messages, user_id)
+
+    def _add_extracted(self, messages, user_id) -> None:
+        """Extract entities and facts first, then write them.
+
+        This is the configuration Echo Mem actually sells. The agent normally
+        does this work inside a turn it was taking anyway; a harness has no
+        agent, so the adapter stands in for one using the model the harness
+        designates, and that cost is reported rather than hidden.
+
+        **The entities are not asserted new here, and that is the point.**
+        Verbatim mode asserts them new so that turns stop superseding one
+        another. Letting resolution run instead is what lets a later session
+        land on an entity an earlier one created, and it is the only way a
+        benchmark exercises the graph at all: ingested as turns, LoCoMo builds
+        5,882 degree-1 leaves under one relation type, so no number from that
+        shape says anything about the graph in either direction.
+
+        Resolution refusing is therefore expected, and is counted rather than
+        raised. `write_episode` DEFERS on ambiguity: it returns a dict with no
+        edges and no error field. A run that did not count these would score a
+        store far emptier than its ingest log implies, which is the failure
+        that once cost a customer 25,000 facts.
+        """
+        from echo_memory.distil import candidates as extraction
+        from echo_memory.ingestion.write_episode import write_episode
+
+        turns = [
+            f"[{m.get('chat_time')}] {m['content'].strip()}"
+            if m.get("chat_time") else m["content"].strip()
+            for m in messages
+            if (m.get("content") or "").strip()
+        ]
+        if not turns:
+            return
+
+        group_id = self._group_id(user_id)
+        result = extraction.extract(turns, self._provider, self._complete)
+        for failure in result.failures:
+            # A failed batch is not a failed run - thirty batches with one
+            # timeout should yield twenty-nine batches of facts and a line
+            # saying so - but it has to be visible, because silent loss here
+            # reads as bad recall rather than as a missing ingest.
+            print(f"echomem: extraction batch failed: {failure}", flush=True)
+
+        for i, cand in enumerate(result.candidates):
+            entities, facts = cand.as_episode()
+            written = write_episode(
+                self._conn, group_id, f"{user_id}-{i}",
+                entities, facts, {}, self._embedder,
+                project=f"{user_id}:{i}", agent_id=self._agent_id,
+            )
+            if written.get("edges_created"):
+                self._written += 1
+            else:
+                self._deferred += 1
+
+    def ingest_report(self) -> dict:
+        """What the ingest actually stored, for the run to print.
+
+        Deferrals are the number worth watching: they are writes that returned
+        successfully and stored nothing.
+        """
+        return {
+            "mode": "extracted" if self._extract else "verbatim",
+            "facts_written": self._written,
+            "writes_deferred": self._deferred,
+            "model_calls_at_write": "one per 40-turn batch" if self._extract else 0,
+        }
+
+    def _add_verbatim(self, messages, user_id) -> None:
         """Write one fact per turn, verbatim, with no model call.
 
         Both entity mentions are asserted as new, and both assertions matter.
@@ -124,7 +210,9 @@ class EchoMemClient:
             # defers on ambiguity and refuses over-long text, and in both cases
             # it returns a dict with no edges rather than raising. Letting that
             # pass would score a run against a store that is quietly empty.
-            if not result.get("edges_created"):
+            if result.get("edges_created"):
+                self._written += 1
+            else:
                 raise RuntimeError(
                     f"echomem: write refused for {node} in {group_id}: "
                     f"{result.get('error') or result}"
