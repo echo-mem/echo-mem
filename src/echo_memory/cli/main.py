@@ -56,7 +56,7 @@ from echo_memory.cli.status import fetch_status, render_status
 from echo_memory.cli.why import render_history
 from echo_memory.eval.backends.registry import BACKENDS as external_backends
 from echo_memory.eval.external import DATASETS as external_datasets
-from echo_memory.infra.config import ConfigError, load_config
+from echo_memory.infra.config import ConfigError, database_url, load_config
 from echo_memory.infra.db import connect
 from echo_memory.infra.project import detect_project
 from echo_memory.ingestion import bootstrap as bootstrap_mod
@@ -1103,6 +1103,37 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "judge-external":
         return _judge_external(args)
 
+    # Same reason as quickstart, from the other side: init-db creates the
+    # schema and reads no user/agent scope, so requiring those variables to
+    # reach it would refuse the first command a pip install runs. It needs
+    # the database URL only, resolved the way load_config resolves it.
+    if args.command == "init-db":
+        try:
+            url = database_url(os.environ)
+        except KeyError:
+            print(
+                "error: missing required environment variable(s): "
+                "ECHO_MEMORY_DATABASE_URL",
+                file=sys.stderr,
+            )
+            return 1
+        except ConfigError as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+        try:
+            if args.check:
+                initdb.current(url)
+            else:
+                initdb.upgrade(url)
+                print("Schema is at head. Echo Memory is ready to use.")
+        except Exception as e:
+            hint = initdb.explain(e)
+            if hint is None:
+                raise
+            print(f"error: {hint}", file=sys.stderr)
+            return 1
+        return 0
+
     try:
         config = load_config()
     except ConfigError as e:
@@ -1463,21 +1494,6 @@ def main(argv: list[str] | None = None) -> int:
             adopt.render(results, applied=args.apply, manual=adopt.manual_steps(config)),
             end="",
         )
-        return 0
-
-    if args.command == "init-db":
-        try:
-            if args.check:
-                initdb.current(config.database_url)
-            else:
-                initdb.upgrade(config.database_url)
-                print("Schema is at head. Echo Memory is ready to use.")
-        except Exception as e:
-            hint = initdb.explain(e)
-            if hint is None:
-                raise
-            print(f"error: {hint}", file=sys.stderr)
-            return 1
         return 0
 
     if args.command == "install":
