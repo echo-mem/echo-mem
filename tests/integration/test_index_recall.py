@@ -185,3 +185,55 @@ def test_an_empty_scope_is_not_an_error(migrated_db):
     assert report.probes == 0
     assert report.facts == 0
     assert "nothing to verify" in index_recall.render(report)
+
+
+def test_the_probe_sample_is_the_same_in_two_stores_holding_the_same_facts(
+    migrated_db,
+):
+    """The sample must follow the data, not the row ids.
+
+    `_probe_vectors` ordered by `md5(edge_id::text)` and its docstring called
+    that stable. It was stable across repeated calls on one store and nothing
+    more: `edge_id` is a sequence, so the same facts written a second time
+    draw a different sample and `measure` reports a different recall for data
+    that did not change. A diagnostic whose answer moves on its own cannot be
+    used to decide anything.
+
+    This is written as two scopes rather than two databases because that is
+    the same defect in the cheap form: the second scope's rows are allocated
+    ids after the first's, exactly as a re-ingest or a second store would be.
+    Under the old ordering the two samples shared nothing.
+    """
+    conn = connect(migrated_db)
+    embedder = HashEmbedder()
+    facts = [
+        f"service {i} went down during incident {i}" for i in range(12)
+    ]
+
+    def write(group: str) -> None:
+        for i, fact in enumerate(facts):
+            write_episode(
+                conn, group, f"{group}-s{i}",
+                [{"name": f"service {i}", "type": "component"},
+                 {"name": f"incident {i}", "type": "event"}],
+                [{"source": f"service {i}", "target": f"incident {i}",
+                  "relation_type": "caused", "confidence": "extracted",
+                  "fact": fact}],
+                {}, embedder, assume_new=True,
+            )
+
+    write("probe-stability-first")
+    write("probe-stability-second")
+
+    first = index_recall._probe_vectors(conn, "probe-stability-first", 3)
+    second = index_recall._probe_vectors(conn, "probe-stability-second", 3)
+
+    assert len(first) == 3, first
+    assert first == second, (
+        "two scopes holding identical facts drew different probe samples, so "
+        "the sample is keyed on row ids rather than on the data"
+    )
+
+    # And still stable call to call, which is the property the original
+    # ordering did have and this must not lose.
+    assert index_recall._probe_vectors(conn, "probe-stability-first", 3) == first

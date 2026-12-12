@@ -94,8 +94,14 @@ DELIBERATE = {
         "the full trial list, printed whole; no LIMIT and no selection",
     ("intelligence/lessons.py", "node_id"):
         "the unique key itself",
-    ("retrieval/index_recall.py", "md5(edge_id::text) LIMIT %s"):
-        "a deterministic pseudo-random sample, already keyed on the unique id",
+    ("retrieval/index_recall.py", "md5(embedding::text) LIMIT %s"):
+        "a deterministic pseudo-random sample. The key is NOT unique - two "
+        "identical facts embed to the same vector and so hash alike - but a "
+        "tiebreak would change nothing that is measured: the caller wants "
+        "vectors, and duplicate rows under one hash supply the same vector, "
+        "so whichever is picked the sample is identical. Keyed on the "
+        "embedding rather than on edge_id because edge_id is a sequence, and "
+        "ordering by it drew a different sample in every store",
 }
 
 _ORDER_BY = re.compile(r"\bORDER BY\b(.*)", re.IGNORECASE)
