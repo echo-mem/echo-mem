@@ -11,6 +11,10 @@ never calls a model to store one. The graph layer and the vector layer underneat
 both ours: no vector database to rent, no embedding API, and nothing of yours sitting in
 an index somebody else runs.
 
+Your Postgres is the system of record. Reads go through two storage layers built here,
+**Echo Index** for vectors and **Echo Graph** for traversal, both exact and both
+rebuildable from the database at any time. [What they are](#the-storage-layer-is-ours-too).
+
 ![Claude Code writes a decision with no model call; Cursor recalls it three days later and the fact still names who wrote it](.github/branding/demo.gif)
 
 <sub>Every line above is real output, captured from these commands against a throwaway
@@ -572,15 +576,70 @@ score MRR 0.242 today, and anything shipped here has to beat that. Personalised 
 was the candidate mechanism; nothing has been measured for it, so it is not promised. The
 one hop graph expansion that was measured ships off, because it scored worse.
 
+### The storage layer is ours too
+
+Postgres is the **system of record** and takes every write. It is not, by itself, what
+answers a read. Three packages in this repository sit between a query and the database,
+and each one is installable on its own:
+
+```
+echo-segment   the file format: immutable, memory-mapped, one file per scope
+               per generation. Knows nothing about facts, agents or SQL.
+    |
+    +-- echo-index   vectors in a segment    -> similarity
+    +-- echo-graph   a CSR in a segment      -> traversal
+```
+
+Everything there is **derived**. A segment is rebuilt from the tables, never written
+through, and is never the only copy of anything, so a bug in this layer costs a rebuild
+rather than data. With a scope's segment absent, or `ECHO_MEMORY_INDEX=0`, reads fall
+back to the SQL path silently and completely.
+
+**[Echo Index](docs/ECHO_INDEX.md) is exact, not approximate.** The index it replaced was
+a single global HNSW with no `group_id` in it, answering per scope questions, which is
+the filtered-ANN problem in its purest form. Measured on the author's live store, 1,082
+vectors of 384 dimensions, warm cache:
+
+| path | latency | recall@10 |
+|---|---|---|
+| pgvector HNSW, `strict_order` | 0.312 ms | 0.633 |
+| pgvector HNSW, `relaxed_order` | 0.290 ms | 1.000 |
+| Postgres exact scan, index refused | 0.307 ms | 1.000 |
+| the same vectors, contiguous `float32` | **0.007 ms** | 1.000 |
+
+The three Postgres figures agree because all three pay heap tuple deserialisation,
+varlena decoding and executor overhead per row. The arithmetic was never the cost. At
+seven microseconds an approximate index has nothing left to win and recall to lose, so
+there is no ANN structure here and no parameter that can be set wrong. Recall is 1.000
+by construction. Whole read path, identical results over 150 queries: 1,082 facts
+3.04 ms to 1.18 ms, 512 facts 2.06 ms to 0.62 ms, 499 facts 2.00 ms to 0.57 ms.
+
+**[Echo Graph](src/echo_graph/README.md) answers a hop by slicing an array.** A
+compressed sparse row over one scope, so traversal needs no plan, no join and no round
+trip per hop. The measurement behind it, on our own store: the same question through
+Cypher planned as a sequential scan at 3.75 ms, and as an index-only scan against a
+plain table at 0.026 ms. **It takes no writes at all**, which is the likeliest
+misreading of a layer that replaced Apache AGE in 0.7.0: your database still does the
+writing, the transactions and the durability, and this only answers traversal faster.
+
+Both are the wrong tool for one large unpartitioned corpus, and say so. The design point
+is many small scopes, each queried on its own. The live store's are 1,082, 512 and 499
+facts.
+
 **Interface** [Model Context Protocol](https://modelcontextprotocol.io), so any compliant
 agent reads and writes the same graph.
 
 **What it all sits on** One PostgreSQL instance, with `pgvector`, from a single local
 agent up to an organisation wide shared graph, with no forced migration later. The
-substrate is deliberately ordinary and is not where the work is: there is nothing new for
-anyone to operate, back up or learn, and no second engine to introduce into a stack that
-already has one. The graph is two ordinary tables rather than a graph extension, which is
-what lets a managed Postgres host it.
+*substrate* is deliberately ordinary: there is nothing new for anyone to operate, back up
+or learn, and no second engine to introduce into a stack that already has one. The graph
+is two ordinary tables rather than a graph extension, which is what lets a managed
+Postgres host it.
+
+Ordinary substrate is not the same as a plain Postgres deployment. Echo Index and Echo
+Graph above it are where the read path's work is, and they are ours. The point of keeping
+the bottom boring is that the layers that are not boring stay **derived**: you can delete
+every segment on disk, lose nothing, and get them back from the database.
 
 ## Status
 
