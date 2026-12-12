@@ -1714,11 +1714,14 @@ def query_memory(
             if only is not None:
                 allowed = set(only)
                 ppr_ids = [e for e in ppr_ids if e in allowed]
-            if ppr_ids:
-                expand_with(
-                    ppr_ids,
-                    weight=ppr_weight if ppr_weight is not None else 1.0,
-                )
+            ppr_w = ppr_weight if ppr_weight is not None else 1.0
+            if ppr_ids and ppr_w != 0.0:
+                expand_with(ppr_ids, weight=ppr_w)
+            elif ppr_ids:
+                # Weight zero drops the list in the fusion (see fusion.py),
+                # so the channel contributed nothing and must not be
+                # credited in `matched` either.
+                ppr_ids = []
         # Salience last, over the candidates the content channels found, so
         # it can reorder an answer but never add to one. It is a prior on
         # facts, not a signal about this query, so it is discounted like an

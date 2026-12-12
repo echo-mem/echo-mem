@@ -189,7 +189,17 @@ def test_the_channel_is_reachable_end_to_end(migrated_db):
 
 def test_a_zero_weight_removes_the_channels_influence(migrated_db):
     """The weight has to reach the PPR list and no other: at weight zero
-    the answer is the answer with the channel off, whatever the walk found."""
+    the answer is the answer with the channel off, whatever the walk found.
+
+    Chosen over weakening this assertion to "scores unchanged": a zero
+    weight is how the ablation asks for the channel off (the limiting case
+    of the 0.5/2.0 rows), and a fact only the PPR list found must not enter
+    the answer at score 0.0 just because the content channels returned
+    fewer than top_k facts. `reciprocal_rank_fusion` therefore drops a
+    zero-weight list entirely (see fusion.py and test_fusion.py), and this
+    channel must not claim credit in `matched` for a list that contributed
+    nothing.
+    """
     with connect(migrated_db) as conn:
         _chain(conn)
         off = query_memory(conn, GROUP, "alpha", 10, HashEmbedder(), use_ppr=False)
@@ -205,3 +215,6 @@ def test_a_zero_weight_removes_the_channels_influence(migrated_db):
         "a zero PPR weight changed the answer, so the weight is not "
         "reaching the PPR list"
     )
+    assert all(
+        "ppr" not in (f.get("matched") or []) for f in weighted["facts"]
+    ), "a zero-weight PPR list was credited in matched despite contributing nothing"
