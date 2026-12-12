@@ -19,6 +19,7 @@ after an interrupted pass.
 
 from __future__ import annotations
 
+from echo_memory.index import maintain
 from echo_memory.ingestion.write_episode import embedding_text
 
 
@@ -71,7 +72,12 @@ def reindex(conn, group_ids: list[str], embedder, progress=None) -> dict:
             updated += 1
         if progress:
             progress(updated, len(facts))
-    return {"facts": len(facts), "updated": updated}
+
+    # The segment holds its own copy of every vector just replaced, and the
+    # staleness delta cannot see an UPDATE that moved no validity column.
+    # See maintain.rebuild_after_reembed for the measurement.
+    rebuilt = maintain.rebuild_after_reembed(conn, group_ids) if updated else []
+    return {"facts": len(facts), "updated": updated, "segments": rebuilt}
 
 
 def render(result: dict) -> str:

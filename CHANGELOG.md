@@ -54,6 +54,37 @@ using this index: ECHO_MEMORY_INDEX is unset", but unset means on, so the only
 way to see that line was to have set it to `0`. It now prints the value it
 found.
 
+**Re-embedding never reached Echo Index, so `reindex` left the index serving
+the vectors it had just replaced.** `echo-memory reindex` exists because the
+embedding text changed and mixed vectors "quietly rank worse";
+`echo-memory embedding` changes the model outright. Both `UPDATE
+fact_embedding.embedding` in place, and neither moves `t_valid` or
+`t_invalid` - the only two columns the segment's staleness delta counts. So
+drift was 0, `is_stale` was False, and nothing ever rebuilt the segment.
+
+Measured on a 12-fact scope before the fix: `reindex` reported 12 updated,
+all 12 vectors in the table changed, `delta_size` returned `(0, 0)`, and 12
+of 12 vectors in the segment were still the old ones.
+
+This was latent while Echo Index was off by default. 0.7.0 turned it on,
+which is what made it reachable by anybody holding a segment.
+`echo-memory embedding` was the worse half: it can change the vector
+dimension, so an old segment was not merely stale but the wrong width.
+
+Both commands now rebuild the affected segments themselves, and report which
+under a new `segments` key. The rebuild is unconditional rather than
+drift-checked, because the drift counters are the precise thing that cannot
+see a re-embed, and it runs after the transaction commits rather than inside
+it: `build_scope` opens its snapshot with `SET TRANSACTION ISOLATION LEVEL`,
+which Postgres refuses once a statement has run, and a segment built inside
+the write would describe data a rollback could still erase. A dimension
+change discards the scope's segments and projects again, which is what
+`publish` refuses a new generation for by name.
+
+The graph segment is deliberately left alone. Re-embedding changes vectors,
+not adjacency, and `graph_epoch` is about topology: bumping it here would
+invalidate every CSR in the scope to fix a vector.
+
 ## 0.7.0
 
 **A fresh install runs on any Postgres with pgvector, and needs no graph
