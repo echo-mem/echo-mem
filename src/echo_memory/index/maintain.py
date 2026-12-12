@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import fcntl
 import os
+import shutil
 import time
 from pathlib import Path
 from typing import Final
@@ -59,6 +60,7 @@ from typing import Final
 from echo_index.format import FILE_MODE, secure_dir
 from echo_index.search import ScopeIndex, scope_dir
 from echo_memory.index import config
+from echo_memory.index.errors import EchoIndexError
 from echo_memory.index.build import build_scope
 from echo_memory.index.graph_build import build_graph_scope
 from echo_memory.index.reader import delta_size
@@ -174,6 +176,64 @@ def rebuild_if_due(conn, group_id: str, *, now: int | None = None) -> bool:
                "suppressions": sups},
     )
     return True
+
+
+def rebuild_after_reembed(conn, group_ids: list[str]) -> list[str]:
+    """Rebuild the segment of every named scope that has one. Returns those.
+
+    A re-embed - `echo-memory reindex`, or `echo-memory embedding` changing
+    the model - UPDATEs `fact_embedding.embedding` in place. It moves no
+    `t_valid` and no `t_invalid`, and those are the only two columns
+    `delta_size` counts, so `drift` is 0, `is_stale` is False, and the segment
+    goes on answering out of the vectors the operator just replaced.
+
+    Measured before this existed, on a 12-fact scope: `reindex` reported 12
+    updated, all 12 vectors in the table changed, `delta_size` returned (0, 0)
+    and 12 of 12 vectors in the segment were still the old ones. The command
+    whose entire purpose is that mixed vectors "quietly rank worse" left the
+    thing that reads them holding exactly the vectors it replaced.
+
+    Unconditional rather than drift-checked, because the drift counters are
+    the precise thing that cannot see this.
+
+    Not gated on `config.enabled()` either. A segment on disk is read the
+    moment the flag is turned back on, so leaving a stale one behind because
+    reads are currently switched off just moves the wrong answer into the
+    future.
+
+    The graph segment is deliberately NOT rebuilt. Re-embedding changes
+    vectors, not adjacency, and `graph_epoch` is about topology: bumping it
+    here would invalidate every CSR in the scope to fix a vector.
+    """
+    root = config.root()
+    rebuilt: list[str] = []
+    for group_id in group_ids:
+        idx = ScopeIndex.open(root, group_id)
+        if idx is None:
+            continue
+        try:
+            rows = idx.n
+        finally:
+            idx.close()
+        try:
+            build_scope(conn, root, group_id)
+        except EchoIndexError:
+            # A changed DIMENSION cannot be a new generation of the same
+            # scope, and `publish` refuses it by name: 384-dimensional scope,
+            # 768-dimensional generation. `echo-memory embedding` can change
+            # the model, so this is the ordinary path for that command rather
+            # than an exotic one. Discard the scope's segments and project it
+            # again from scratch, which is what the refusal asks for.
+            target = scope_dir(root, group_id)
+            if target.exists():
+                shutil.rmtree(target)
+            build_scope(conn, root, group_id)
+        rebuilt.append(group_id)
+        _logger.info(
+            "index_rebuilt_after_reembed",
+            extra={"group_id": group_id, "rows": rows},
+        )
+    return rebuilt
 
 
 def _scope_size(conn, group_id: str) -> int:
