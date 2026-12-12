@@ -569,8 +569,11 @@ stage of that belongs to this project, so an improvement ships as a version bump
 than a feature request to somebody else. Multi hop associative retrieval is v1b, and it
 is gated on a measurement rather than a date: 259 questions that no single fact answers
 score MRR 0.242 today, and anything shipped here has to beat that. Personalised PageRank
-was the candidate mechanism; nothing has been measured for it, so it is not promised. The
-one hop graph expansion that was measured ships off, because it scored worse.
+now exists as a retrieval channel behind `ECHO_MEMORY_PPR`, off by default and not
+promised: it ranks the facts near the entities a query named, for the `entity_single`
+shape the path channel does not serve, and it stays off until `echo-memory eval --ablate`
+measures it against the one hop expansion's -0.099 on that shape. The one hop graph
+expansion that was measured ships off, because it scored worse.
 
 **Interface** [Model Context Protocol](https://modelcontextprotocol.io), so any compliant
 agent reads and writes the same graph.

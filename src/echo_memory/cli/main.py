@@ -1366,6 +1366,22 @@ def main(argv: list[str] | None = None) -> int:
                 # Against the hop rather than against shipping, since both
                 # claim the same shape and only one can be the answer to it.
                 ("+ path + hop", {"use_paths": True, "graph_hops": 1}),
+                # Personalised PageRank from the entities the query named:
+                # the associative case `entity_single`, which the path
+                # channel above declines by construction (it needs two
+                # named, unconnected entities) and where the one hop
+                # expansion measured -0.099 MRR. Off by default, so shipping
+                # is the baseline and these rows are the measurement that
+                # decides whether it ever turns on. Two weights rather than
+                # one, for the reason the expansion rows give: a single
+                # arbitrary constant that happened to win would be a tuned
+                # number reported as a finding. The other three shapes are
+                # the control, as they were for the path channel: a PPR row
+                # that dilutes entity_pair, prose or multihop is the failure
+                # this project has already recorded three times.
+                ("+ PPR channel", {"use_ppr": True}),
+                ("+ PPR at 0.5", {"use_ppr": True, "ppr_weight": 0.5}),
+                ("+ PPR at 2.0", {"use_ppr": True, "ppr_weight": 2.0}),
             ]
 
         results = []
