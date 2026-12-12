@@ -9,6 +9,39 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+**A read of an unchanged scope no longer asks the database anything.**
+Echo Index decided freshness by `as_of <= watermark`, which can only ever
+help a HISTORICAL read: `now` is always past the watermark, so every
+current-time read paid the staleness delta, forever. `docs/ECHO_INDEX.md`
+named the blocker as the absence of "a *complete* cheap signal for 'this
+scope has changed'".
+
+That signal shipped in 0.7.0 as `group_state.graph_epoch`, migration 0042,
+and Echo Graph has used it since. Echo Index now records it too, as
+`source_version` in the manifest, and a segment whose version equals the
+scope's current epoch is exact for every `as_of`.
+
+Measured on a 1,000-fact scope, 300 queries, one process and one
+connection, with the control produced by making `matches_source` return
+False - the state of every segment built before the field existed:
+
+    delta query (control)   p50 3.920 ms   p95 4.317 ms
+    epoch match             p50 0.452 ms   p95 0.468 ms
+
+8.7x, and 200 of 200 queries returned identical ids and scores.
+
+Fails closed in both directions. A segment with no recorded version never
+matches, because an unknown version has to mean "ask the database". The
+epoch is read fresh on every call rather than cached, so a write between
+two reads is seen by the second: one `write_episode` moved the scope from
+1000 to 1001, the fast path switched off, and the new fact was still
+reached through the delta.
+
+The epoch is read INSIDE the build's snapshot, for the reason
+`graph_build` already states: read before and the version is older than
+the data, read after and it is newer, and newer is the dangerous
+direction, because a reader would believe a stale segment current.
+
 **0.7.0 reached PyPI and did not reach the MCP registry.** The release
 workflow fetched its publisher from `releases/latest/download/`, somebody
 else's moving target: on 2026-12-11 the registry project cut v1.8.25 carrying
@@ -36,6 +69,54 @@ Architecture now carries a section naming all three, with the measurements
 already published for each, and says the thing that makes the layering safe:
 segments are derived, never written through, and never the only copy, so you
 can delete every one of them and get them back from the database.
+**`docs/ECHO_INDEX.md` said Echo Index was off by default, and it has been on
+since 0.7.0.** The release that flipped it recorded the flip in this file and
+left the document, the module docstring and the CLI's own status line saying
+the opposite. The document's closing section was the worst of it: it was
+titled "It is not faster end to end yet, and that matters" and described the
+1.164 ms additions query as the open problem, which 0.7.0's migration 0040
+took to 0.078 ms. The last word in the page was an argument against using the
+thing the page documents.
+
+That section is now "What made the default flip" and carries the measured
+before and after: 1,082 facts 3.04 ms to 1.18 ms, 512 facts 2.06 ms to
+0.62 ms, 499 facts 2.00 ms to 0.57 ms, identical results over 150 queries.
+
+`echo-memory index status` also misnamed the cause. It printed "reads are NOT
+using this index: ECHO_MEMORY_INDEX is unset", but unset means on, so the only
+way to see that line was to have set it to `0`. It now prints the value it
+found.
+
+**Re-embedding never reached Echo Index, so `reindex` left the index serving
+the vectors it had just replaced.** `echo-memory reindex` exists because the
+embedding text changed and mixed vectors "quietly rank worse";
+`echo-memory embedding` changes the model outright. Both `UPDATE
+fact_embedding.embedding` in place, and neither moves `t_valid` or
+`t_invalid` - the only two columns the segment's staleness delta counts. So
+drift was 0, `is_stale` was False, and nothing ever rebuilt the segment.
+
+Measured on a 12-fact scope before the fix: `reindex` reported 12 updated,
+all 12 vectors in the table changed, `delta_size` returned `(0, 0)`, and 12
+of 12 vectors in the segment were still the old ones.
+
+This was latent while Echo Index was off by default. 0.7.0 turned it on,
+which is what made it reachable by anybody holding a segment.
+`echo-memory embedding` was the worse half: it can change the vector
+dimension, so an old segment was not merely stale but the wrong width.
+
+Both commands now rebuild the affected segments themselves, and report which
+under a new `segments` key. The rebuild is unconditional rather than
+drift-checked, because the drift counters are the precise thing that cannot
+see a re-embed, and it runs after the transaction commits rather than inside
+it: `build_scope` opens its snapshot with `SET TRANSACTION ISOLATION LEVEL`,
+which Postgres refuses once a statement has run, and a segment built inside
+the write would describe data a rollback could still erase. A dimension
+change discards the scope's segments and projects again, which is what
+`publish` refuses a new generation for by name.
+
+The graph segment is deliberately left alone. Re-embedding changes vectors,
+not adjacency, and `graph_epoch` is about topology: bumping it here would
+invalidate every CSR in the scope to fix a vector.
 
 **Personalised PageRank is available as a retrieval channel, off by
 default.** `query_memory(use_ppr=True)`, or `ECHO_MEMORY_PPR=1`, adds the
