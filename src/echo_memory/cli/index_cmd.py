@@ -23,6 +23,7 @@ these at the wrong moment is some wasted CPU.
 
 from __future__ import annotations
 
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -194,9 +195,11 @@ def render_status(rows: list[ScopeStatus], root: Path) -> str:
     if not index_config.enabled():
         out.append("")
         out.append(
-            "reads are NOT using this index: ECHO_MEMORY_INDEX is unset. "
-            "Segments built now are verifiable but inert, which is the "
-            "intended way to check a build before trusting it."
+            "reads are NOT using this index: ECHO_MEMORY_INDEX is set to "
+            f"{os.environ.get('ECHO_MEMORY_INDEX', '')!r}. Unset it to use "
+            "the index, which is the default. Segments built while it is off "
+            "are verifiable but inert, which is the intended way to check a "
+            "build before trusting it."
         )
     over = [r for r in rows if r.rows > DEFAULT_MAX_SCAN]
     for r in over:
