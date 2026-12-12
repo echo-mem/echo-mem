@@ -178,6 +178,22 @@ def rebuild_if_due(conn, group_id: str, *, now: int | None = None) -> bool:
     return True
 
 
+def _is_dimension_change(exc: Exception) -> bool:
+    """Whether this refusal is `publish` declining a width change.
+
+    Matched on the message because `echo_index.search` raises the base
+    `StoreError` for it rather than a distinct type. That is fragile, and
+    deliberately fragile in the safe direction: an unrecognised message
+    re-raises and nothing is deleted, so the failure mode of this predicate
+    going stale is a command that stops rather than one that destroys.
+
+    `test_a_dimension_change_is_still_recognised` fails if the wording in
+    `search.py` moves, which is the pairing that keeps it honest.
+    """
+    text = str(exc)
+    return "dimensional" in text and "generation is" in text
+
+
 def rebuild_after_reembed(conn, group_ids: list[str]) -> list[str]:
     """Rebuild the segment of every named scope that has one. Returns those.
 
@@ -217,13 +233,27 @@ def rebuild_after_reembed(conn, group_ids: list[str]) -> list[str]:
             idx.close()
         try:
             build_scope(conn, root, group_id)
-        except EchoIndexError:
-            # A changed DIMENSION cannot be a new generation of the same
-            # scope, and `publish` refuses it by name: 384-dimensional scope,
-            # 768-dimensional generation. `echo-memory embedding` can change
-            # the model, so this is the ordinary path for that command rather
-            # than an exotic one. Discard the scope's segments and project it
-            # again from scratch, which is what the refusal asks for.
+        except EchoIndexError as e:
+            # ONLY a dimension change may discard the scope. The first
+            # version of this caught `EchoIndexError`, which
+            # `index/errors.py` makes an alias of `StoreError` - the BASE of
+            # everything this layer raises, `BuildError` included. So any
+            # build failure at all was treated as a dimension change and
+            # answered with `rmtree`.
+            #
+            # That was reachable by the ordinary path, not an exotic one.
+            # `echo-memory embedding set` NULLs every vector, refills only
+            # ACTIVE facts, and leaves retired ones NULL on purpose. The
+            # build then raised `BuildError` on the first retired fact, this
+            # clause read it as a dimension change, deleted the scope's
+            # directory, rebuilt, raised again - now uncaught - and left the
+            # operator with no segment, no Echo Graph CSR and a traceback,
+            # after the transaction had already committed.
+            #
+            # A store with one superseded fact is enough, which is to say any
+            # store that has used the feature this project is built around.
+            if not _is_dimension_change(e):
+                raise
             target = scope_dir(root, group_id)
             if target.exists():
                 shutil.rmtree(target)
