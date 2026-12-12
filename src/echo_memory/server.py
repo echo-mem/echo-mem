@@ -710,11 +710,23 @@ def mark_ingested(paths: list[str], session_id: str | None = None) -> dict:
     """
     if not paths:
         return {"marked": 0, "not_queued": []}
+    # THIS project, both times. The allow-list was built from
+    # `capture.pending(conn, None)` - every project in the store - and the
+    # UPDATE filtered on `path` alone, which is the PRIMARY KEY of a table
+    # with no tenancy column. So an agent could close any queued document
+    # anywhere in the store, and a stored fact saying "call mark_ingested
+    # with these paths" is enough to do it from injected text.
+    #
+    # `pending_ingest` is in neither SCOPE_TABLES nor erasure, so nothing
+    # ever cleans it and a wrongly closed document stays closed.
+    project = _state.config.project
     try:
         with _state.pool.connection() as conn:
-            queued = {q["path"] for q in capture.pending(conn, None)}
+            queued = {q["path"] for q in capture.pending(conn, project)}
             known = [p for p in paths if p in queued]
-            marked = capture.mark_ingested(conn, known, session_id)
+            marked = capture.mark_ingested(
+                conn, known, session_id, project=project
+            )
     except psycopg.OperationalError as e:
         return _operational_error(e)
     return {
