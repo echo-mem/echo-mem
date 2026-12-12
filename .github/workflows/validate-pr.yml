@@ -80,8 +80,18 @@ jobs:
           file: docker/postgres.Dockerfile
           tags: echo-mem-db:ci
           load: true
+          # READ the cache, never write it. `cache-to` is deliberately
+          # absent: `context: .` is the pull request's tree, so
+          # `docker/postgres.Dockerfile` is contributor-controlled, and the
+          # Actions cache is NOT governed by the `permissions:` block - it is
+          # reached with the runner's own token. Under `workflow_dispatch`
+          # the cache scope is the ref the maintainer selected, i.e. main,
+          # whose entries `ci.yml` reads on every push and every PR.
+          #
+          # Writing there would at minimum let one pull request evict the
+          # whole repository's cache by emitting enough layers, with no
+          # cleverness needed and no collision required.
           cache-from: type=gha
-          cache-to: type=gha,mode=max
 
       - name: Start database
         run: |
@@ -92,6 +102,10 @@ jobs:
             docker exec echo-mem-db pg_isready -U postgres && break
             sleep 2
           done
+          # Fail here rather than fall through. Without this the loop's last
+          # command is `sleep 2`, which exits 0, so an unreachable database
+          # left the step GREEN and the integration run skipped everything.
+          docker exec echo-mem-db pg_isready -U postgres
 
       - name: Install
         run: |
@@ -113,4 +127,11 @@ jobs:
           ECHO_MEMORY_DATABASE_URL: postgresql://postgres:postgres@localhost:5433/echo_memory_test
           ECHO_MEMORY_USER_ID: ci
           ECHO_MEMORY_AGENT_ID: ci
+          # Without this, an unreachable database makes
+          # `pytest_collection_modifyitems` SKIP every integration test and
+          # exit 0 - 101 files, reported green. `ci.yml:24` sets it for
+          # exactly that reason and this job forgot to. The whole point of
+          # this workflow is that #237's only failing test was an
+          # integration one.
+          ECHO_MEMORY_REQUIRE_DB: "1"
         run: pytest tests/integration -q -m "not eval"
