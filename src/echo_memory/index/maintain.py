@@ -60,8 +60,8 @@ from typing import Final
 from echo_index.format import FILE_MODE, secure_dir
 from echo_index.search import ScopeIndex, scope_dir
 from echo_memory.index import config
-from echo_memory.index.errors import EchoIndexError
 from echo_memory.index.build import build_scope
+from echo_memory.index.errors import EchoIndexError
 from echo_memory.index.graph_build import build_graph_scope
 from echo_memory.index.reader import delta_size
 from echo_memory.infra.logging import get_logger
