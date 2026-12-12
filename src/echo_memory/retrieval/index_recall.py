@@ -97,15 +97,36 @@ class RecallReport:
 def _probe_vectors(conn, group_id: str, n: int) -> list[list[float]]:
     """A stable sample of this scope's own embeddings.
 
-    Ordered by a hash of the id rather than `random()`, for the reason
-    recorded in query_memory's adaptive floor: a sample that reshuffles per
-    call makes the measurement unable to reproduce itself, and three of ten
-    evaluation questions once returned different results across identical
-    runs because of exactly that.
+    Ordered by a hash rather than `random()`, for the reason recorded in
+    query_memory's adaptive floor: a sample that reshuffles per call makes the
+    measurement unable to reproduce itself, and three of ten evaluation
+    questions once returned different results across identical runs because of
+    exactly that.
+
+    The hash is of the **embedding**, not of `edge_id`. Ordering by the id was
+    stable across repeated calls on one store, which is what this docstring
+    claimed and all it ever delivered, but `edge_id` is a sequence value: the
+    same facts written into a different store, or re-ingested after an
+    erasure, get different ids and therefore a different sample. Measured on
+    two scopes holding byte-identical facts, the id ordering drew probes
+    {6, 2, 9} from one and {0, 10, 11} from the other, while the embedding
+    ordering drew {0, 4, 11} from both.
+
+    That is a defect in the diagnostic and not only in the tests that read it.
+    `measure` exists to answer "is this index losing rows", and an answer that
+    moves when the data has not is not an answer. It also made
+    `test_detects_loss_and_pins_what_each_scan_mode_recovers` nondeterministic
+    in CI, where it failed one contributor's pull request and passed the same
+    merge commit on a re-run.
+
+    The embedding is in this table, so this costs no join, and identical text
+    through one model gives an identical vector. A model change redraws the
+    sample, which is correct: those are different vectors, so it is different
+    data and a recall number from before the change does not describe it.
     """
     rows = conn.execute(
         """SELECT embedding FROM public.fact_embedding
-            WHERE group_id = %s ORDER BY md5(edge_id::text) LIMIT %s""",
+            WHERE group_id = %s ORDER BY md5(embedding::text) LIMIT %s""",
         (group_id, n),
     ).fetchall()
     return [r[0] for r in rows]
