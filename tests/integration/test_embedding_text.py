@@ -91,7 +91,14 @@ def test_reindex_covers_every_active_fact(migrated_db):
 
         result = reindex(conn, [GROUP], _embedder())
 
-    assert result == {"facts": 1, "updated": 1}
+    assert result["facts"] == 1
+    assert result["updated"] == 1
+    # `segments` lists the scopes whose Echo Index segment was rebuilt, which
+    # a re-embed has to do itself: it moves no validity column, so the
+    # staleness delta reads zero drift and would never rebuild on its own.
+    # Which scopes have a segment depends on what else ran, so assert the
+    # key's presence and type rather than its contents.
+    assert isinstance(result["segments"], list)
 
 
 def test_reindex_is_idempotent(migrated_db):

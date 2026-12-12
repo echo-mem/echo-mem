@@ -56,6 +56,8 @@ from __future__ import annotations
 
 import sys
 
+from echo_memory.index import maintain
+from echo_memory.index.build import scopes as index_scopes
 from echo_memory.ingestion.embeddings import (
     KNOWN_MODELS,
     configured_model,
@@ -237,12 +239,26 @@ def set_model(conn, embedder, model: str, progress=None) -> dict:
             (model,),
         )
 
+    # AFTER the transaction, deliberately, for two reasons. `build_scope`
+    # opens its snapshot with SET TRANSACTION ISOLATION LEVEL, which Postgres
+    # refuses once a transaction has run a statement; and a segment built
+    # inside the write would describe data a rollback could still erase.
+    #
+    # Every segment on disk now holds vectors from the OLD model, and at a
+    # changed dimension it holds vectors of the wrong WIDTH. The staleness
+    # delta counts validity columns, which a model change does not move, so
+    # nothing would ever rebuild them.
+    rebuilt = maintain.rebuild_after_reembed(
+        conn, [group_id for group_id, _ in index_scopes(conn)]
+    )
+
     return {
         "model": model,
         "dim": spec.dim,
         "max_tokens": spec.max_tokens,
         "facts": len(facts),
         "nodes": len(nodes),
+        "segments": rebuilt,
         "retired_without_vectors": int(stale_facts),
     }
 
