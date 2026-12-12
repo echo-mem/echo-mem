@@ -157,6 +157,13 @@ The graph segment is deliberately left alone. Re-embedding changes vectors,
 not adjacency, and `graph_epoch` is about topology: bumping it here would
 invalidate every CSR in the scope to fix a vector.
 
+**`init-db` runs with only a database URL set.** Creating or upgrading the
+schema reads no user or agent scope, but the command ran after the full
+config load, so it failed demanding `ECHO_MEMORY_USER_ID` and
+`ECHO_MEMORY_AGENT_ID` - variables it never reads. It now resolves the URL
+the same way the config does, including `ECHO_MEMORY_DATABASE_URL_FILE`, and
+dispatches before that load; `--check` takes the same path.
+
 ## 0.7.0
 
 **A fresh install runs on any Postgres with pgvector, and needs no graph
