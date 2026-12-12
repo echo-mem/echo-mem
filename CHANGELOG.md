@@ -36,6 +36,23 @@ Architecture now carries a section naming all three, with the measurements
 already published for each, and says the thing that makes the layering safe:
 segments are derived, never written through, and never the only copy, so you
 can delete every one of them and get them back from the database.
+**`docs/ECHO_INDEX.md` said Echo Index was off by default, and it has been on
+since 0.7.0.** The release that flipped it recorded the flip in this file and
+left the document, the module docstring and the CLI's own status line saying
+the opposite. The document's closing section was the worst of it: it was
+titled "It is not faster end to end yet, and that matters" and described the
+1.164 ms additions query as the open problem, which 0.7.0's migration 0040
+took to 0.078 ms. The last word in the page was an argument against using the
+thing the page documents.
+
+That section is now "What made the default flip" and carries the measured
+before and after: 1,082 facts 3.04 ms to 1.18 ms, 512 facts 2.06 ms to
+0.62 ms, 499 facts 2.00 ms to 0.57 ms, identical results over 150 queries.
+
+`echo-memory index status` also misnamed the cause. It printed "reads are NOT
+using this index: ECHO_MEMORY_INDEX is unset", but unset means on, so the only
+way to see that line was to have set it to `0`. It now prints the value it
+found.
 
 ## 0.7.0
 

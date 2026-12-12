@@ -1,9 +1,9 @@
 """Where Echo Index lives on disk, and whether it is being read.
 
-Two settings, both off-by-default, because this layer replaces the one piece
-of the read path every query depends on. Switching storage engines under a
-running store is the sort of change that should be a decision somebody made,
-not a default somebody inherited.
+One toggle and one path. The toggle was off by default for as long as this
+layer was not faster end to end than the one it replaces; 0.7.0 made it
+faster and the default followed the measurement, which is the only thing that
+should move it. `enabled()` carries the numbers.
 
 The fallback is total and silent by design: with no segment for a scope, or
 with the flag off, reads go to the SQL path exactly as they did before. That

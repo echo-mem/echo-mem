@@ -3,9 +3,13 @@
 The vector index echo-mem reads through. One memory-mapped segment per scope,
 scanned exactly.
 
-It is **off by default**. `ECHO_MEMORY_INDEX=1` turns it on; with it unset, or
-for any scope that has no segment, reads go down the pgvector path exactly as
-they did before.
+It is **on by default** as of 0.7.0. `ECHO_MEMORY_INDEX=0` switches it off;
+with it off, or for any scope that has no segment, reads go down the pgvector
+path exactly as they did before.
+
+It was off by default for as long as it was not faster end to end, and the
+default followed the measurement when that changed. See
+[What made the default flip](#what-made-the-default-flip).
 
 ---
 
@@ -219,7 +223,7 @@ a finer partition, not an approximate index.
 
 | variable | default | effect |
 |---|---|---|
-| `ECHO_MEMORY_INDEX` | unset (off) | reads consult Echo Index |
+| `ECHO_MEMORY_INDEX` | unset (**on**); `0` switches it off | reads consult Echo Index |
 | `ECHO_MEMORY_INDEX_ROOT` | `$XDG_STATE_HOME/echo-memory/index`, else `~/.local/state/echo-memory/index` | where segments live |
 | `ECHO_MEMORY_INDEX_STALE_FRACTION` | `0.10` | drift before a write rebuilds |
 
@@ -255,10 +259,11 @@ test you can pass by weakening the other side is not one.
 reason above: every number here is the author's data, and retrieval
 correctness depends on the corpus.
 
-### It is not faster end to end yet, and that matters
+### What made the default flip
 
-The search is 100x faster. The read path is not. Profiled on the live store,
-per query against a 1,082-fact scope:
+For most of this index's life the section here said it was *not* faster end to
+end, and it was right. The search was 100x faster and the read path was not.
+Profiled on the live store, per query against a 1,082-fact scope:
 
 | | |
 |---|---|
@@ -268,24 +273,39 @@ per query against a 1,082-fact scope:
 | **additions query** | **1.164 ms** |
 | **the whole read path** | **2.487 ms** |
 
-End to end that lands at 3.0–3.6 ms against the SQL path's 2.2–3.1 ms — a
-wash, or slightly worse. The arithmetic stopped being the cost and the
-staleness patch became it.
+End to end that was 3.0 to 3.6 ms against the SQL path's 2.2 to 3.1 ms: a
+wash, or slightly worse. The arithmetic had stopped being the cost and the
+staleness patch had become it. That is why the default was off, and it is the
+right way round. A storage layer earns its default by measuring better, not by
+being newer.
 
-The fix is not a faster delta query, it is not running one. A read only needs
-the delta if the scope has changed since the watermark, and most reads follow
-no write at all. What blocks that today is that there is no *complete* cheap
-signal for "this scope has changed": `group_state.write_episode_count` is
-incremented by `write_episode` alone, while `merge`, `erasure` and the
-importer all mutate facts without touching it. Keying the fast path on an
-incomplete signal would mean serving erased facts indefinitely, which is the
-precise failure this project keeps finding, so it is not done.
+Three changes in 0.7.0 closed it, each measured:
 
-Two routes close it, and both are real work rather than tuning: a scope
-version bumped by every path that mutates a fact, or delta queries that read
-the relational `graph_edge` table and its indexes instead of joining through
-AGE. Until one of them lands, Echo Index buys exactness and a defect class
-removed — not latency.
+- **Migration 0040** indexes the two bitemporal columns the reconciliation
+  filters on. Additions 1.164 ms to 0.078 ms, suppressions 0.297 ms to
+  0.027 ms.
+- **The query vector is no longer sent to the server.** It was 384 floats
+  serialised to text, twice, for a score and an `ORDER BY`. The caller already
+  holds the vector, so the rows are scored in numpy instead.
+- **The two delta queries became one.** After the index, a network round trip
+  (0.246 ms on loopback) cost more than either query's execution.
+
+Measured on the author's store, identical results over 150 queries:
+
+| scope size | before | after |
+|---|---|---|
+| 1,082 facts | 3.04 ms | **1.18 ms** |
+| 512 facts | 2.06 ms | **0.62 ms** |
+| 499 facts | 2.00 ms | **0.57 ms** |
+
+2.6 to 3.5x, with the same rows coming back. The default followed the
+measurement, and `ECHO_MEMORY_INDEX=0` remains a complete fallback rather than
+a degraded mode.
+
+The second route named here as an alternative, reading the relational
+`graph_edge` table instead of joining through AGE, also landed in 0.7.0, but
+for its own reasons: AGE is out of the runtime entirely and the graph is two
+ordinary tables.
 
 Note that no test in `echo-mem-cloud` can see a retrieval regression: embedding
 is stubbed throughout that suite. These engine tests are the entire safety net.
