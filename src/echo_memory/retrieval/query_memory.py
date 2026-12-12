@@ -17,7 +17,7 @@ from echo_memory import erasure
 from echo_memory.index import config as index_config
 from echo_memory.index import reader as index_reader
 from echo_memory.infra.logging import get_logger, log_query_memory
-from echo_memory.retrieval import authored, bm25, paths, salience
+from echo_memory.retrieval import authored, bm25, paths, ppr, salience
 from echo_memory.retrieval.fusion import LIST_DEPTH, reciprocal_rank_fusion
 from echo_memory.retrieval.fusion import K as RRF_K
 
@@ -844,6 +844,19 @@ USE_PATHS = os.environ.get("ECHO_MEMORY_PATHS", "1").lower() in ("1", "true", "y
 # retrieval/paths.py for why three is available and not enabled.
 PATH_DEPTH = int(os.environ.get("ECHO_MEMORY_PATH_DEPTH", paths.DEFAULT_MAX_DEPTH))
 
+# Whether facts near the entities a query named enter as their own ranked
+# list, ordered by Personalised PageRank. OFF by default, unlike the path
+# channel above, because nothing has measured it yet: it is the candidate
+# mechanism for `entity_single`, the shape the path channel deliberately
+# does not serve, and the bar it has to clear is the one hop expansion's
+# -0.099 MRR on that shape. Three previous expansion experiments shipped
+# off for exactly this reason, and this one does not get an exemption for
+# having a better name than the hop. See retrieval/ppr.py.
+#
+# Set ECHO_MEMORY_PPR=1 to turn it on, or pass use_ppr=True, which is what
+# `eval --ablate` does.
+USE_PPR = os.environ.get("ECHO_MEMORY_PPR", "").lower() in ("1", "true", "yes")
+
 # What the graph hop is allowed to traverse when it runs.
 #
 # `structural` is the hop as it has always been: every fact touching either
@@ -1289,6 +1302,7 @@ def _annotate(
     facts: list[dict], similarity: dict[str, float],
     vector_ids: set[str], lexical_ids: set[str], graph_ids: set[str],
     path_ids: set[str] | None = None,
+    ppr_ids: set[str] | None = None,
 ) -> None:
     """Say why each fact is in the answer, in place.
 
@@ -1311,8 +1325,10 @@ def _annotate(
                 give. Omitted rather than faked.
     matched     which channels found it, as information rather than quality.
                 `vector`, `lexical`, `graph` for a fact the one hop expansion
-                reached, and `path` for a fact lying on a chain between two
-                entities the query named. Those two ADD candidates the content
+                reached, `path` for a fact lying on a chain between two
+                entities the query named, and `ppr` for a fact either of
+                whose entities sits near a named entity in the graph. Those
+                ADD candidates the content
                 channels did not return, so leaving one out of this list did
                 not mean an empty `matched` - it meant the loop below skipped
                 the fact entirely, and it came back with no rank, no score and
@@ -1345,7 +1361,7 @@ def _annotate(
         matched = [
             name for name, ids in (
                 ("vector", vector_ids), ("lexical", lexical_ids), ("graph", graph_ids),
-                ("path", path_ids or set()),
+                ("path", path_ids or set()), ("ppr", ppr_ids or set()),
             )
             if edge_id in ids
         ]
@@ -1382,6 +1398,8 @@ def query_memory(
     trust: bool | None = None, lessons: bool | None = None,
     use_paths: bool | None = None, path_weight: float | None = None,
     path_depth: int | None = None,
+    use_ppr: bool | None = None, ppr_weight: float | None = None,
+    ppr_alpha: float | None = None,
 ) -> dict:
     """top_k has no default here: DEFAULT_TOP_K=10 is applied at the MCP tool
     schema layer (PR5), which is the natural place to declare it, rather
@@ -1475,6 +1493,7 @@ def query_memory(
     # and lexical_only paths too, where neither channel exists.
     graph_ids: list[str] = []
     path_ids: list[str] = []
+    ppr_ids: list[str] = []
     listing = _listing(query, digest, about)
     if digest or listing:
         # One statement for both. A digest is the scope's recent facts; a
@@ -1674,6 +1693,35 @@ def query_memory(
                     path_ids,
                     weight=path_weight if path_weight is not None else 1.0,
                 )
+        # Facts near the entities this query named, ranked by Personalised
+        # PageRank. The associative case the path channel above declines by
+        # construction: it needs two named entities, this needs one, which
+        # is `entity_single`. Its own flag and its own weight for the same
+        # reason the path channel has its own: one knob moving two channels
+        # would make the ablation unable to name which of them moved a
+        # number. Off by default until it measures positive against the
+        # hop's -0.099 on that shape; see retrieval/ppr.py.
+        walking_ppr = USE_PPR if use_ppr is None else use_ppr
+        if walking_ppr:
+            ppr_ids = ppr.candidates(
+                conn, group_id, query, LIST_DEPTH, as_of=as_of,
+                known_at=known_at,
+                alpha=ppr_alpha if ppr_alpha is not None else ppr.DEFAULT_ALPHA,
+            )
+            # Same scoping as the hop and the path channel, for the same
+            # reason: an `about` filtered answer must not get facts about
+            # other entities back through a walk outward from a seed.
+            if only is not None:
+                allowed = set(only)
+                ppr_ids = [e for e in ppr_ids if e in allowed]
+            ppr_w = ppr_weight if ppr_weight is not None else 1.0
+            if ppr_ids and ppr_w != 0.0:
+                expand_with(ppr_ids, weight=ppr_w)
+            elif ppr_ids:
+                # Weight zero drops the list in the fusion (see fusion.py),
+                # so the channel contributed nothing and must not be
+                # credited in `matched` either.
+                ppr_ids = []
         # Salience last, over the candidates the content channels found, so
         # it can reorder an answer but never add to one. It is a prior on
         # facts, not a signal about this query, so it is discounted like an
@@ -1705,7 +1753,7 @@ def query_memory(
             weights = None
         fused = (
             reciprocal_rank_fusion(lists, k=k, weights=weights)
-            if (hops or salient or sessions_on or advisory or path_ids)
+            if (hops or salient or sessions_on or advisory or path_ids or ppr_ids)
             else content
         )
         by_score = sorted(fused, key=fused.get, reverse=True)
@@ -1765,7 +1813,7 @@ def query_memory(
         )
     _annotate(
         facts, similarity, set(vector_ids), set(lexical_ids), set(graph_ids),
-        set(path_ids),
+        set(path_ids), set(ppr_ids),
     )
 
     log_query_memory(

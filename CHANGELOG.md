@@ -157,6 +157,20 @@ The graph segment is deliberately left alone. Re-embedding changes vectors,
 not adjacency, and `graph_epoch` is about topology: bumping it here would
 invalidate every CSR in the scope to fix a vector.
 
+**Personalised PageRank is available as a retrieval channel, off by
+default.** `query_memory(use_ppr=True)`, or `ECHO_MEMORY_PPR=1`, adds the
+facts near the entities a query named, ranked by proximity to those
+entities and seeded from the names themselves rather than from the vector
+channel's top facts, as its own list in the fusion. It is the associative
+case the path channel declines by construction: the shape where a query
+names one entity (`entity_single`) and asks what else is near it, which is
+where the one hop expansion measured -0.099 MRR and where three previous
+expansion experiments were rejected. Nothing has measured this channel
+yet, so it ships off and changes no default answer; `echo-memory eval
+--ablate` now prints `+ PPR channel`, `+ PPR at 0.5` and `+ PPR at 2.0`
+rows on all four shapes, intervals included, and the channel turns on
+only if those rows clear zero. Facts it finds say `ppr` in `matched`.
+
 ## 0.7.0
 
 **A fresh install runs on any Postgres with pgvector, and needs no graph
