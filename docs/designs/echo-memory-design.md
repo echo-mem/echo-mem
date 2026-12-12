@@ -845,7 +845,7 @@ from the start, no later Docker Compose change needed when v1b adds causal typin
 (`causal_hint` classification, PPR) on top of what v1a already has running.
 **v1.1:** Hosted/managed option and org-onboarding, once identity/auth is resolved and the
 managed-Postgres-provider question (Open Questions) is answered.
-Open-source repository, Apache-2.0 licensed: github.com/ayushcodes10/echo-mem.
+Open-source repository, Apache-2.0 licensed: github.com/echo-mem/echo-mem.
 
 ## Implementation Language
 

@@ -12,7 +12,7 @@ contract section for why.
 ## First-time setup
 
 ```bash
-git clone git@github.com:ayushcodes10/echo-mem.git
+git clone git@github.com:echo-mem/echo-mem.git
 cd echo-mem
 
 # Start Postgres with pgvector + Apache AGE (built from source on top of
@@ -32,6 +32,18 @@ cp .env.example .env
 # Apply migrations
 alembic upgrade head
 ```
+
+**Why this image still builds Apache AGE, when the README says you need no
+graph extension.** Both are true, of different things. A *user* installing
+0.7.0 onto an empty database gets `migrations/baseline.sql`, the final schema
+in one script, and never runs 0001; that is what lets a store live on RDS,
+Cloud SQL, Neon or Supabase. A *checkout* is not an empty database for long:
+`tests/integration/conftest.py` runs `alembic upgrade head` from base and
+`downgrade base` after every test, and the chain opens with
+`CREATE EXTENSION age`. So the contributor image carries AGE and the
+published product does not need it. Delete the AGE build from
+`docker/postgres.Dockerfile` and the integration suite dies on its first
+fixture, with an error that reads like a broken image.
 
 ## Running the MCP server locally
 
