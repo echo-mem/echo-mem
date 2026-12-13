@@ -331,6 +331,11 @@ sha256 `79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4`.
 `answer_words@10` 0.629 over the 1,242 questions with two or more content
 words in their gold answer.
 
+**These numbers do not measure the graph.** The ingest writes one fact per
+turn as `speaker --said--> utterance`, which leaves a star rather than a
+graph, so the hop and the path channel have nothing to walk. See
+[What the LoCoMo ingest leaves behind](#what-the-locomo-ingest-leaves-behind-2026-12-12).
+
 **This is not the same as the 2026-09-26 row above.** MRR 0.460 to 0.485,
 recall@10 0.601 to 0.643, on the identical corpus, the identical question set
 and the same scoring code.
@@ -920,3 +925,61 @@ shipped a confident label over noise, and nothing downstream would have
 contradicted it. Retrieval confidence estimation is an open problem; the
 honest position is that our output currently contains no signal that predicts
 its own failure, and that measuring it was cheaper than believing it.
+
+
+## What the LoCoMo ingest leaves behind, 2026-12-12
+
+Every LoCoMo figure above is produced by an ingest that writes one fact per
+turn, `speaker --said--> utterance`. Nobody checked what graph that leaves
+until now. Measured directly on the ingested store:
+
+```sql
+SELECT count(*) FROM public.graph_node;               -- 5,902
+SELECT count(*) FROM public.graph_edge;               --  5,882
+SELECT count(DISTINCT relation_type) FROM graph_edge; --      1  ("said")
+```
+
+Degree over live edges: **5,882 of 5,902 nodes have degree 1**, and the
+maximum is 346.
+
+That is a **star, not a graph**: roughly twenty speaker hubs, each with
+hundreds of degree-1 utterance leaves. No two utterances are connected except
+through a speaker. One hop from an utterance reaches only its speaker; two
+hops reaches all 346 other things that speaker said.
+
+**Three consequences, all of which were being missed.**
+
+1. **Graph expansion cannot help here, so testing it is vacuous.** A routed
+   run scored overall recall@10 0.632 against 0.642 and multihop 0.353
+   against 0.361 - small negatives that read as a refutation of the hop, but
+   the hop had nothing to walk. `needs_expansion` fires when two named
+   entities exist with no edge between them, and this store holds no entity
+   nodes at all, only speakers and utterances.
+2. **Every LoCoMo number in this file measures a flat vector and BM25
+   retriever.** recall@10 0.643, multihop 0.361 and the per-category table are
+   all the non-graph path. The graph is inert in them. Against Mem0 and
+   Zep/Graphiti, who extract entities and build real graphs at write time,
+   this compares our non-graph path to their graph path.
+3. **It also explains why three embedders landed within 0.006 AUC.** With no
+   structure, the benchmark is pure text similarity, so the embedder is the
+   whole system.
+
+**The ingest is not wrong**, and this is not a bug report against it. Its
+docstring records the two hard-won reasons for the shape: without a
+per-utterance node every turn by one speaker supersedes the last and a
+conversation collapses to a single fact, and without asserting the speaker new
+two close speaker embeddings are flagged ambiguous and every fact touching the
+second is deferred. Both failures were found the expensive way. What was never
+checked is what the resulting graph looked like.
+
+**Production does not look like this.** A same-day claim that it did was
+wrong: 2,084 of 3,167 nodes in the measured store were `benchmark:scratch`
+fixtures, degree-1 by construction. Excluding them, real agent memory reads
+1,083 nodes, 1,020 facts, **582 relation types**, median degree 1, mean 1.76,
+30.0% of nodes at degree 2 or more, 142 at degree 3 or more, and a maximum of
+40. Three times the connectivity first reported, and a real connected core.
+
+**How to apply this.** Before attributing a benchmark result to a feature,
+check the feature is reachable in that run. One query settles it:
+`SELECT relation_type, count(*) FROM public.graph_edge GROUP BY 1`, plus a
+degree histogram.
