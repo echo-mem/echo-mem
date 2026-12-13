@@ -247,3 +247,80 @@ def test_the_full_recall_table_scores_the_questions_the_baseline_does():
     assert {c: cells[0] for c, cells in ours.items()} == {
         c: cells[0] for c, cells in baseline.items()
     }
+
+
+#: What the 2026-12-12 run counted, as whole numbers, so every cell of the
+#: table is held to the count it was rounded from rather than to its
+#: neighbours. Per category: questions, cited turns summed over them, and the
+#: questions with every cited turn inside the top 10 and the top 30.
+#:
+#: To recompute: for each row of the run's `--results` file a question is
+#: fully recalled at k when its `recall@k` is 1.0 (from this version on, when
+#: its `full_recall@k` is 1.0), and `turns` is the sum of `len(gold_turns)`
+#: over the same questions as `load_locomo` reads them from locomo10.json.
+#:
+#: This is a second copy of the numbers, which the top of this file argues
+#: against, and it is here because the first version of this guard proved the
+#: argument has a limit: agreement between an overall row and its categories
+#: leaves each category cell slack of 0.001 divided by its share of the
+#: questions, which for open domain is 0.02. A copy that is integers is at
+#: least one that cannot be mistyped into another plausible rounding.
+FULL_RECALL_COUNTS = {
+    "overall": {"n": 1982, "turns": 2814, "full@10": 1175, "full@30": 1336},
+    "temporal": {"n": 321, "turns": 375, "full@10": 213, "full@30": 240},
+    "single hop": {"n": 841, "turns": 896, "full@10": 582, "full@30": 649},
+    "adversarial": {"n": 446, "turns": 460, "full@10": 319, "full@30": 352},
+    "multi hop": {"n": 282, "turns": 883, "full@10": 40, "full@30": 71},
+    "open domain": {"n": 92, "turns": 200, "full@10": 21, "full@30": 24},
+}
+
+#: Mean recall is a mean of fractions with different denominators, so there is
+#: no small integer to hold it to. Pinned as printed, from the same rows:
+#: `statistics.mean(row["recall@k"])` per category, to three places.
+FULL_RECALL_RUN_RECALL = {
+    "overall": (0.642, 0.725),
+    "temporal": (0.692, 0.775),
+    "single hop": (0.709, 0.784),
+    "adversarial": (0.722, 0.794),
+    "multi hop": (0.361, 0.503),
+    "open domain": (0.319, 0.362),
+}
+
+
+def test_every_cell_of_the_full_recall_table_is_the_count_it_was_rounded_from():
+    """The check the weighted mean could not make. Multi hop FR@10 written as
+    0.147, 0.137 or 0.150 instead of 0.142 passed every test above it, and so
+    did open domain 0.228 as 0.223 or 0.240 and its cited turns 2.17 as 2.07:
+    a small category barely moves an overall mean, and the rows this table
+    exists for are the small ones."""
+    rows = full_recall()
+    assert set(rows) == set(FULL_RECALL_COUNTS)
+
+    for category, counted in FULL_RECALL_COUNTS.items():
+        row, n = rows[category], counted["n"]
+        assert row["n"] == n, category
+        assert row["cited turns"] == round(counted["turns"] / n, 2), (
+            f"{category}: {counted['turns']} cited turns over {n} questions is "
+            f"{counted['turns'] / n:.2f}, the table says {row['cited turns']}"
+        )
+        for k in (10, 30):
+            assert row[f"FR@{k}"] == round(counted[f"full@{k}"] / n, 3), (
+                f"{category}: {counted[f'full@{k}']} of {n} questions had "
+                f"every cited turn in the top {k}, which is "
+                f"{counted[f'full@{k}'] / n:.3f}; the table says {row[f'FR@{k}']}"
+            )
+        assert (row["recall@10"], row["recall@30"]) == FULL_RECALL_RUN_RECALL[category], (
+            f"{category}: recall@10 and recall@30 are not the run's"
+        )
+
+
+def test_the_pinned_counts_agree_with_each_other():
+    """The copy held to itself, so a count mistyped here is caught here: the
+    five categories partition the questions, so each column of counts sums to
+    the overall row exactly, with no rounding to hide in."""
+    categories = [c for name, c in FULL_RECALL_COUNTS.items() if name != "overall"]
+
+    for key, total in FULL_RECALL_COUNTS["overall"].items():
+        assert sum(c[key] for c in categories) == total, key
+    for name, counted in FULL_RECALL_COUNTS.items():
+        assert counted["full@10"] <= counted["full@30"] <= counted["n"] <= counted["turns"], name
