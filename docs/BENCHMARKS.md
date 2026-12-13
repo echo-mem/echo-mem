@@ -401,7 +401,8 @@ The FR columns were computed from that run's saved per-question rows rather
 than printed by it, because the run predates the metric: a row's
 `full_recall@k` is 1.0 exactly when its `recall@k` is 1.0, and each was checked
 against the question's cited turn count from the loader. A run from this
-version on prints the column and writes it to `--results` and `--json`.
+version on prints FR@10 in its table. FR@30, like every other k, is not
+printed: it is `full_recall@30` in `--json` and on each row of `--results`.
 
 ### The attribution problem, which decides whether any of this is honest
 
