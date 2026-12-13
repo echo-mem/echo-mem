@@ -378,10 +378,20 @@ in 323 seconds, 1,982 questions, the same dataset sha256 as the table above.
 
 **Multi hop recall@10 of 0.361 was 0.142 of questions with all of their
 evidence.** At 30 facts it is 0.252, so three multi hop questions in four are
-missing a cited turn at the largest k this harness reports. Over the 423
-questions in any category that cite more than one turn, FR@10 is 0.154; over
-the 1,559 that cite exactly one it is 0.712 and equals hit@10 and recall@10,
-which is why the single hop, temporal and adversarial rows barely move.
+missing a cited turn at the largest k this harness reports.
+
+The same questions split by how many turns they cite, whatever their category:
+
+<!-- locomo-cited-turn-split: read by the same test, which holds every cell to
+     the count behind it and the two rows to the overall row above. -->
+
+| Questions citing | n | recall@10 | FR@10 | FR@30 |
+|---|---:|---:|---:|---:|
+| one turn | 1,559 | 0.712 | 0.712 | 0.783 |
+| more than one turn | 423 | 0.382 | 0.154 | 0.274 |
+
+For a question citing one turn, full recall, recall and hit are the same
+number, which is why the single hop, temporal and adversarial rows barely move.
 
 **This is a different run from the table above**, which is why overall
 recall@10 reads 0.642 here and 0.643 there. The anchored baseline is from

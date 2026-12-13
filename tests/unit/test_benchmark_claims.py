@@ -324,3 +324,106 @@ def test_the_pinned_counts_agree_with_each_other():
         assert sum(c[key] for c in categories) == total, key
     for name, counted in FULL_RECALL_COUNTS.items():
         assert counted["full@10"] <= counted["full@30"] <= counted["n"] <= counted["turns"], name
+
+
+# --- the same run split by cited turns, and the sentences around both ------
+
+SPLIT_ANCHOR = "<!-- locomo-cited-turn-split"
+
+SPLIT_COLUMNS = ("recall@10", "FR@10", "FR@30")
+
+#: The same rows as FULL_RECALL_COUNTS, grouped by `len(gold_turns)` instead
+#: of by category. recall@10 as printed, for the reason given above.
+SPLIT_COUNTS = {
+    "one turn": {"n": 1559, "full@10": 1110, "full@30": 1220, "recall@10": 0.712},
+    "more than one turn": {"n": 423, "full@10": 65, "full@30": 116, "recall@10": 0.382},
+}
+
+#: `turns_written` and `seconds` (323.4) from the run's --json. Neither is in a
+#: table, so there is nothing in the document to hold the sentence to.
+FULL_RECALL_RUN = {"turns": 5882, "seconds": 323}
+
+SECTION = "### Full recall, 2026-12-12"
+
+
+def test_the_cited_turn_split_is_the_count_behind_each_cell():
+    """These figures were first written as a sentence, where nothing could
+    read them. As a table they are held the way the one above is, and to it:
+    a question cites one turn or more than one, so the two rows sum to the
+    overall row's counts exactly."""
+    text = BENCHMARKS.read_text()
+    assert SPLIT_ANCHOR in text, f"{SPLIT_ANCHOR} is gone from docs/BENCHMARKS.md"
+    head, rows = _table(text.split(SPLIT_ANCHOR, 1)[1])
+    assert tuple(head[2:]) == SPLIT_COLUMNS
+    assert set(rows) == set(SPLIT_COUNTS)
+
+    for name, counted in SPLIT_COUNTS.items():
+        n, *cells = rows[name]
+        row = dict(zip(SPLIT_COLUMNS, map(float, cells), strict=True))
+        assert int(n.replace(",", "")) == counted["n"], name
+        assert row["recall@10"] == counted["recall@10"], name
+        for k in (10, 30):
+            assert row[f"FR@{k}"] == round(counted[f"full@{k}"] / counted["n"], 3), (
+                f"{name}: {counted[f'full@{k}']} of {counted['n']} is "
+                f"{counted[f'full@{k}'] / counted['n']:.3f}, the table says "
+                f"{row[f'FR@{k}']}"
+            )
+
+    for key in ("n", "full@10", "full@30"):
+        assert sum(c[key] for c in SPLIT_COUNTS.values()) == FULL_RECALL_COUNTS["overall"][key], key
+    # One cited turn is found or it is not, so the share of it found and the
+    # share of questions with all of it found are one number.
+    one = SPLIT_COUNTS["one turn"]
+    assert one["recall@10"] == round(one["full@10"] / one["n"], 3)
+
+
+def _full_recall_prose() -> str:
+    """The section's sentences on one line each side of nothing: tables and
+    comments removed, whitespace collapsed, so a figure can be matched across
+    a line break."""
+    text = BENCHMARKS.read_text()
+    assert SECTION in text, f"the {SECTION!r} heading is gone from docs/BENCHMARKS.md"
+    section = text.split(SECTION, 1)[1].split("\n### ", 1)[0]
+    section = re.sub(r"<!--.*?-->", " ", section, flags=re.DOTALL)
+    return " ".join(
+        " ".join(line for line in section.splitlines() if not line.startswith("|")).split()
+    )
+
+
+def test_the_sentences_around_the_full_recall_table_quote_its_cells():
+    """The headline is the sentence people will repeat, and it sat under the
+    table it summarises with nothing reading it. Each figure in the prose is
+    matched in its own sentence and held to the cell it restates, and then the
+    prose is searched for any decimal not accounted for that way, so a figure
+    added later cannot arrive unguarded."""
+    prose, rows = _full_recall_prose(), full_recall()
+    quoted: list[str] = []
+
+    def held(pattern: str, *expected: float) -> None:
+        found = re.search(pattern, prose)
+        assert found, f"the full recall section no longer says: {pattern}"
+        got = tuple(float(g.replace(",", "")) for g in found.groups())
+        assert got == expected, (
+            f"the sentence matching {pattern!r} says {got} and the table says {expected}"
+        )
+        quoted.extend(found.groups())
+
+    held(r"Multi hop recall@10 of ([\d.]+\d) was ([\d.]+\d) of questions",
+         rows["multi hop"]["recall@10"], rows["multi hop"]["FR@10"])
+    held(r"At 30 facts it is ([\d.]+\d),", rows["multi hop"]["FR@30"])
+    held(r"counts ([\d.]+\d) cited turns per multi hop question on average "
+         r"against ([\d.]+\d) for single hop",
+         rows["multi hop"]["cited turns"], rows["single hop"]["cited turns"])
+    held(r"overall recall@10 reads ([\d.]+\d) here and ([\d.]+\d) there",
+         rows["overall"]["recall@10"], measured()["recall@10"])
+    held(r"([\d,]+) turns into an empty scratch database in (\d+) seconds, "
+         r"([\d,]+) questions",
+         FULL_RECALL_RUN["turns"], FULL_RECALL_RUN["seconds"], rows["overall"]["n"])
+    # The worked example in the definition: two cited turns of three.
+    held(r"two of a question's three is ([\d.]+\d)\.", round(2 / 3, 3))
+
+    decimals = re.findall(r"\d\.\d{2,}", prose)
+    assert sorted(decimals) == sorted(q for q in quoted if re.fullmatch(r"\d\.\d{2,}", q)), (
+        f"the full recall prose states {sorted(decimals)}; a decimal in it is "
+        f"not matched to a cell by this test"
+    )
