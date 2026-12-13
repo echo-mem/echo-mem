@@ -9,6 +9,22 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+**`eval-external` reports full recall, and on LoCoMo multi hop it is 0.142
+where `recall@10` says 0.361.** `recall@k` gives partial credit per cited
+turn, and a question that cites three turns needs three. `full_recall@k` is
+1.0 when every cited turn of a question is inside the top k and 0.0
+otherwise; it is null wherever `recall@k` is null, and for a question citing
+one turn it equals `hit@k`.
+
+It is on every row of a `--results` file and in `--json` at every k, overall
+and per category, and the printed table gains one column, `FR@10`, between
+`recall@30` and `hit@10`. Anything that parses that table by position needs
+to move three columns along. No existing metric changes value.
+
+Measured on the 2026-12-12 LoCoMo run, 1,982 questions: overall FR@10 0.593
+and FR@30 0.674, multi hop 0.142 and 0.252. The table is in
+docs/BENCHMARKS.md under "Full recall, 2026-12-12".
+
 **A failed rebuild deleted the segment it was rebuilding.** Shipped earlier
 today and caught by review before anyone ran it. `rebuild_after_reembed`
 discards a scope and projects again when `publish` refuses a width change,
