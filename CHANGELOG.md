@@ -18,8 +18,9 @@ one turn it equals `hit@k`.
 
 It is on every row of a `--results` file and in `--json` at every k, overall
 and per category, and the printed table gains one column, `FR@10`, between
-`recall@30` and `hit@10`. Anything that parses that table by position needs
-to move three columns along. No existing metric changes value.
+`recall@30` and `hit@10`. The three columns after it, `hit@10`, `session@10`
+and `MRR`, each move one place to the right, so anything that parses that
+table by position has to account for it. No existing metric changes value.
 
 Measured on the 2026-12-12 LoCoMo run, 1,982 questions: overall FR@10 0.593
 and FR@30 0.674, multi hop 0.142 and 0.252. The table is in
