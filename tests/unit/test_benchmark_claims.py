@@ -139,3 +139,111 @@ def test_the_longmemeval_row_agrees_with_its_own_table():
         assert value == run[name], (
             f"the README says LongMemEval {name} {value}, the table says {run[name]}"
         )
+
+
+# --- the full recall table --------------------------------------------------
+
+#: Marks the table that records full recall. Its own anchor rather than a
+#: seventh column on the baseline's, because it is a different run and the
+#: README does not quote it: widening the anchored table would have meant
+#: re-recording six published figures to add one.
+FULL_RECALL_ANCHOR = "<!-- locomo-full-recall"
+
+FULL_RECALL_COLUMNS = ("cited turns", "recall@10", "FR@10", "recall@30", "FR@30")
+
+
+def _table(after: str) -> tuple[list[str], dict[str, list[str]]]:
+    """The first markdown table in `after`: its header cells, and each row's
+    cells keyed by its category with the bold stripped."""
+    lines: list[str] = []
+    for line in after.splitlines():
+        if line.startswith("|"):
+            lines.append(line)
+        elif lines:
+            break
+    assert len(lines) > 2, "no table follows the anchor"
+
+    def cells(line: str) -> list[str]:
+        return [c.strip().strip("*") for c in line.strip().strip("|").split("|")]
+
+    return cells(lines[0]), {row[0]: row[1:] for row in map(cells, lines[2:])}
+
+
+def full_recall() -> dict[str, dict[str, float]]:
+    """Every row of the full recall table, by category, as numbers."""
+    text = BENCHMARKS.read_text()
+    assert FULL_RECALL_ANCHOR in text, (
+        f"{FULL_RECALL_ANCHOR} is gone from docs/BENCHMARKS.md, so the full "
+        f"recall figures are no longer checked by anything."
+    )
+    head, rows = _table(text.split(FULL_RECALL_ANCHOR, 1)[1])
+    # By name, for the reason COLUMNS gives: a column inserted or reordered
+    # would otherwise move every number and still parse.
+    assert tuple(head[2:]) == FULL_RECALL_COLUMNS, (
+        f"the full recall table's columns are {head[2:]}, this test reads "
+        f"{FULL_RECALL_COLUMNS}"
+    )
+    return {
+        category: {
+            "n": float(cells[0].replace(",", "")),
+            **dict(zip(FULL_RECALL_COLUMNS, map(float, cells[1:]), strict=True)),
+        }
+        for category, cells in rows.items()
+    }
+
+
+def test_full_recall_is_never_above_the_recall_it_qualifies():
+    """What the metric means, held against the figures written down for it. A
+    question with every cited turn in the top k has recall 1.0 there, so the
+    share of such questions cannot exceed mean recall, and a turn found at 10
+    is still found at 30. Two columns transposed while editing, which is the
+    likeliest way this table goes wrong, fails here."""
+    rows = full_recall()
+    assert len(rows) == 6, f"expected overall and five categories, read {sorted(rows)}"
+
+    for category, row in rows.items():
+        assert row["FR@10"] <= row["recall@10"], category
+        assert row["FR@30"] <= row["recall@30"], category
+        assert row["FR@10"] <= row["FR@30"], category
+        assert row["recall@10"] <= row["recall@30"], category
+        assert row["cited turns"] >= 1.0, (
+            f"{category}: the loader drops a question citing no turn, so the "
+            f"mean cannot be under one"
+        )
+
+
+def test_the_full_recall_overall_row_is_the_mean_of_its_categories():
+    """The table agreeing with itself. Every question is in exactly one
+    category, so the overall row is the n-weighted mean of the others and a
+    mistyped cell in either breaks the equality. Each cell is rounded to its
+    printed precision, so the two sides can differ by one unit of it and no
+    more."""
+    rows = full_recall()
+    overall = rows.pop("overall")
+    total = sum(row["n"] for row in rows.values())
+
+    assert total == overall["n"], (
+        f"the categories hold {total:,.0f} questions and the overall row says "
+        f"{overall['n']:,.0f}"
+    )
+    for name in FULL_RECALL_COLUMNS:
+        weighted = sum(row["n"] * row[name] for row in rows.values()) / total
+        unit = 0.01 if name == "cited turns" else 0.001
+        assert abs(weighted - overall[name]) <= unit, (
+            f"overall {name} is written as {overall[name]} and its category "
+            f"rows average to {weighted:.4f}"
+        )
+
+
+def test_the_full_recall_table_scores_the_questions_the_baseline_does():
+    """The denominators again. This table sits under the anchored baseline and
+    is read beside it, so it has to be over the same questions split the same
+    way: a row recomputed on a subset would read identically and mean
+    something else."""
+    text = BENCHMARKS.read_text()
+    _, baseline = _table(text.split(ANCHOR, 1)[1].split("-->", 1)[1])
+    _, ours = _table(text.split(FULL_RECALL_ANCHOR, 1)[1])
+
+    assert {c: cells[0] for c, cells in ours.items()} == {
+        c: cells[0] for c, cells in baseline.items()
+    }
