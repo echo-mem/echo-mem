@@ -94,6 +94,8 @@ DELIBERATE = {
         "the full trial list, printed whole; no LIMIT and no selection",
     ("intelligence/lessons.py", "node_id"):
         "the unique key itself",
+    ("graph/cardinality.py", "relation_type"):
+        "the primary key within the one scope the statement is filtered to",
     ("retrieval/index_recall.py", "md5(edge_id::text) LIMIT %s"):
         "a deterministic pseudo-random sample, already keyed on the unique id",
 }

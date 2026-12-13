@@ -52,3 +52,24 @@ def test_render_index_markdown_sorted_and_linked():
     md = _render_index_markdown("g1", nodes, filenames)
     lines = [line for line in md.splitlines() if line.startswith("-")]
     assert lines == ["- [Apple](apple.md)", "- [Zebra](zebra.md)"]
+
+
+def test_render_index_markdown_names_the_declared_relations():
+    """An export shows one employer per person. The declaration is the only
+    thing on the page saying that is a rule and not a gap."""
+    md = _render_index_markdown(
+        "g1", [{"id": "1", "name": "Apple"}], {"1": "apple.md"},
+        [{"relation_type": "employed_by", "cardinality": "single",
+          "declared_by": "claude-code", "declared_at": "2026-12-14T00:00:00+00:00"}],
+    )
+    assert "## Declared relations" in md
+    assert "`employed_by`: single-valued, declared by claude-code" in md
+
+
+def test_render_index_markdown_is_unchanged_when_nothing_is_declared():
+    nodes = [{"id": "1", "name": "Apple"}]
+    filenames = {"1": "apple.md"}
+    assert _render_index_markdown("g1", nodes, filenames, []) == _render_index_markdown(
+        "g1", nodes, filenames
+    )
+    assert "Declared relations" not in _render_index_markdown("g1", nodes, filenames)
