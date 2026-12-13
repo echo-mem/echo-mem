@@ -9,6 +9,25 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+**The LoCoMo figures measure the lexical path, and the benchmark file now says so.**
+No number changed; what the numbers mean did. The ingest writes one fact
+per turn as `speaker --said--> utterance`, which leaves 5,882 of 5,902 nodes
+at degree 1 under a single relation type, so the graph hop and the path
+channel have nothing to walk in any LoCoMo row. `docs/BENCHMARKS.md` carries
+the measurement and a pointer to it under the main table. Read recall@10
+0.643 as a retriever over turns, not as a result about the graph.
+
+**A "this recall came back thin" verdict was measured and not built.**
+Calibrated against ground-truth hit@10 for all 1,982 questions using only
+what a caller can see: the best signal reaches AUC 0.552 [0.523, 0.579], and
+the best threshold flags 100 queries of which 45.0% are real misses against
+a 30.1% base rate, catching 7.5% of misses. Agreement between channels points
+the wrong way. Recorded in `docs/BENCHMARKS.md` so it is not proposed again
+without new evidence.
+
+`docs/designs/what-to-build-next.md` is the plan that follows from these and
+from a reviewed literature sweep; the tracking issue is #272.
+
 **A failed rebuild deleted the segment it was rebuilding.** Shipped earlier
 today and caught by review before anyone ran it. `rebuild_after_reembed`
 discards a scope and projects again when `publish` refuses a width change,
