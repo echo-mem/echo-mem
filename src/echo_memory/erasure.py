@@ -523,6 +523,21 @@ def erase(
         conn.execute("DELETE FROM public.lexical_term WHERE group_id = %s", (group_id,))
         conn.execute("DELETE FROM public.lexical_scope WHERE group_id = %s", (group_id,))
 
+        # A scope's cardinality declarations go with the scope and only with
+        # the scope. `relation_cardinality` holds a relation name, the agent
+        # that declared it and when: no fact text and no entity name, so a
+        # `--fact` or `--entity` erasure has nothing of the subject's to
+        # remove from it, and deleting a declaration there would silently
+        # change what the surviving facts' next write retires. Erasing the
+        # whole scope is different: nothing survives for the declaration to
+        # govern, the relation names are free text a caller chose, and a
+        # scope that has been erased should not come back single-valued.
+        if target.verb == "scope":
+            conn.execute(
+                "DELETE FROM public.relation_cardinality WHERE group_id = %s",
+                (group_id,),
+            )
+
         row = conn.execute(
             """INSERT INTO public.erasure_event
                    (status, completed_at, group_id, verb, subject_digest,
@@ -612,6 +627,8 @@ def vacuum(conn, group_id: str) -> None:
         "public.fact_evidence",
         "public.evidence",
         "public.eval_judgement",
+        # Deleted from only by a `--whole-scope` erasure; see `erase()`.
+        "public.relation_cardinality",
     ):
         conn.execute(f"VACUUM {table}")
 

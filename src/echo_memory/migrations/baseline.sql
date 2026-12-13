@@ -604,6 +604,20 @@ ALTER SEQUENCE public.read_event_id_seq OWNED BY public.read_event.id;
 
 
 --
+-- Name: relation_cardinality; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.relation_cardinality (
+    group_id text NOT NULL,
+    relation_type text NOT NULL,
+    cardinality text NOT NULL,
+    declared_by text NOT NULL,
+    declared_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT relation_cardinality_cardinality_check CHECK ((cardinality = ANY (ARRAY['single'::text, 'multi'::text])))
+);
+
+
+--
 -- Name: retention_policy; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1047,6 +1061,14 @@ ALTER TABLE ONLY public.project_analysis
 
 ALTER TABLE ONLY public.read_event
     ADD CONSTRAINT read_event_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: relation_cardinality relation_cardinality_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.relation_cardinality
+    ADD CONSTRAINT relation_cardinality_pkey PRIMARY KEY (group_id, relation_type);
 
 
 --
