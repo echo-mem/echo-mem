@@ -1,305 +1,301 @@
-# What to build next, and the measurements behind it
+# What to build next, and the evidence behind it
 
-Written 2026-12-13 from a literature sweep across seven areas and a set of
-measurements against this repository's own store. Every number is either
-quoted from a paper with its identifier, or measured and reproducible by the
-command beside it. Projections carry their band.
+Third revision, 2026-12-13. The second revision was put through five
+independent reviews (citations against primary sources, measurements against
+raw logs, design against the code, strategy against the goal, and coverage
+against two days of discussion). They found 3 wrong citations, 9 overstated
+ones, a misquoted line of our own source, and a central argument its own data
+did not support. This revision keeps only what survived.
 
-Three conclusions, in order of how much they change what we do.
-
-1. **Most of the machinery we would build is already built and not running.**
-   Four separate pieces, all correct, all shipped, none in service.
-2. **Three retrieval symptoms are one root cause**, so the work is one change
-   rather than three.
-3. **Supersession does not fire on a changed value**, which is a live defect,
-   and the measured cost of that is larger than anything else on this page.
+**Every claim below carries one of three labels.** MEASURED: produced by a
+command against this repository, reproducible. CITED: read from the primary
+source, with its setting stated. PROJECTION: a judgement, with what would
+confirm or kill it. Nothing unlabelled should be relied on.
 
 ---
 
-## 1. Built, correct, and not running
+## 1. What echo-mem is, and what we want it to be
 
-| machinery | state | why it is off |
+**Is.** A memory for AI agents in which a fact is an edge between two
+entities, stored in Postgres, written with zero model calls on the server
+because the calling agent supplies the structure. Every fact records who
+wrote it and when it was true.
+
+**Want.** The memory an agent can trust when the world changes, at the lowest
+reported cost, with a number on every public board that we produced under the
+board's own protocol.
+
+**The honest statement of the goal.** "Best on every benchmark" is not
+attainable in one quarter and this plan does not pretend otherwise
+(PROJECTION, from the strategy review). Leaders on the mainstream QA boards
+report 90+ under a fixed protocol. What is attainable in order of
+probability: lead the boards that score behaviour when facts change, be
+credibly placed on the mainstream boards with the extraction cost reported,
+and hold the lowest stated cost. The plan is sequenced so each step produces a
+number that says whether to continue.
+
+---
+
+## 2. What is true about the system today
+
+**On LoCoMo as we ingest it, retrieval is BM25 alone.** MEASURED over all
+1,982 questions: the vector list is non-empty on 208 of them (10.5%), with
+mean length 0.2 against 49.7 for the lexical list, and 98.0% of top-10 facts
+are lexical-only (93.6% to 99.8% across the ten conversations). The adaptive
+cosine floor sits at 0.645-0.755 on these scopes; the function's docstring
+records 0.408-0.431 on the author's store. This is a property of this corpus
+and its floor, not of the engine.
+
+Consequences, all MEASURED:
+
+- **A sweep of RRF's `k` is a null result.** With one populated list there is
+  nothing to fuse: `k=2` against `k=60` changes 26 of 1,982 result lists.
+- **Raising the per-channel cap does not change the head** because it is one
+  BM25 list being extended: recall@30 and recall@50 are identical from
+  `LIST_DEPTH` 50 to 400. recall@100 rises 0.7659 to 0.8068, and stops there
+  only because `MAX_TOP_K = 100`; 485 questions still miss gold at 100.
+- **The floor and `k` interact, and were never crossed until the review did
+  it.** Shipping: recall@1 0.3388, recall@10 0.6416, recall@30 0.7253,
+  hit@10 0.6988. Floor 0 with `k=1`: 0.2576 / 0.6730 / 0.7834 / 0.7331. That
+  is +3.1 at rank 10 and +5.8 at rank 30 for -8.1 at rank 1, from two
+  constants. Single runs, no intervals yet.
+- **The ingest leaves a star**: 5,882 of 5,902 nodes at degree 1 under one
+  relation type, and `query_memory` never consults the graph segment anyway
+  (`graph_reader` is imported only by `retrieval/causality.py`).
+
+So LoCoMo, as ingested one fact per turn, licenses no conclusion about fusion,
+the graph, an embedder, or a reranker on agent-written facts. Three embedders
+landing within 0.006 AUC is explained by the same fact.
+
+**Full recall is worse than the number we publish.** MEASURED: all gold turns
+inside the top 10 is 0.593 overall and 0.142 on multihop, against recall@10
+of 0.642 and 0.361. Multihop questions carry 3.13 gold turns on average.
+
+**There is no judged end-to-end number at all.** Every figure we hold is
+retrieval. The OmniMemEval adapter exists (`benchmarks/omnimemeval/`, PRs
+#247 and #248) and has never been run.
+
+**A changed value does not supersede.** MEASURED: after "Alice works at Acme"
+then "Alice now works at Globex", both edges are live and `superseded` is
+empty. The identity key is `(group_id, source, target, relation_type)`
+(`write_episode.py:339`), so a new value is a new key.
+
+**Machinery that exists and is not in service.**
+
+| | state | note |
 |---|---|---|
-| `fact_attestation` | **19 digests over 2,001 facts** | stale deployment; `write_episode.py:934` already calls `attest()` |
-| `fact_verification` (6 states, evidence ids, expiry) | **0 rows** | `query_memory.py:876`: "existing store has no verification rows at all, so turning these on by default would change every read" |
-| `evidence` (test_run, human_correction, deployment, metric) | **0 rows** | nothing writes at the point a tool result passes through |
-| Echo Graph CSR | **serves ~1% of reads** | `graph_reader._open`: "the CSR was consulted 94 times across its own trace tests and served 0" |
-
-This is the largest theme in everything measured today and it is cheap work.
-Each item is a correctness interlock that cannot release itself: verification
-is off because the table is empty, and the table is empty because nothing
-writes to it.
-
-**The graph one is a gate, not a caveat.** Every write calls
-`bump_epoch`, and `graph_reader._open` tests the epoch for exact equality, so
-one write invalidates the scope's CSR until a rebuild. Rebuilds are slaved to
-the *vector* index trigger (`STALE_FRACTION = 0.10`, `MIN_REBUILD_DRIFT = 8`),
-which at ~1,020 facts is a rebuild every ~102 writes. `AUTO_BUILD_MAX = 5000`
-means a 129k-fact scope never gets a first segment at all.
-
-For causality this is invisible but harmless, because SQL is an exact
-fallback. **For PPR there is no fallback worth writing**, so the graph
-contribution would silently vanish and return a plausible graph-free answer.
-Decoupling the graph rebuild cadence from the index cadence comes before any
-graph retrieval work. A graph rebuild is two SQL reads, a lexsort and a
-segment write, with no embeddings.
+| `fact_attestation` | 19 digests over 2,001 facts (MEASURED earlier on the live store; not re-verified in review) | `write_episode.py:934` already calls `attest()`; a stale deployment is the likely cause |
+| `fact_verification`, 6 states | 0 rows | off by default because "every existing store has no verification rows at all, so turning these on by default would change nothing for anybody except by adding two queries per read" (`query_memory.py:874-879`) |
+| `evidence`, 6 kinds | 0 rows | nothing writes one when a tool result passes through |
+| Echo Graph segment | hit rate UNMEASURED | every write bumps the epoch and `_open` requires equality; rebuilds follow the vector index's drift trigger. An estimate of about one read in a hundred assumes uniform interleaving and has not been measured |
 
 ---
 
-## 2. One root cause behind three retrieval symptoms
+## 3. The levers, in the order the evidence supports
 
-**Symptom A - the candidate cap.** `LIST_DEPTH` from 50 to 400, four full
-1,982-question passes:
+### 3.1 A judged baseline, first
 
-```
-LIST_DEPTH  recall@10  recall@30  recall@50  recall@100   hit@10     MRR  secs
-        50     0.6416     0.7253     0.7654      0.7659   0.6988  0.4843    74
-       100     0.6411     0.7253     0.7654      0.8068   0.6983  0.4847    79
-       200     0.6400     0.7253     0.7654      0.8068   0.6973  0.4840    88
-       400     0.6400     0.7253     0.7654      0.8068   0.6973  0.4839   105
-```
+Run OmniMemEval's fixed protocol (one answer model, one grader for every
+backend) in two rows: raw-turn ingest with zero model calls anywhere, and
+agent-extracted ingest with the extractor named and its tokens priced. Until
+this exists, the order of everything below is a guess.
 
-recall@30 and recall@50 are bit-identical across an 8x pool increase, while
-recall@100 rises 0.7659 to 0.8068. More gold turns are fetched; none reach the
-head.
+The second row does not break the write-cost property: the harness plays the
+calling agent. It does mean the extraction bill is reported beside the score.
 
-**Symptom B - the cosine floor.** Five passes:
+### 3.2 Supersession keyed at write
 
-```
-floor      recall@1  recall@10  recall@30   hit@10     MRR
-adaptive     0.3388     0.6416     0.7253   0.6988  0.4833
-0.5          0.2437     0.6197     0.7474   0.6761  0.4061
-0.35         0.2431     0.5908     0.7786   0.6493  0.4014
-0.0          0.2446     0.5808     0.7802   0.6387  0.4015
-```
+CITED, arXiv 2610.10265, Table 14, metric "clean retrieval" (the current value
+present with no stale or wrong-person value), templated benchmark:
 
-Lowering the floor adds 5.5 points of deep recall and costs 6 points at
-rank 10 and 9.4 at rank 1. **The floor is correct and this document previously
-said otherwise.** Its value is that it removes a channel the ranker cannot
-handle.
+| arm | depth 0 | depth 1 | depth 4 |
+|---|---|---|---|
+| keyed store | 0.878 | 0.867 | 0.902 |
+| BM25 over the same keyed store | 0.857 | 0.878 | 0.910 |
+| BM25, old values never retired | 0.983 | 0.000 | 0.000 |
 
-**Symptom C - the graph channel.** SPRIG (2602.23372) measured PPR fused into
-RRF as a peer channel at R@10 0.782 against 0.851 for RRF alone, and 0.867
-when RRF's output seeds PPR instead. `fusion.py`'s own docstring already
-records the symptom: unweighted RRF gives every list's top slot the same value
-"whoever produced it", and "it is the reason two separate attempts at graph
-expansion both failed."
+Validity in that paper comes only from the keyed commit rule, so the finding
+is that **retiring the old value at write produces the result, and a keyed
+retriever on top adds about 0.004**. Our changed-value behaviour is the third
+row. Reweighted to a mix where 70% of facts are never revised, keyed against
+keyless is 0.877 against 0.603.
 
-**The common cause.** Our fused pool averages **26.4 candidates** and `k=60`,
-so the worst pool item carries 71% of the best one's weight: RRF is counting
-channel votes with a rank tiebreak. Beitzel et al. (JASIST 2004) measured
-same-system fusion as negative on all five TREC collections (−0.72% to
-−9.53%) while the same algorithm over separate systems gained +2.91% to
-+12.28%. Their mechanism: non-relevant documents move up ~20x more than
-relevant ones, because effective components already rank relevant items high,
-so agreement disproportionately promotes agreed-upon noise.
+**The caveat that shapes the design**, same paper, Table 10: keys assigned by a
+rule (precision 1.000) give clean retrieval 0.781 with 0.047 of current values
+lost; keys assigned by four models (precision 0.926-0.990) give 0.560-0.644
+with 0.275-0.342 lost. "The precision of slot assignment matters more than
+revision recall." Our keys come from a calling model writing free-text
+relation names, which is nearer the second row unless the design forces
+precision.
 
-Measured here: the vector channel is populated on 7 of 120 queries, Jaccard
-with lexical 0.029, and **98.7% of returned facts are lexical-only**.
+Design, after review against the code:
 
-So all three symptoms are the ranker, and in all three we compensate by
-throwing candidates away. **The ranker is the single highest-leverage change
-in retrieval**, and a reranker is the right instrument because a cross-encoder
-does not vote - it re-reads the text, which is the only new information left
-when channels agree. Beitzel is an argument *for* it.
+- Cardinality is declared **per relation per scope** in a table, not per
+  write. A conflicting declaration is refused by name. Symmetric relations are
+  not eligible. Default is multi-valued. PROJECTION that this default is
+  right: supported only by analogy (VALIDITYMEM-530 studies dropping from
+  context, and finds false-drop worse than false-keep).
+- Declaring `single` is refused while any subject holds more than one live
+  value; the conflicts are returned.
+- Supersession compares **valid time**, not arrival order. A backfilled older
+  fact is inserted already closed; it must not retire a newer one
+  (`write_episode.py:850,883`).
+- All matching incumbents are retired in a defined order; `_find_active_edge`
+  is `LIMIT 1` with no `ORDER BY` today.
+- The start-node index is `graph_edge_start_idx`, migration 0039.
+- Known and stated: last-writer-wins; an entity-resolution error under
+  `single` retires the right node's value where today it adds a stray fact; a
+  narrowing ("Boston" then "Back Bay") is treated as a replacement.
 
-**Sized honestly.** Oracle reordering of the deeper pool is recall@10 0.6416
-to 0.8068, +16.5 points. Three papers measure oracle capture under an explicit
-protocol at 15-45%, one titling the section "The Glass Ceiling of Reranking".
-**Plan +5.0, band +2.5 to +7.4.** No GPU: at a 25 ms budget TinyBERT (4.4M)
-scores nDCG@10 0.652 against MonoBERT-Large (335M) at 0.4316, and CPU vs GPU
-at 50 ms costs 3%.
+Retraction is a separate operation addressed by fact id, with the window
+closed at `max(instant, t_valid + 1)` and an audit row.
 
-**Multihop is not in that prize.** With 2.59 gold turns per question, a single
-query vector is asked to sit near 2.6 different facts. Those have to be
-*generated* as candidates, not reordered. IRCoT buys +12 to +22 recall points
-but costs up to 8 LLM calls per question - on the server. If the **calling
-agent** decomposes, we pay nothing, which is the read-side mirror of our
-write-side thesis.
+**Staleness of dependents is a read-time annotation, not a write.** Causal
+hints sit on entity-to-entity edges, so there is no fact-to-fact dependency to
+walk, a stored `stale` row would overwrite `rejected`, and `stale` already
+means a lapsed verification. Instead, for the facts being returned, one query
+asks whether a hinted edge leads in one hop to a fact retired after this one
+was written, and annotates `upstream_retired`. Whether this fires on real
+stores is UNMEASURED: causal language was earlier measured at 0.0% of one
+customer's facts.
+
+### 3.3 What reaches the reader
+
+CITED, RENDER (arXiv 2608.23568; 500 LongMemEval questions, 9 models): a
+packet carrying only a pointer to the answer scores 0.0-0.6%; writing the
+resolved value into the body lifts it to 15-25%; deployed-style templates
+spread 24.6-48.8 points per model; at a matched ~800-word budget a resolved
+packet beats recency-truncated raw dialogue by 42.4-72.6 points. Three models
+score 0% on formal ledger packets and 45.4-53.4% on the same facts as
+natural-language entries; the paper does not identify why.
+
+We return fact text, so we are past the pointer cliff. PROJECTION: a
+deterministic packet (one natural-language sentence per subject and relation
+with the current value and date; superseded values on one labelled line;
+conflicts resolved in SQL; packed greedily to a token budget) is worth +5 to
++15 judged points. That figure is a reviewer's guess; the paper's baseline is
+weaker than retrieved top-k. It costs zero model calls. Measure it on the
+judged baseline before and after.
+
+### 3.4 Ranking
+
+- **Decide floor and `k` together, with intervals.** The measured trade in
+  section 2 is free to take or refuse.
+- **A reranker is an experiment with a weak prior, not a forecast.** The
+  reorder headroom is real (MEASURED: recall@10 0.6416 against 0.8068 at 100,
+  a lower bound; multihop 0.3607 against 0.6047, the largest of any
+  category). But CITED evidence is mixed: the one identifiable oracle-capture
+  study (arXiv 2509.14749) reports 33-46% for a GPT-4.1-class listwise
+  reranker, and SPRIG (arXiv 2602.23372, Table 5) has a TinyBERT rerank of RRF
+  at R@10 0.846 against 0.851 for RRF alone on HotpotQA. The earlier "+5.0"
+  is withdrawn.
+- If built, it reranks the content candidates before advisory lists are
+  fused (the existing cosine rerank at `query_memory.py:1736` sits after
+  them), exposes `rerank_score`, has a time budget that falls back to fused
+  order, and is gated on measured memory and p95 on the production box. The
+  prompt-hook path is lexical-only and will not benefit.
+- **Sub-queries from the calling agent** for questions needing several facts.
+  CITED: IRCoT (arXiv 2212.10509) gains 11-23 recall points with GPT-3 and
+  3.5-14 with Flan-T5-XXL, at up to 8 model calls per question on the server.
+  Done by the caller it costs us nothing; the quality of the decomposition is
+  the risk.
+
+### 3.5 The graph
+
+CITED: SPRIG, HotpotQA R@10: PPR fused into RRF 0.782, RRF alone 0.851, RRF
+output as the PPR seed set 0.867. HippoRAG (arXiv 2405.14831, Table 5): seeds
+plus neighbours 42.2 R@2, seeds alone 50.7, PPR 57.4. HippoRAG 2 links
+synonyms at cosine 0.8 with no model call.
+
+Before any of that: measure the segment hit rate, and serve the graph through
+a base segment plus an in-memory overlay of edges added or retired since,
+rebuilding on drift. A rebuild per write reads the whole scope
+(`graph_build.py:164-200`) and can publish an older snapshot last
+(`csr.py:1259-1286`). Responses say `graph: used | overlay | absent`.
+
+PROJECTION: single-digit gains, measured only on an ingest that has a graph
+(PR #248).
 
 ---
 
-## 3. Supersession, and the number that justifies it
+## 4. The scoreboard
 
-Reproduced live:
+Bars are CITED; probabilities are a reviewer's PROJECTION and are here so they
+can be checked against outcomes.
 
-```
-employed_by  Alice -> Acme    t_invalid NULL  LIVE
-employed_by  Alice -> Globex  t_invalid NULL  LIVE
-```
+| board | protocol | bar to beat | P(lead) |
+|---|---|---|---|
+| HaluMem update task, Medium | official, top 10, GPT-4o judge; extractor named | MemOS 62.11 (Zep 47.28, Mem0 25.50) | 40% |
+| StaleBench | as published, anchor-free column stated | Graphiti 0.180 at defaults; 0.640 with its validity flags; older Mem0 0.653 | 50% |
+| STALE | GPT-4o-mini reader, paper's judge | LightMem 17.8 (60%); CUP-Mem 68.0 (12%) | see left |
+| OmniMemEval LoCoMo and LongMemEval | fixed answerer and grader | above Mem0, Zep and Supermemory (55%); table lead (10%) | see left |
+| DolphinBench | full 600 tasks, extraction and embedding compute reported | lowest total cost at >= 70% | 35% |
+| LongMemEval, BEAM judged | via OmniMemEval | report, no lead claimed | - |
 
-The identity key is `(group_id, source, target, relation_type)`. The
-literature keys on subject plus predicate and replaces the *value*; we put the
-value in the key, so a new value is a new key and supersedes nothing.
+Run and report the comparison we would rather avoid: naive RAG and plain BM25
+on the same data, on a static set and on an evolving one. Memory Tax (arXiv
+2610.34073) found 9 of 99 cells positive against two-round RAG on static
+histories; MemDerive (arXiv 2610.25373) has memory systems at 30.41-48.30%
+against BM25 at 58.28% on derived-state queries, and Mem0 ahead of BM25 on
+LongMemEval in the same paper.
 
-**The cost, measured by revision depth** (2610.10265): keyless retrieval
-scores 0.794 at depth 0, 0.233 at 1, 0.047 at 2, **0.023 at 4**. A keyed store
-holds **0.867-0.902 across every depth**. This is not a few points. It is the
-difference between collapsing and staying flat as facts get revised.
-
-**The design.** Writer-declared cardinality; single-valued relations match on
-`(group_id, start_id, relation_type)` and retire the incumbent. A SQL
-predicate, zero model calls, and migration 0013 already indexes `start_id`
-alongside `group_id`. The bi-temporal half is already correct:
-`write_episode.py:881` clamps so a window cannot close before it opened.
-
-**Default `multi`.** VALIDITYMEM-530, verbatim: "default to label-free
-retention when such validation is unavailable." False-drop degrades
-significantly more than false-keep, by paired intervention; the upside of
-gating is 1.4 points against a ~40-point swing in the wrong regime. CUP-Mem
-declares only 6 of 33 slots `single`. And defaulting `single` would silently
-convert every existing relation in every live store into a superseding one.
-
-**What declared cardinality does not reach**, stated now:
-
-- **Propagated conflict** (STALE Type II): a change cascading to invalidate a
-  belief about a different attribute, never mentioned in the utterance.
-- **Retire without replace**: "Alice left Acme" writes no edge, so nothing
-  fires. Needs an explicit retraction operation - still model-free.
-- **Narrowing vs contradiction**: "Boston" then "Back Bay" is a refinement.
-- **Last-writer-wins**: unconditional. Name it as a choice.
-
-**Propagated conflict has an answer we already own.** `VALID_CAUSAL_HINTS`
-(`caused_by`, `led_to`, `enabled_by`, `blocked_by`, `contradicts`) are
-declared by the writer at write time and nothing propagates along them. That
-declared dependency is exactly what a SQL predicate cannot infer, and
-`fact_verification` already has a `stale` state to land in.
+LifecycleBench (arXiv 2609.10413) is built by the authors of the system that
+tops it and is unreleased. Ask; do not plan on it. MemConflict has no licence.
 
 ---
 
-## 4. Where to compete, and what we can actually run
+## 5. Claims
 
-**Not LoCoMo retrieval rank.** Its standard metric is model-judged QA, there
-is no canonical grader, and RENDER (2608.23568, 500 questions x 9 models,
-31,500 judged items) measured **16 to 32 points of any published score as the
-reader model** with retrieval held constant. No cross-vendor QA figure is
-interpretable without its reader named.
+**Cost.** MEASURED inputs: $38/month, 18.9 writes/s, so $0.78 per million
+facts written at full duty, plus about $0.16-0.20 per million retained per
+month at 384 dimensions. Embedding CPU-seconds per fact is UNMEASURED and is
+the marginal cost. Publish write and retention separately, with the caveats
+(duty cycle, one worker, one corpus, and that extraction is paid by the
+caller).
 
-**And our own LoCoMo numbers measure less than we thought.** The ingest builds
-a star (5,882 of 5,902 nodes at degree 1, one relation type), the graph
-segment serves ~1% of reads, and the vector channel contributes 1.3% of
-returned facts. `recall@10 0.6416` is a BM25 number. Every conclusion drawn
-from LoCoMo about embedders, graphs or fusion was drawn about components that
-were not running. PR #248 exists to fix the ingest.
+**Security.** Self-hosted, to be proved by a test before it is said: "echo-mem
+runs inside your Postgres; we have no network path to your facts." Hosted, not
+yet true: "We can read your facts; we cannot change them without you being
+able to prove it" - needs attestation on every write, a key id per link, and
+the chain head published outside the database.
 
-**The field is in worse shape than we are.** Memory Tax (2610.34073): 8 of 99
-cells positive against naive RAG - "many memory systems underperform the naive
-RAG despite substantially higher costs". MemDerive (2610.25373): memory
-systems answer 30.41-48.30% against **BM25 at 58.28%**. StaleBench
-(2611.19752) on deployed systems: **Mem0 2.0.11 at 0.120, Graphiti at 0.180**,
-oracle 0.887.
+**Inversion.** CITED, vec2text (arXiv 2310.06816): on one encoder, exact
+recovery is 60.9% at 32 tokens and 8.0% at 81; a different encoder reaches
+92.0% at 32. ZSInvert (arXiv 2504.00147) needs no per-encoder training. No
+result exists for a 384-dimension encoder. Our facts are 10-40 tokens. We
+treat a stored vector as equivalent to its text.
 
-**Run these, in this order:**
+---
 
-| board | why | status |
+## 6. Not doing, with the reason
+
+| idea | reason | label |
 |---|---|---|
-| **HaluMem** updating task | scores supersession directly, **no reader needed**, Zep 47.28% and Mem0 1.45% already on the board | public, adapter is an afternoon |
-| **STALE** | before/after on the cardinality fix; ships CUP-Mem so the 68% system runs in the same harness | MIT, reader required, fixed to GPT-4o-mini, $10-150 |
-| **LifecycleBench** | 516 questions over supersession, expiry, retraction; **vendor-neutral**; retrieval scored separately | **not released** - email the authors |
-
-Two adapter requirements for HaluMem that decide whether the number is real:
-**render retired facts visible but labelled**, because the judge's criterion is
-literally that the original is "marked as outdated" and it can only see our
-text, while default reads filter `t_invalid IS NULL`; and keep `top_k=10` for
-comparability.
-
-**Do not run Memory Tax's suite.** Adopt its benefit/tax framing and run it on
-an evolving set. Their three benchmarks are static history, RAG's best regime,
-and we would land negative in HippoRAG2's band.
+| A thin-recall verdict | best signal AUC 0.552; best threshold catches 7.5% of misses | MEASURED |
+| Graph rebuild on every write | O(edges) per write; unsafe with two writers | design review |
+| Writing `stale` rows along causal edges | no fact-to-fact edge; un-rejects facts | design review |
+| Server-side extraction | breaks the write-cost property; throughput figures not re-sourced | PROJECTION |
+| Searchable encryption | OPE recovers 99% of first names (eprint 2016/895) | CITED |
+| A document file format | documents are a source to extract from, not a second corpus | decision |
+| Truncating or swapping the embedder | deferred until embedding CPU-seconds is measured | deferred |
 
 ---
 
-## 5. The claims we can defend
+## 7. Order
 
-**Cost.** $38/month and 18.9 writes/s give **$0.78 per million facts written**
-at capacity, plus **$0.16-0.20 per million facts retained per month**. Publish
-as three numbers - marginal, capacity-normalised, realised - and keep write
-cost (flow) separate from retention (stock), which is the error DolphinBench
-makes and which our own billing already avoids.
+0. Production version check. Judged baseline, two rows. Floor and `k` with
+   intervals. BM25-only and dense-only rows. Full recall in the harness.
+1. Supersession: cardinality table, valid-time rule, retraction, read-time
+   `upstream_retired`. HaluMem before and after; then STALE and StaleBench.
+2. Context packet, measured on the judged baseline.
+3. Turn on attestation and evidence; erasure reconciler.
+4. Sub-queries; reranker experiment; graph overlay and hit rate; PPR on a
+   graph-bearing ingest.
+5. Cost page, int8 vectors, key ids and published heads, segment keys, TLS.
+6. Plain-Postgres stages C and H; migration squash.
 
-**Do not submit to DolphinBench as headline evidence.** It requires accuracy,
-cost and latency and defines none of them, and a self-hosted system scores
-$0.00 by construction. Posting our zero invites the one attack that lands:
-"you moved the cost, you did not remove it." Cite it instead as proof the
-market has started pricing memory and nobody has defined the unit. Naming our
-embedding compute is what makes the structural $0 on API spend credible.
+## 8. Rule
 
-**Security, self-hosted** - true today: *"echo-mem runs inside your Postgres.
-We have no network path to your facts, and you can confirm that from your own
-egress logs."* Verified with tcpdump, not trust. Conditions: no configuration
-path ships fact text to a hosted embedding API, and nothing phones home.
-
-**Security, hosted** - not true yet, about a month away: *"We can read your
-facts. What we cannot do is change them without you being able to prove it."*
-Needs the chain running on every write, `key_id` per link so rotation does not
-read as forgery, and the head published where the application cannot rewrite
-it. Until then the honest claim is only "every fact records which agent wrote
-it, enforced at write time."
-
-**Inversion exposure is worse for us than for a RAG store, and we should say
-so.** The published curve runs 92.0% exact at 32 tokens to 8.0% at ~81; our
-facts are 10-40 tokens and a RAG chunk is 200-500. Value per recovery is also
-higher, because one recovered fact is a complete decision. No inversion result
-exists for a 384-dim encoder, so we claim no number - but ZSInvert (2504.00147)
-needs no per-encoder training, so "our encoder is obscure" is not a defence.
-
----
-
-## 6. What we are deliberately not doing
-
-| idea | why not |
-|---|---|
-| **A thin-recall verdict** | No caller-visible signal separates hit from miss; best AUC 0.546, best threshold catches 7.5% of misses at 45% precision against a 30% base rate. Recorded in BENCHMARKS.md. |
-| **Truncating embeddings** | BGE-m3 is not MRL-trained; and truncation saves storage, which is not our cost, while reducing embedding compute by nothing. |
-| **Server-side extraction** | 2026 SOTA relation extraction is Micro-F1 25.6 and runs 1.11 docs/s on an L4 against our 18.9 writes/s on CPU. |
-| **Searchable encryption** | OPE recovers 99% of first names; SSE leaks volume under weak assumptions; MongoDB's production SSE was broken through its own logs. |
-| **A searchable document format** | Static documents are where zero-model-calls-at-write buys nothing. Documents belong as a *source* an agent extracts from. |
-| **Static embedding models** | ~8x not 500x against MiniLM, storage saving negligible at 384d, for -9.5% relative retrieval. Measure line B first. |
-| **Gaussian noise against inversion** | ZSInvert: "not an effective defense", and the level that works makes embeddings unusable. |
-| **Confidential computing, Zanzibar-class authz** | CVM overhead is a hosting option not a security claim; `group_id` plus a grant table already expresses the model. |
-
----
-
-## 7. Order of work
-
-**Phase 0 - find out what is true in production.** Half a day, and it may
-delete items below. The same staleness that explains 19 attestations over
-2,001 facts may mean production lacks fixes already in `main`.
-
-**Phase 1 - turn on what exists.** Deploy; backfill attestation; a guard that
-fails when `unattested()` exceeds a small lag. Write `evidence` rows where
-tool results already pass through, which releases the verification interlock.
-Decouple the graph rebuild cadence and instrument the real hit rate.
-
-**Phase 2 - supersession.** Writer-declared cardinality, default `multi`, an
-explicit retraction operation, and invalidation propagated along declared
-causal edges into `fact_verification.stale`. Then HaluMem, then STALE.
-
-**Phase 3 - the ranker.** Deepen the pool and rerank it, measured as a pair,
-with our own capture rate measured rather than inherited. Then agent-side
-query decomposition for multihop.
-
-**Phase 4 - the graph, only if Phase 1 says it is reachable.** Densify with
-synonym edges at cosine >= 0.8 (cap 100 per node, surface-form filter,
-undirected, weighted), then PPR seeded from the fused result rather than fused
-as a channel. Expect single digits; HippoRAG2's LoCoMo edge over flat RAG is
-+0.0245 and our path channel already measures +0.0378.
-
-**Phase 5 - the claims.** int8 quantization (security, speed and storage at
-once), per-segment-generation keys, `key_id`, published chain heads, `ssl`.
-
----
-
-## 8. What stays true throughout
-
-**Zero model calls at write.** Reranking and decomposition are read-time or
-caller-side. Densification uses embeddings already computed. Cardinality and
-causal edges are declared by the writer. The one thing that would break it -
-server-side extraction - is killed in section 6 on its own numbers.
-
-And the moat is not supersession, which MemStrata shows is a bolt-on. It is
-that **the gating factor for every such system is extraction quality, and we
-are the only design that does not need an extraction layer** - because the
-calling agent already is one. MemStrata's own numbers make the point: ~97% on
-structured code mutations, and **0.62 against advanced-RAG's 0.74 on free
-prose**, where extraction is hard.
+A result is recorded in `docs/BENCHMARKS.md` whether or not it meets its
+target, with the command, the interval, and the label. A PROJECTION in this
+document is replaced by its measurement or deleted.
