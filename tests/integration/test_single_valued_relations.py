@@ -31,10 +31,14 @@ import itertools
 import threading
 import time
 
+import numpy as np
 import pytest
 from hash_embedder import HashEmbedder
 
 from echo_memory.graph import cardinality
+from echo_memory.index import config as index_config
+from echo_memory.index.build import build_scope
+from echo_memory.index.reader import scoped_search
 from echo_memory.infra.db import connect
 from echo_memory.ingestion import write_episode as we
 from echo_memory.ingestion.write_episode import write_episode
@@ -617,6 +621,196 @@ def test_a_fact_between_two_live_values_retires_only_the_older(migrated_db):
     assert _live(conn) == ["Globex"]
     assert [s["fact_id"] for s in middle["superseded"]] == [acme]
     assert middle["backdated"][0]["valid_until"] == WHEN[3]
+
+
+# Windows: no value vanishes, and no two overlap.
+
+
+def _windows(conn):
+    """employer -> (t_valid, t_invalid), for every fact about the subject."""
+    rows = conn.execute(
+        """SELECT t.name, e.t_valid, e.t_invalid
+             FROM public.graph_edge e
+             JOIN public.graph_node t ON t.node_id = e.end_id
+            WHERE e.group_id = %s AND e.relation_type = %s
+            ORDER BY e.edge_id""",
+        (GROUP, RELATION),
+    ).fetchall()
+    return {r[0]: (r[1], r[2]) for r in rows}
+
+
+def _true_at(conn, moment):
+    answer = query_memory(
+        conn, GROUP, None, 10, HashEmbedder(), about=[SUBJECT], as_of=moment
+    )
+    return sorted(f["fact"].removeprefix("Alice works at ") for f in answer["facts"])
+
+
+def test_a_value_replaced_within_the_second_does_not_vanish(migrated_db):
+    """Two values of one single-valued relation in one episode carry the same
+    `t_valid`, to the second. Closing the first at that instant gives it
+    `t_invalid == t_valid`: live at no instant, so it is not retired, it is
+    erased from every as-of read ever taken. Review finding."""
+    conn = connect(migrated_db)
+    _declare(conn)
+
+    write_episode(
+        conn, GROUP, "s1",
+        [{"name": SUBJECT, "type": "person"}, {"name": "Acme", "type": "company"},
+         {"name": "Globex", "type": "company"}],
+        [{"source": SUBJECT, "target": employer, "relation_type": RELATION,
+          "fact": _text(SUBJECT, employer), "confidence": "extracted"}
+         for employer in ("Acme", "Globex")],
+        None, HashEmbedder(), assume_new=True, agent_id="claude-code",
+    )
+
+    windows = _windows(conn)
+    opened, closed = windows["Acme"]
+    assert closed == opened + 1, (
+        f"the first value's window is {opened}..{closed}; a window that "
+        f"closes when it opens is invisible to every as-of read"
+    )
+    assert windows["Globex"] == (opened, None)
+    assert "Acme" in _true_at(conn, opened), "the first value was never readable"
+    assert _true_at(conn, opened + 1) == ["Globex"]
+    assert _live(conn) == ["Globex"]
+
+
+def test_two_writes_in_one_second_leave_the_first_a_window(migrated_db):
+    """The same tie across two episodes, which is the common way to meet it
+    and the reason refusing a second value in one episode would not have
+    been enough."""
+    conn = connect(migrated_db)
+    _declare(conn)
+    _employ(conn, "Acme", valid_from=WHEN[2])
+
+    _employ(conn, "Globex", valid_from=WHEN[2], session="s2")
+
+    assert _windows(conn)["Acme"] == (WHEN[2], WHEN[2] + 1)
+    assert _true_at(conn, WHEN[2] + 1) == ["Globex"]
+
+
+def test_a_rival_that_does_not_tie_closes_exactly_when_its_replacement_starts(
+    migrated_db,
+):
+    """The extra second is for a tie and for nothing else."""
+    conn = connect(migrated_db)
+    _declare(conn)
+    _employ(conn, "Acme", valid_from=WHEN[0])
+
+    _employ(conn, "Globex", valid_from=WHEN[1], session="s2")
+
+    assert _windows(conn)["Acme"] == (WHEN[0], WHEN[1])
+
+
+def test_a_fact_arriving_in_the_middle_ends_the_closed_fact_before_it(migrated_db):
+    """Globex from day 3, then Acme from day 1, then Initech from day 2.
+
+    Acme is stored closed, day 1 to day 3. Initech is stored closed, day 2 to
+    day 3. Left there, an as-of read on day 2 returns both Acme and Initech:
+    two values of a single-valued relation, in the past, where nothing was
+    looking. Review finding."""
+    conn = connect(migrated_db)
+    _declare(conn)
+    _employ(conn, "Globex", valid_from=WHEN[3])
+    acme = _employ(conn, "Acme", valid_from=WHEN[1], session="s2")
+    assert _windows(conn)["Acme"] == (WHEN[1], WHEN[3]), "precondition"
+
+    initech = _employ(conn, "Initech", valid_from=WHEN[2], session="s3")
+
+    assert _windows(conn) == {
+        "Globex": (WHEN[3], None),
+        "Acme": (WHEN[1], WHEN[2]),
+        "Initech": (WHEN[2], WHEN[3]),
+    }
+    assert _true_at(conn, WHEN[1] + 3600) == ["Acme"]
+    assert _true_at(conn, WHEN[2] + 3600) == ["Initech"]
+    assert _true_at(conn, WHEN[3] + 3600) == ["Globex"]
+    assert _live(conn) == ["Globex"]
+    # Already retired, so it is not reported as superseded a second time...
+    assert initech["superseded"] == []
+    # ...and the change to its window is on the record, with its text.
+    (row,) = _audit(conn, "invalidated")
+    assert row[0] == [acme["edges_created"][0], initech["edges_created"][0]]
+    assert row[1] == "Alice works at Acme"
+    assert "now ends when" in row[3]
+
+
+def test_a_fact_arriving_before_a_closed_one_ends_where_that_one_starts(migrated_db):
+    """The same three facts, told newest first. Acme must close at Initech's
+    start on day 2, not at the live value's on day 3."""
+    conn = connect(migrated_db)
+    _declare(conn)
+    _employ(conn, "Globex", valid_from=WHEN[3])
+    _employ(conn, "Initech", valid_from=WHEN[2], session="s2")
+
+    acme = _employ(conn, "Acme", valid_from=WHEN[1], session="s3")
+
+    assert _windows(conn) == {
+        "Globex": (WHEN[3], None),
+        "Initech": (WHEN[2], WHEN[3]),
+        "Acme": (WHEN[1], WHEN[2]),
+    }
+    assert acme["backdated"][0]["valid_until"] == WHEN[2]
+    assert acme["backdated"][0]["current"] == "Alice works at Globex"
+    assert _true_at(conn, WHEN[2] + 3600) == ["Initech"]
+    assert _audit(conn, "invalidated") == []
+
+
+@pytest.mark.parametrize(
+    "order", list(itertools.permutations(range(4))),
+    ids=lambda order: "".join(map(str, order)),
+)
+def test_history_never_overlaps_in_any_arrival_order(migrated_db, order):
+    """Four values a day apart, in all 24 arrival orders. Whatever the order,
+    the finished history is the same: each value true from its own day until
+    the next one's, and exactly one value true at every instant."""
+    conn = connect(migrated_db)
+    _declare(conn)
+
+    for step, i in enumerate(order):
+        _employ(conn, EMPLOYERS[i], valid_from=WHEN[i], session=f"s{step}")
+
+    assert _windows(conn) == {
+        EMPLOYERS[i]: (WHEN[i], WHEN[i + 1] if i < 3 else None) for i in range(4)
+    }
+    for i in range(4):
+        assert _true_at(conn, WHEN[i] + 3600) == [EMPLOYERS[i]]
+
+
+def test_shortening_a_retired_window_discards_the_stale_segment(migrated_db):
+    """A segment built while Acme's window ran to day 3 goes on saying so.
+    The delta reconciles by what was created or expired since the build, and
+    shortening an already retired fact's window is neither, so the segment
+    is discarded and the read is answered from the store."""
+    conn = connect(migrated_db)
+    _declare(conn)
+    _employ(conn, "Globex", valid_from=WHEN[3])
+    acme = _employ(conn, "Acme", valid_from=WHEN[1], session="s2")["edges_created"][0]
+    root = index_config.root()
+    build_scope(conn, root, GROUP)
+    moment = WHEN[2] + 3600
+
+    def served() -> set[str]:
+        seen: set[str] = set()
+        for i in range(20):
+            q = np.asarray(HashEmbedder().embed(f"probe {i}"), dtype=np.float32)
+            hits = scoped_search(
+                conn, root, GROUP, q, 50, now=int(time.time()) + 1, as_of=moment
+            )
+            if hits is None:
+                return set()
+            seen |= {str(h.edge_id) for h in hits}
+        return seen
+
+    assert acme in served(), "precondition: the segment serves Acme on day 2"
+
+    _employ(conn, "Initech", valid_from=WHEN[2], session="s3")
+
+    assert acme not in served(), (
+        "a segment built before the window was shortened still serves the "
+        "fact inside the part of its window that no longer exists"
+    )
 
 
 # Two writers.

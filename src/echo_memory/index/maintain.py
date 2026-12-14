@@ -280,6 +280,46 @@ def _scope_size(conn, group_id: str) -> int:
     return int(row[0]) if row else 0
 
 
+def discard_quietly(group_id: str) -> bool:
+    """Remove a scope's segment and CSR because they are known to be wrong.
+
+    For the one change the delta cannot patch. A segment records each fact's
+    valid window as it stood at the build, and `reader` reconciles it against
+    later writes by transaction time: facts created since, facts expired
+    since. A write that SHORTENS the window of a fact that was already
+    retired moves neither - the fact was created before the build and
+    stopped being asserted before the build - so no delta finds it, and an
+    `as_of` read inside the part of the window that no longer exists would
+    go on returning the fact from the segment until something unrelated
+    rebuilt it. `write_episode` does that when a value arrives in the middle
+    of a single-valued relation's recorded history.
+
+    Discarded rather than patched, which is the choice `erasure` makes for
+    the same reason: the case is rare, and with no segment a read takes the
+    SQL path, which is always right. The caller's `rebuild_if_due_quietly`
+    then builds a fresh one when the scope is small enough to.
+
+    This is NOT a reaction to a failed build. A rebuild that fails leaves
+    its segment alone, and must: that was #244. Here nothing has failed; the
+    caller knows the segment no longer describes the store.
+
+    Never raises. True if something was removed.
+    """
+    try:
+        target = scope_dir(config.root(), group_id)
+        if not target.exists():
+            return False
+        shutil.rmtree(target)
+        _logger.info("index_discarded", extra={"group_id": group_id})
+        return True
+    except OSError:
+        # Left in place, it answers wrongly for one window of one fact's
+        # history, and the log line is the record that it needs rebuilding
+        # by hand: `echo-memory index build`.
+        _logger.exception("index_discard_failed", extra={"group_id": group_id})
+        return False
+
+
 def rebuild_if_due_quietly(conn, group_id: str) -> bool:
     """`rebuild_if_due`, with every failure swallowed.
 

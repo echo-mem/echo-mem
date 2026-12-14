@@ -410,6 +410,79 @@ def _find_live_values(
     return [(r[0], (r[1], r[2], r[3], r[4], int(r[5]))) for r in rows]
 
 
+def _next_value_after(
+    conn, group_id: str, source_id: str, target_id: str, relation_type: str,
+    instant: int,
+) -> int | None:
+    """When the subject's next OTHER value began, after `instant`.
+
+    Live or retired. A fact arriving older than the current value is stored
+    closed, and "closed where the current value took over" is only right
+    when nothing else sits in between. Told Globex from day 3, then Initech
+    from day 2, then Acme from day 1: Acme was the value until Initech on day
+    2, not until Globex on day 3, and closing it at the live value's
+    `t_valid` would have Acme and Initech both true through day 2.
+
+    A fact whose window is empty was never true at any instant and bounds
+    nothing, so it is skipped.
+    """
+    row = conn.execute(
+        """SELECT t_valid
+             FROM public.graph_edge
+            WHERE group_id = %s
+              AND start_id = %s::bigint
+              AND relation_type = %s
+              AND end_id <> %s::bigint
+              AND t_valid > %s
+              AND (t_invalid IS NULL OR t_invalid > t_valid)
+            ORDER BY t_valid, edge_id
+            LIMIT 1""",
+        (group_id, str(source_id), relation_type, str(target_id), instant),
+    ).fetchone()
+    return None if row is None else int(row[0])
+
+
+def _close_overlapped(
+    conn, group_id: str, source_id: str, target_id: str, relation_type: str,
+    instant: int,
+) -> list[tuple[str, str]]:
+    """End, at `instant`, any RETIRED value whose window runs across it.
+
+    The other half of `_next_value_after`. Told Globex from day 3, then Acme
+    from day 1 (stored closed, day 1 to day 3), then Initech from day 2:
+    Initech is closed at day 3 correctly, and Acme's window still says it was
+    the value until day 3. An `as_of` read on day 2 returns both. The fact
+    that arrived in the middle ends its predecessor, exactly as a live write
+    ends a live predecessor; the predecessor just happens to be closed
+    already.
+
+    Only `t_invalid` moves. `t_expired` is when this store stopped asserting
+    the fact as current, and that did not happen now - for a fact stored
+    closed it never happened at all - so moving it would put the fact into
+    `known_at` reads it was never part of.
+
+    Live values are not touched here; `write_episode` retires those and
+    reports them. Returns `(edge_id, fact)` for each window shortened.
+    """
+    rows = conn.execute(
+        """UPDATE public.graph_edge
+              SET t_invalid = %s
+            WHERE group_id = %s
+              AND start_id = %s::bigint
+              AND relation_type = %s
+              AND end_id <> %s::bigint
+              AND t_invalid IS NOT NULL
+              AND t_valid < %s
+              AND t_invalid > %s
+        RETURNING edge_id::text, fact""",
+        (
+            instant, group_id, str(source_id), relation_type, str(target_id),
+            instant, instant,
+        ),
+    ).fetchall()
+    return sorted(((r[0], r[1]) for r in rows), key=lambda r: int(r[0]))
+
+
 def _find_closed_restatement(
     conn, group_id: str, source_id: str, target_id: str, fact: dict,
     t_valid: int, t_invalid: int,
@@ -798,6 +871,9 @@ def write_episode(
     # what an `as_of` read inside its window returns; it is not current, and
     # a caller that believes it is will be surprised by the next read.
     backdated: list[dict] = []
+    # Whether this episode shortened the window of a fact that was already
+    # retired. See the note where the index is maintained, below.
+    history_rewritten = False
     onboarding_sample: dict | None = None
 
     try:
@@ -1004,11 +1080,17 @@ def write_episode(
 
                 closes_at = overtaken_by = None
                 if newer:
-                    # The earliest of them, which is when this fact stopped
-                    # being the value. `newer` is already in (t_valid, id)
-                    # order.
+                    # `overtaken_by` is the value that is current and stays
+                    # so. `closes_at` is when THIS fact stopped being the
+                    # value, which is when the next other value began - and
+                    # that may be a retired one sitting between this fact
+                    # and the current value. `newer` is non-empty, so there
+                    # is always at least the live one to find.
                     overtaken_by = newer[0]
-                    closes_at = overtaken_by[4]
+                    closes_at = _next_value_after(
+                        conn, group_id, source_id, target_id, relation,
+                        became_true,
+                    )
                     again = _find_closed_restatement(
                         conn, group_id, source_id, target_id, fact,
                         became_true, closes_at,
@@ -1047,11 +1129,43 @@ def write_episode(
                     # as "live at no instant whatsoever" by accident rather
                     # than by statement.
                     #
-                    # The clamp only ever binds on `existing_edge`. A rival
-                    # is in `retiring` because its `t_valid` is at or before
-                    # `became_true`.
-                    stopped_being_true = max(became_true, old[4])
+                    # That clamp is for `existing_edge`, the same value
+                    # rewritten, and it is left exactly as it was.
+                    #
+                    # A RIVAL is a different value, and a zero-length window
+                    # is the wrong record of one. It says the value was never
+                    # true, when what happened is that it was true and was
+                    # replaced within the second: two writes inside one
+                    # second, or two values of one relation in one episode.
+                    # `t_valid` is whole seconds, so those tie, and a rival
+                    # closed at `became_true` would have `t_invalid ==
+                    # t_valid` and be invisible to every as-of read ever
+                    # taken - it would not retire, it would vanish. So a
+                    # rival is closed strictly after it opened, which is
+                    # merge.py's rule for the same reason.
+                    #
+                    # The cost is stated rather than hidden: when the two do
+                    # tie, both are true for that one second, and an `as_of`
+                    # read at exactly that instant returns both. Refusing a
+                    # second value in one episode was the alternative and
+                    # does not cover two episodes in one second, which is
+                    # the common case; a second of overlap that is visible
+                    # is better than a fact that silently never existed.
+                    if old is existing_edge:
+                        stopped_being_true = max(became_true, old[4])
+                    else:
+                        stopped_being_true = max(became_true, old[4] + 1)
                     _invalidate_edge(conn, old[0], stopped_being_true, now)
+
+                # A retired value whose window runs across this fact's
+                # start ends there. Only for a single-valued relation, and a
+                # no-op unless the fact landed inside recorded history.
+                shortened: list[tuple[str, str]] = []
+                if relation in single_valued:
+                    shortened = _close_overlapped(
+                        conn, group_id, source_id, target_id, relation,
+                        became_true,
+                    )
 
                 new_edge_id = _create_edge(
                     conn, group_id, source_id, target_id, fact, session_id,
@@ -1110,6 +1224,26 @@ def write_episode(
                         before_fact=old_fact_text,
                         after_fact=fact["fact"],
                         summary=summary,
+                    )
+                for short_id, short_text in shortened:
+                    # `invalidated`, not `fact_superseded`: the fact was
+                    # already retired and is in no `superseded` list. What
+                    # changed is when it stopped being true, and this row is
+                    # the only record that the window was ever longer.
+                    history_rewritten = True
+                    _write_audit_entry(
+                        conn,
+                        group_id,
+                        session_id,
+                        mutation_type="invalidated",
+                        affected_edge_ids=[short_id, new_edge_id],
+                        before_fact=short_text,
+                        after_fact=fact["fact"],
+                        summary=(
+                            f"{short_text!r} now ends when {fact['fact']!r} "
+                            f"began: both were recorded as values of "
+                            f"single-valued {relation!r} over the same time"
+                        ),
                     )
                 if closes_at is not None:
                     _write_audit_entry(
@@ -1230,5 +1364,13 @@ def write_episode(
     # swallowed - a stale segment still answers correctly through the delta,
     # and losing a durable write to an index rebuild would be the far worse
     # trade. See index/maintain.py for why the trigger is drift and not age.
+    #
+    # One exception to "a stale segment still answers correctly", and it is
+    # handled first. Shortening the window of an already retired fact is the
+    # one change the delta has no way to see, so the segment is discarded
+    # and reads take the SQL path until the line below, or an operator,
+    # builds another. See `index_maintain.discard_quietly`.
+    if history_rewritten:
+        index_maintain.discard_quietly(group_id)
     index_maintain.rebuild_if_due_quietly(conn, group_id)
     return result
