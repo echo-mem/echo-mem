@@ -1,6 +1,7 @@
 """python -m echo_memory.server: wires write_episode, query_memory,
-record_recall_save, get_audit_log, pending_documents and mark_ingested into one
-MCP server (see the design doc's MCP tool contract).
+trace_cause, record_recall_save, get_audit_log, declare_relation,
+pending_documents and mark_ingested into one MCP server (see the design doc's
+MCP tool contract).
 Runs over stdio by default (mcp.server.mcpserver's MCPServer.run default),
 not a network listener at all, let alone one bound beyond localhost; see
 the design doc's Constraints ("v1 is single-user, local-only")."""
@@ -15,6 +16,7 @@ from mcp.server.mcpserver import MCPServer
 
 from echo_memory import __version__
 from echo_memory.audit.get_audit_log import get_audit_log as _get_audit_log
+from echo_memory.graph import cardinality as _cardinality
 from echo_memory.infra.config import Config, ConfigError, load_config
 from echo_memory.infra.logging import configure_logging, get_logger
 from echo_memory.infra.pool import make_pool
@@ -301,33 +303,35 @@ def trace_cause(
 def query_memory(
     scope: str, query: str | None = None, top_k: int = 10,
     digest: bool = False, as_of: int | None = None, known_at: int | None = None,
-    about: list[str] | None = None,
+    about: list[str] | None = None, include_superseded: bool = False,
 ) -> dict:
     """Recall prior facts relevant to query, from this agent's own memory
     (scope="solo") or the pool shared across this user's agents
-    (scope="shared"). Call this at session start, and any other time recalling
-    prior context would save the user from re-explaining something.
+    (scope="shared"). Call it at session start and whenever prior context
+    would spare the user re-explaining.
 
     digest=True ignores query and returns the scope's most recent active
-    facts, an opt-in "catch me up", never automatic.
+    facts: an opt-in "catch me up".
 
-    as_of (optional): unix seconds. What was TRUE then, superseded facts
-    included. known_at (optional): unix seconds. What this scope ASSERTED
-    then - a fact backdated today was true then but was not yet known.
+    as_of, known_at: unix seconds. as_of is what was TRUE then, superseded
+    facts included; known_at what this scope ASSERTED then - a fact
+    backdated today was true then but not yet known.
 
-    about (optional): one or two entity names, matched exactly and
-    case-insensitively. Returns only facts that ARE about them, not facts
+    about: one or two entity names, matched exactly, ignoring case.
+    Returns only facts ABOUT them, not facts
     resembling your query: about=["Kohli"] is that entity's facts,
     about=["Kohli", "Bumrah"] the facts between them, either direction. Use it
-    when you know whose fact you want; resemblance cannot tell one entity
-    from a similar one. An empty answer is real absence, never the
-    nearest thing, and note says whether the name is unknown or has nothing
-    recorded.
+    when you know whose fact you want; resemblance confuses similar
+    entities. An empty answer is real absence, never the nearest thing, and
+    note says whether the name is unknown or has nothing recorded.
 
-    about with NO query is everything you hold about that entity, newest
-    first, honouring top_k and as_of. Ask it that way rather than inventing a
-    broad query. The response says ordered_by="recency" and its facts carry no
-    score: nothing was ranked.
+    about with NO query is everything held about that entity, newest first,
+    honouring top_k and as_of; ask that way, not with a broad query. It
+    says ordered_by="recency" and has no score: nothing ranked.
+
+    include_superseded=True: a fact of a single-valued relation (see
+    declare_relation) also carries superseded, the values it replaced with
+    retired_at. Not with as_of/known_at.
 
     A ranked answer gives each fact rank (1 first), score and matched. Drop by
     rank to fit a budget: it fuses every channel, and re-sorting by score
@@ -349,6 +353,7 @@ def query_memory(
             result = _query_memory(
                 conn, group_id, query, top_k, _state.embedder,
                 digest=digest, as_of=as_of, known_at=known_at, about=about,
+                include_superseded=include_superseded,
             )
         # The other read surface. Counted the same way so the ratio in
         # `echo-memory health` covers both, not just the hook.
@@ -659,6 +664,70 @@ def get_audit_log(scope: str, since: str | None = None) -> dict:
             return _get_audit_log(conn, group_id, since)
     except psycopg.OperationalError as e:
         return _operational_error(e)
+
+
+@_tool
+def declare_relation(
+    scope: str, relation_type: str, cardinality: str = "single",
+) -> dict:
+    """Declare that a relation holds ONE value per subject in this scope, so
+    that a new value retires the old one.
+
+    Undeclared, every relation is multi-valued: writing "Alice employed_by
+    Acme" and later "Alice employed_by Globex" keeps both current and a read
+    returns both. Declare the relation single and the second write retires
+    the first.
+
+    Call it once per relation, for one a subject can hold only one of at a
+    time: employed_by, lives_in, status, assigned_to. Do NOT declare a
+    relation that legitimately holds several (knows, uses, depends_on): each
+    new value would retire the last. When unsure, do not declare.
+
+    The subject is a fact's source and the value its target. A relation
+    written in either direction (married_to) has no fixed subject end and is
+    not eligible.
+
+    cardinality: "single" (default) or "multi".
+
+    Afterwards write_episode reports each value it retired in `superseded`.
+    A value older than the current one (an earlier valid_from) does not
+    replace it: it is stored closed and reported in `backdated`.
+    query_memory(include_superseded=True) returns the retired values.
+
+    Refused, with nothing changed and `declared` false, when:
+    - the relation is already declared the other way. `existing` says by
+      whom and when. This tool cannot change a declaration.
+    - "single", and some subject already holds several live values.
+      `conflicts` lists each subject and its values.
+
+    Repeating a declaration is safe: `unchanged` is true."""
+    try:
+        group_id = _state.config.group_id(scope)
+    except ConfigError as e:
+        return {"error": str(e)}
+    try:
+        with _state.pool.connection() as conn:
+            # `declared_by` is this server's own agent id and not a
+            # parameter, for the reason `record_recall_save` gives: an agent
+            # asserting which tool it is can assert anything. A declaration
+            # decides what later writes retire, and the first question about
+            # a retired fact is who decided the relation held one value.
+            declared = _cardinality.declare(
+                conn, group_id, relation_type, cardinality,
+                declared_by=_state.config.agent_id,
+            )
+    except _cardinality.ConflictingDeclaration as e:
+        return {"error": str(e), "declared": False, "existing": e.existing}
+    except _cardinality.LiveConflicts as e:
+        return {
+            "error": str(e), "declared": False,
+            "conflicts": e.conflicts, "n_subjects": e.n_subjects,
+        }
+    except _cardinality.CardinalityError as e:
+        return {"error": str(e), "declared": False}
+    except psycopg.OperationalError as e:
+        return _operational_error(e)
+    return {"declared": True, **declared}
 
 
 @_tool

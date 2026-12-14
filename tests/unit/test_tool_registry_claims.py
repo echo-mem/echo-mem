@@ -54,7 +54,7 @@ def client_methods() -> set[str]:
     """The in-process Python API's public methods.
 
     A different set from the MCP tools on purpose: `EchoMemory` is four
-    methods and the server is seven. docs/INTEGRATIONS.md names the four in a
+    methods and the server is eight. docs/INTEGRATIONS.md names the four in a
     parenthetical introduced by "the same engine the MCP server runs", which
     is close enough to a count of MCP tools that it is worth pinning to the
     thing it actually describes.
@@ -209,7 +209,7 @@ def test_the_readme_table_lists_exactly_the_registered_tools():
     count check.
     """
     text = (ROOT / "README.md").read_text()
-    section = text[text.index("### The seven MCP tools") :]
+    section = text[text.index("### The eight MCP tools") :]
     section = section[: section.index("\n## ")]
 
     listed = set(re.findall(r"^\| `(\w+)` \|", section, re.MULTILINE))

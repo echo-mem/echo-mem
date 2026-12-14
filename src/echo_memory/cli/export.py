@@ -5,6 +5,8 @@ resolved aliases and active outgoing edges, plus a top-level index."""
 import re
 from pathlib import Path
 
+from echo_memory.graph import cardinality
+
 
 def _slugify(name: str) -> str:
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
@@ -57,10 +59,26 @@ def _render_node_markdown(node: dict, edges: list[dict]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _render_index_markdown(group_id: str, nodes: list[dict], filenames: dict[str, str]) -> str:
+def _render_index_markdown(
+    group_id: str, nodes: list[dict], filenames: dict[str, str],
+    declarations: list[dict] | None = None,
+) -> str:
     lines = [f"# Echo Memory export: {group_id}", "", "## Nodes", ""]
     for node in sorted(nodes, key=lambda n: n["name"].lower()):
         lines.append(f"- [{node['name']}]({filenames[node['id']]})")
+    # Which relations this scope declared single-valued. Without it an export
+    # shows one employer per person and no reason why: the retired values are
+    # not exported (only active facts are), so the declaration is the only
+    # thing on the page saying the absence is a rule rather than a gap.
+    # Omitted entirely when nothing is declared, which is every scope that
+    # predates the table.
+    if declarations:
+        lines += ["", "## Declared relations", ""]
+        for d in declarations:
+            lines.append(
+                f"- `{d['relation_type']}`: {d['cardinality']}-valued, declared by "
+                f"{d['declared_by']} at {d['declared_at']}"
+            )
     return "\n".join(lines) + "\n"
 
 
@@ -92,6 +110,10 @@ def export_group(conn, group_id: str, out_dir: Path) -> dict:
         content = _render_node_markdown(node, edges_by_source.get(node["id"], []))
         (out_dir / filenames[node["id"]]).write_text(content)
 
-    (out_dir / "index.md").write_text(_render_index_markdown(group_id, nodes, filenames))
+    (out_dir / "index.md").write_text(
+        _render_index_markdown(
+            group_id, nodes, filenames, cardinality.declarations(conn, group_id)
+        )
+    )
 
     return {"n_nodes": len(nodes), "n_facts": len(edges), "out_dir": str(out_dir)}

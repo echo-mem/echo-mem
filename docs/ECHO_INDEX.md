@@ -110,8 +110,17 @@ one is wrong:
 
 | half | keyed on | why |
 |---|---|---|
-| additions | `t_valid > watermark` | facts written since the build |
-| suppressions | `t_invalid > watermark` | facts the segment still believes are live |
+| additions | `t_created > watermark` | facts written since the build |
+| suppressions | `t_expired > watermark` | facts the segment still believes are live |
+
+Transaction time, not valid time. A watermark is when the segment was built,
+so "changed since the build" is a question about when the store changed. These
+two rows read `t_valid` and `t_invalid` until a fact could be backdated with
+`valid_from`; a fact written today as of March has a `t_valid` in March, behind
+every watermark, and a delta keyed on it neither added the new fact nor
+suppressed the one it replaced. Valid time still decides whether a fact belongs
+in a given answer: an addition must be live at the moment asked about and a
+suppression dead at it.
 
 Supersession does not add a row. It sets `t_invalid` on a row that is already
 in the segment, recorded as live because it was live when the segment was
@@ -123,14 +132,19 @@ keeps passing.
 For a system whose distinguishing feature is bitemporal supersession, a stale
 index that silently switches it off is the worst defect available.
 
-Both halves only matter after the watermark, which gives a rule worth stating
-as a proof rather than an optimisation:
+This section used to state a rule as a proof: *a read with `as_of <= watermark`
+is exact from the segment alone*, because a fact retracted at `T` only differs
+from the segment for queries at or after `T`, and `T` is later than the
+watermark by construction. Backdating removed the construction. A fact retired
+today as of March differs from the segment for every moment since March. **A
+historical read of a changed scope now takes the delta like any other**; only
+an unchanged scope, which `graph_epoch` identifies exactly, is answered by the
+segment alone.
 
-> A read with `as_of <= watermark` is exact from the segment alone.
-
-A fact retracted at `T` only differs from the segment for queries at or after
-`T`, and `T` is later than the watermark by construction. **Historical reads
-need no delta at all.**
+One change the delta cannot see: shortening the valid window of a fact that
+was already retired, which is neither a creation nor an expiry. `write_episode`
+does that when a value arrives in the middle of a single-valued relation's
+history, and discards the scope's segment when it does.
 
 The watermark is recorded deliberately *behind* the read snapshot, by
 `WATERMARK_LAG` (60s). A write that began before the snapshot and commits after
