@@ -99,3 +99,27 @@ def test_assume_new_is_reachable_from_the_schema_and_explained():
     tool = {t.name: t for t in server.server._tool_manager.list_tools()}["write_episode"]
     assert "assume_new" in tool.parameters["properties"]
     assert "assume_new" in _tools()["write_episode"][:MAX_DESCRIPTION]
+
+
+def test_query_memory_still_says_the_server_never_calls_a_model():
+    """A guarantee, and one that was cut to make room.
+
+    `query_memory` tells a caller that pending files need reading and
+    writing by the caller, and why: extraction needs a model and this
+    server never calls one. That sentence is the product's central claim
+    stated where an agent reads it. It was deleted to fit
+    `include_superseded` under the limit above, which a length check cannot
+    notice - the description got shorter - and a reviewer did.
+
+    Pinned as words rather than as a count, so the next parameter that needs
+    room has to find it somewhere else.
+    """
+    visible = " ".join(_tools()["query_memory"][:MAX_DESCRIPTION].split())
+    assert "Extraction needs a model and this server never calls one." in visible
+
+
+def test_include_superseded_is_reachable_from_the_schema_and_explained():
+    """Same rule as assume_new: in the schema AND inside the window."""
+    tool = {t.name: t for t in server.server._tool_manager.list_tools()}["query_memory"]
+    assert "include_superseded" in tool.parameters["properties"]
+    assert "include_superseded" in _tools()["query_memory"][:MAX_DESCRIPTION]

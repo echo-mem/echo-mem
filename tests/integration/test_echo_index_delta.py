@@ -154,10 +154,16 @@ def test_the_union_agrees_with_the_sql_path_after_both_kinds_of_change(
 
 
 def test_an_as_of_read_before_the_watermark_needs_no_delta(migrated_db, tmp_path):
-    """Not an optimisation, a proof. A fact superseded at T only differs from
-    the segment for queries at or after T, and T is later than the watermark
-    by construction - so a read into the past is exact from the segment
-    alone, no matter how much has happened since."""
+    """A fact superseded at T only differs from the segment for queries at or
+    after T. When nothing is backdated T is later than the watermark, so a
+    read into the past comes out exactly as the segment alone gives it, no
+    matter how much has happened since.
+
+    That used to be stated as a proof and used as a shortcut that skipped
+    the delta. It is neither now: a backdated write puts T before the
+    watermark (see the backdated tests at the end of this file), so the
+    delta always runs on a changed scope. This still pins the result for the
+    ordinary case - the delta must add nothing and remove nothing here."""
     with connect(migrated_db) as conn:
         embedder = HashEmbedder()
         for i in range(10):
@@ -214,3 +220,153 @@ def test_delta_size_reports_both_halves(migrated_db, tmp_path):
         # holds and must stop returning.
         assert sups == 3
         assert adds == 5
+
+
+# Backdated writes: the delta is about when the STORE changed.
+#
+# Everything above writes facts whose valid time is the moment of the write,
+# which is the only kind there was when this file was written. `valid_from`
+# lets a caller say a fact became true earlier, and then `t_valid` and
+# `t_invalid` are in the past, behind any watermark, while the write itself
+# is after it. A delta keyed on valid time saw neither half of such a write:
+# measured before the fix, the retired fact was served and its replacement
+# was not, on a plain supersession and on a single-valued one alike.
+
+LONG_AGO = int(time.time()) - 30 * 86400
+
+
+def _employ(conn, employer, valid_from, session, *, text=None):
+    result = write_episode(
+        conn, GROUP, session,
+        [{"name": "Alice", "type": "person"}, {"name": employer, "type": "company"}],
+        [{"source": "Alice", "target": employer, "relation_type": "employed_by",
+          "confidence": "extracted", "fact": text or f"Alice works at {employer}",
+          "valid_from": valid_from}],
+        None, HashEmbedder(), assume_new=True, agent_id="claude-code",
+    )
+    assert result["stored"], result
+    return int(result["edges_created"][0])
+
+
+def _served(conn, root, *, as_of=None) -> set[int]:
+    embedder = HashEmbedder()
+    now = int(time.time()) + 1
+    seen: set[int] = set()
+    for i in range(25):
+        q = np.asarray(embedder.embed(f"Alice works at probe {i}"), dtype=np.float32)
+        hits = scoped_search(conn, root, GROUP, q, 50, now=now, as_of=as_of)
+        assert hits is not None
+        seen |= {h.edge_id for h in hits}
+    return seen
+
+
+def test_a_backdated_supersession_is_seen_by_the_delta(migrated_db, tmp_path):
+    """An ordinary relation, the same value rewritten as of an earlier day.
+    Nothing here is single-valued: this was wrong for every backdated
+    supersession since `valid_from` shipped."""
+    with connect(migrated_db) as conn:
+        old = _employ(conn, "Acme", LONG_AGO, "s1")
+        build_scope(conn, tmp_path, GROUP)
+
+        new = _employ(
+            conn, "Acme", LONG_AGO + 86400, "s2", text="Alice runs Acme",
+        )
+
+        seen = _served(conn, tmp_path)
+        assert old not in seen, (
+            "a fact retired by a backdated write is still served: its "
+            "t_invalid is before the watermark, so a delta keyed on valid "
+            "time never suppresses it"
+        )
+        assert new in seen, (
+            "a backdated fact is never served: its t_valid is before the "
+            "watermark, so a delta keyed on valid time never adds it"
+        )
+
+
+def test_a_backdated_single_valued_write_is_seen_by_the_delta(migrated_db, tmp_path):
+    """The case from review: a different value, on a relation declared
+    single-valued, as of a day before the segment was built."""
+    from echo_memory.graph import cardinality
+
+    with connect(migrated_db) as conn:
+        cardinality.declare(conn, GROUP, "employed_by", "single", "test")
+        acme = _employ(conn, "Acme", LONG_AGO, "s1")
+        build_scope(conn, tmp_path, GROUP)
+
+        globex = _employ(conn, "Globex", LONG_AGO + 86400, "s2")
+
+        seen = _served(conn, tmp_path)
+        assert acme not in seen, "the retired value is still served"
+        assert globex in seen, "the value that replaced it is never served"
+
+
+def test_a_ranked_read_returns_the_new_value_after_a_backdated_write(
+    migrated_db, monkeypatch, tmp_path,
+):
+    """The same thing through `query_memory`, which is what a caller runs.
+
+    The vector channel alone and with no similarity floor, so the answer is
+    exactly what the segment and its delta produce: the lexical channel
+    reads the store directly and would return the right value whatever the
+    index did, and a hash embedder puts every fact below the floor."""
+    from echo_memory.graph import cardinality
+    from echo_memory.index import config as index_config
+    from echo_memory.retrieval.query_memory import query_memory
+
+    monkeypatch.setenv("ECHO_MEMORY_INDEX", "1")
+    monkeypatch.setenv("ECHO_MEMORY_INDEX_ROOT", str(tmp_path))
+    assert index_config.enabled()
+
+    with connect(migrated_db) as conn:
+        cardinality.declare(conn, GROUP, "employed_by", "single", "test")
+        _employ(conn, "Acme", LONG_AGO, "s1")
+        build_scope(conn, tmp_path, GROUP)
+
+        _employ(conn, "Globex", LONG_AGO + 86400, "s2")
+        with ScopeIndex.open(tmp_path, GROUP) as idx:
+            assert idx.n == 1, "the segment was rebuilt, so this proves nothing"
+
+        answer = query_memory(
+            conn, GROUP, "where does Alice work", 10, HashEmbedder(),
+            vector_only=True, floor=-1.0,
+        )
+        facts = [f["fact"] for f in answer["facts"]]
+        assert facts == ["Alice works at Globex"], facts
+
+
+def test_a_historical_read_sees_a_backdated_write(migrated_db, tmp_path):
+    """The shortcut that had to go. `as_of <= watermark` used to mean "the
+    segment alone is exact", and a moment between the backdated instant and
+    the build is before the watermark and wrong from the segment alone."""
+    from echo_memory.graph import cardinality
+
+    with connect(migrated_db) as conn:
+        cardinality.declare(conn, GROUP, "employed_by", "single", "test")
+        acme = _employ(conn, "Acme", LONG_AGO, "s1")
+        build_scope(conn, tmp_path, GROUP)
+        globex = _employ(conn, "Globex", LONG_AGO + 86400, "s2")
+
+        with ScopeIndex.open(tmp_path, GROUP) as idx:
+            assert LONG_AGO + 2 * 86400 < idx.watermark, "precondition"
+
+        after = _served(conn, tmp_path, as_of=LONG_AGO + 2 * 86400)
+        before = _served(conn, tmp_path, as_of=LONG_AGO + 3600)
+
+        assert acme not in after and globex in after
+        assert acme in before and globex not in before, (
+            "before the new value began, the old one is still the answer"
+        )
+
+
+def test_delta_size_counts_a_backdated_write(migrated_db, tmp_path):
+    """Drift decides when a scope is rebuilt. A backdated write that counted
+    for nothing would never trigger one."""
+    with connect(migrated_db) as conn:
+        _employ(conn, "Acme", LONG_AGO, "s1")
+        build_scope(conn, tmp_path, GROUP)
+        assert delta_size(conn, tmp_path, GROUP, now=int(time.time()) + 1) == (0, 0)
+
+        _employ(conn, "Acme", LONG_AGO + 86400, "s2", text="Alice runs Acme")
+
+        assert delta_size(conn, tmp_path, GROUP, now=int(time.time()) + 1) == (1, 1)

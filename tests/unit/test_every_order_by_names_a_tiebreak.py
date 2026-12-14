@@ -94,6 +94,8 @@ DELIBERATE = {
         "the full trial list, printed whole; no LIMIT and no selection",
     ("intelligence/lessons.py", "node_id"):
         "the unique key itself",
+    ("graph/cardinality.py", "relation_type"):
+        "the primary key within the one scope the statement is filtered to",
     ("retrieval/index_recall.py", "md5(embedding::text) LIMIT %s"):
         "a deterministic pseudo-random sample. The key is NOT unique - two "
         "identical facts embed to the same vector and so hash alike - but a "

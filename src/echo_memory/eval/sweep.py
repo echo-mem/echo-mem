@@ -175,6 +175,12 @@ SCOPE_TABLES = (
     "lexical_term",
     "node_embedding",
     "read_event",
+    # A scope's declarations of which relations hold one value at a time
+    # (migration 0050). Left behind, a scratch scope's `single` declaration
+    # would be waiting for the next benchmark that reuses the scope name, and
+    # that run's writes would retire each other with nothing in its own
+    # setup saying why.
+    "relation_cardinality",
     "retention_policy",
     "verification_attestation",
 )
