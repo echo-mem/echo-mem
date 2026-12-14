@@ -299,6 +299,14 @@ def discard_quietly(group_id: str) -> bool:
     SQL path, which is always right. The caller's `rebuild_if_due_quietly`
     then builds a fresh one when the scope is small enough to.
 
+    "Small enough" is AUTO_BUILD_MAX, and above it nothing rebuilds: the
+    scope stays on the SQL path, correct and slower, until somebody runs
+    `echo-memory index build`. So this is logged as a WARNING and not as
+    information. It is the only thing that says a scope which had an index a
+    moment ago no longer does, and `echo-memory index status` is where an
+    operator then finds it: a scope with no segment is listed `not built`
+    and counted as needing a rebuild.
+
     This is NOT a reaction to a failed build. A rebuild that fails leaves
     its segment alone, and must: that was #244. Here nothing has failed; the
     caller knows the segment no longer describes the store.
@@ -310,7 +318,15 @@ def discard_quietly(group_id: str) -> bool:
         if not target.exists():
             return False
         shutil.rmtree(target)
-        _logger.info("index_discarded", extra={"group_id": group_id})
+        _logger.warning(
+            "index_discarded",
+            extra={
+                "group_id": group_id,
+                "reason": "a retired fact's valid window was shortened",
+                "auto_rebuild_up_to_rows": AUTO_BUILD_MAX,
+                "otherwise": "echo-memory index build",
+            },
+        )
         return True
     except OSError:
         # Left in place, it answers wrongly for one window of one fact's
