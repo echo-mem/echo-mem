@@ -13,6 +13,7 @@ from echo_memory.graph import epoch as graph_epoch
 from echo_memory.index import maintain as index_maintain
 from echo_memory.infra.logging import get_logger, log_write_episode
 from echo_memory.infra.project import UNKNOWN as PROJECT_UNKNOWN
+from echo_memory.ingestion import relation_hint
 from echo_memory.ingestion.embeddings import Prefetched
 from echo_memory.ingestion.neighbourhood import MAX_FACTS_CONSULTED, related_entities
 from echo_memory.ingestion.resolution import (
@@ -852,6 +853,9 @@ def write_episode(
     episode_id = str(uuid.uuid4())
     now = int(time.time())
     edges_created: list[str] = []
+    # (edge_id, source node, source name, relation) per created fact, for
+    # `relation_hint` after the commit.
+    created_on: list[tuple[str, str, str, str]] = []
     # Supersession is the commonest contradiction and it already happens here:
     # a fact with the same (source, relation_type, target) invalidates its
     # predecessor and writes an audit entry. The response never said so, so the
@@ -1172,6 +1176,9 @@ def write_episode(
                     episode_id, became_true, now, embedder, project, agent_id,
                 )
                 edges_created.append(new_edge_id)
+                created_on.append(
+                    (str(new_edge_id), str(source_id), fact["source"], relation)
+                )
 
                 if closes_at is not None:
                     # Closed in both times, by the function every other
@@ -1356,6 +1363,22 @@ def write_episode(
             related = []
         if related:
             result["related_entities"] = related
+
+    # The same terms as related_entities above: after the commit, advice
+    # only, and a failure costs the advice and never the write. Absent
+    # unless there is something to say, so a writer that keeps to its
+    # subjects' existing names gets the response it always got.
+    if created_on:
+        try:
+            hints = relation_hint.relation_hints(conn, group_id, created_on)
+        except Exception:
+            _logger.debug("relation_hints_failed", exc_info=True)
+            hints = []
+        if hints:
+            result["relation_hints"] = {
+                "note": relation_hint.GUIDANCE,
+                "subjects": hints,
+            }
 
     # Keep this scope's Echo Index segment current, if there is one and the
     # index is switched on. After the commit, never inside it: a segment is a
