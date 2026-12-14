@@ -1,6 +1,9 @@
 # What to build next, and the evidence behind it
 
-Third revision, 2026-12-13. The second revision was put through five
+Fourth revision, 2026-12-14. A second-round audit of the third revision found
+seven further errors, all corrected here; the largest is a limit on
+supersession that the cited paper states and the third revision left out
+(section 3.2). The second revision was put through five
 independent reviews (citations against primary sources, measurements against
 raw logs, design against the code, strategy against the goal, and coverage
 against two days of discussion). They found 3 wrong citations, 9 overstated
@@ -28,7 +31,9 @@ board's own protocol.
 **The honest statement of the goal.** "Best on every benchmark" is not
 attainable in one quarter and this plan does not pretend otherwise
 (PROJECTION, from the strategy review). Leaders on the mainstream QA boards
-report 90+ under a fixed protocol. What is attainable in order of
+report scores of about 90 and above, by the strategy review's survey of
+published leaderboards; that figure is unsourced here and is checked when the
+judged baseline (#273) records the board's own rows. What is attainable in order of
 probability: lead the boards that score behaviour when facts change, be
 credibly placed on the mainstream boards with the extraction cost reported,
 and hold the lowest stated cost. The plan is sequenced so each step produces a
@@ -52,28 +57,44 @@ Consequences, all MEASURED:
   nothing to fuse: `k=2` against `k=60` changes 26 of 1,982 result lists.
 - **Raising the per-channel cap does not change the head** because it is one
   BM25 list being extended: recall@30 and recall@50 are identical from
-  `LIST_DEPTH` 50 to 400. recall@100 rises 0.7659 to 0.8068, and stops there
-  only because `MAX_TOP_K = 100`; 485 questions still miss gold at 100.
-- **The floor and `k` interact, and were never crossed until the review did
-  it.** Shipping: recall@1 0.3388, recall@10 0.6416, recall@30 0.7253,
-  hit@10 0.6988. Floor 0 with `k=1`: 0.2576 / 0.6730 / 0.7834 / 0.7331. That
-  is +3.1 at rank 10 and +5.8 at rank 30 for -8.1 at rank 1, from two
-  constants. Single runs, no intervals yet.
+  `LIST_DEPTH` 50 to 400. recall@100 rises 0.7659 to 0.8068; 488 questions
+  still have recall@100 below 1, 284 of them at zero. Whether it would rise
+  past 100 is not measured: `MAX_TOP_K = 100` caps the request.
+- **The floor and `k` interact.** MEASURED on LoCoMo only (1,982 questions,
+  `top_k` 30, single runs, no intervals):
+
+  | floor | k | recall@1 | recall@10 | recall@30 | hit@10 |
+  |---|---|---|---|---|---|
+  | adaptive | 60 | **0.3388** | 0.6416 | 0.7253 | 0.6988 |
+  | 0.0 | 60 | 0.2446 | 0.5808 | 0.7802 | 0.6387 |
+  | 0.0 | 20 | 0.2494 | 0.6308 | 0.7820 | 0.6867 |
+  | 0.0 | 10 | 0.2526 | 0.6628 | 0.7821 | 0.7230 |
+  | 0.0 | 5 | 0.2552 | 0.6711 | 0.7833 | 0.7311 |
+  | 0.0 | 1 | 0.2576 | **0.6730** | **0.7834** | **0.7331** |
+  | 0.5 | 5 | 0.2453 | 0.6502 | 0.7465 | 0.7064 |
+  | 0.5 | 1 | 0.2458 | 0.6535 | 0.7460 | 0.7104 |
+
+  Dense-only at floor 0: 0.1680 / 0.4580 / 0.6183 / 0.5121. **Every floor-0
+  cell loses 8 to 9 points at rank 1, and no value of `k` buys it back.** The
+  adaptive floor exists as a noise filter, and on this corpus it is the only
+  configuration that keeps rank 1. These floors (0.645-0.755) are not the
+  0.408-0.431 the function's docstring records for another store, so none of
+  this sets a shipping default: see section 3.4.
 - **The ingest leaves a star**: 5,882 of 5,902 nodes at degree 1 under one
   relation type, and `query_memory` never consults the graph segment anyway
   (`graph_reader` is imported only by `retrieval/causality.py`).
 
 So LoCoMo, as ingested one fact per turn, licenses no conclusion about fusion,
-the graph, an embedder, or a reranker on agent-written facts. Three embedders
-landing within 0.006 AUC is explained by the same fact.
+the graph, an embedder, or a reranker on agent-written facts.
 
 **Full recall is worse than the number we publish.** MEASURED: all gold turns
 inside the top 10 is 0.593 overall and 0.142 on multihop, against recall@10
 of 0.642 and 0.361. Multihop questions carry 3.13 gold turns on average.
 
 **There is no judged end-to-end number at all.** Every figure we hold is
-retrieval. The OmniMemEval adapter exists (`benchmarks/omnimemeval/`, PRs
-#247 and #248) and has never been run.
+retrieval. The OmniMemEval adapter exists only in two unmerged pull requests:
+#247 is the adapter, #248 the ingest that builds a real graph. Neither has
+run.
 
 **A changed value does not supersede.** MEASURED: after "Alice works at Acme"
 then "Alice now works at Globex", both edges are live and `superseded` is
@@ -117,8 +138,20 @@ present with no stale or wrong-person value), templated benchmark:
 Validity in that paper comes only from the keyed commit rule, so the finding
 is that **retiring the old value at write produces the result, and a keyed
 retriever on top adds about 0.004**. Our changed-value behaviour is the third
-row. Reweighted to a mix where 70% of facts are never revised, keyed against
-keyless is 0.877 against 0.603.
+row. Two details of that table: the second row also supplies participant
+names to query and fact text (0.774 without them), and the paper's own keyless
+store, which is not a row above, reweights to 0.603 against 0.877 keyed on a
+mix where 70% of facts are never revised.
+
+**The limit that decides whether this works for us**, same paper (abstract
+and section 7.4): on LongMemEval with keys assigned to open-domain text by
+7B-class models, **merge recall never exceeds 0.062 and stale exposure stays
+at 0.594-0.719** (n = 32). Keys that are not reused do not supersede anything.
+Our relation names are free text written by a calling model, so a cardinality
+declared on `employed_by` does nothing when the next write says `works_at`.
+Before building on supersession, measure how often agent-written relation
+names for the same slot are actually reused (#298). If reuse is low, the work
+is a relation vocabulary or alias table before it is a supersession rule.
 
 **The caveat that shapes the design**, same paper, Table 10: keys assigned by a
 rule (precision 1.000) give clean retrieval 0.781 with 0.047 of current values
@@ -163,7 +196,8 @@ customer's facts.
 
 CITED, RENDER (arXiv 2608.23568; 500 LongMemEval questions, 9 models): a
 packet carrying only a pointer to the answer scores 0.0-0.6%; writing the
-resolved value into the body lifts it to 15-25%; deployed-style templates
+resolved value into the body lifts six of the nine models to 15-25% (the other
+three stay at 0.0%); deployed-style templates
 spread 24.6-48.8 points per model; at a matched ~800-word budget a resolved
 packet beats recency-truncated raw dialogue by 42.4-72.6 points. Three models
 score 0% on formal ledger packets and 45.4-53.4% on the same facts as
@@ -179,15 +213,19 @@ judged baseline before and after.
 
 ### 3.4 Ranking
 
-- **Decide floor and `k` together, with intervals.** The measured trade in
-  section 2 is free to take or refuse.
+- **Decide floor and `k` on agent-written facts, not on LoCoMo.** The section 2
+  table is LoCoMo-only, where the floors differ from the store the function
+  was calibrated on. On LoCoMo the decision rule in #263 already rejects every
+  floor-0 cell, because each loses 8-9 points at rank 1. Repeat the crossing on
+  the extracted ingest before changing a default.
 - **A reranker is an experiment with a weak prior, not a forecast.** The
   reorder headroom is real (MEASURED: recall@10 0.6416 against 0.8068 at 100,
   a lower bound; multihop 0.3607 against 0.6047, the largest of any
   category). But CITED evidence is mixed: the one identifiable oracle-capture
-  study (arXiv 2509.14749) reports 33-46% for a GPT-4.1-class listwise
-  reranker, and SPRIG (arXiv 2602.23372, Table 5) has a TinyBERT rerank of RRF
-  at R@10 0.846 against 0.851 for RRF alone on HotpotQA. The earlier "+5.0"
+  study (arXiv 2509.14749, cross-lingual retrieval) reports no capture ratio;
+  derived from its Tables 2-3, a GPT-4.1 listwise reranker captures 28-46%.
+  SPRIG (arXiv 2602.23372, Table 5) has a TinyBERT rerank of RRF at R@10 0.846
+  against 0.851 for RRF alone on HotpotQA, and 0.701 against 0.697 on 2Wiki. The earlier "+5.0"
   is withdrawn.
 - If built, it reranks the content candidates before advisory lists are
   fused (the existing cosine rerank at `query_memory.py:1736` sits after
@@ -221,15 +259,17 @@ PROJECTION: single-digit gains, measured only on an ingest that has a graph
 ## 4. The scoreboard
 
 Bars are CITED; probabilities are a reviewer's PROJECTION and are here so they
-can be checked against outcomes.
+can be checked against outcomes. The second-round audit removed the
+probabilities for the temporal boards: they assumed keys get reused, which the
+cited paper shows they mostly are not on open-domain text.
 
 | board | protocol | bar to beat | P(lead) |
 |---|---|---|---|
-| HaluMem update task, Medium | official, top 10, GPT-4o judge; extractor named | MemOS 62.11 (Zep 47.28, Mem0 25.50) | 40% |
-| StaleBench | as published, anchor-free column stated | Graphiti 0.180 at defaults; 0.640 with its validity flags; older Mem0 0.653 | 50% |
-| STALE | GPT-4o-mini reader, paper's judge | LightMem 17.8 (60%); CUP-Mem 68.0 (12%) | see left |
+| HaluMem update task, Medium | official, top 10, GPT-4o judge; extractor named | MemOS 62.11 (Zep 47.28, Mem0 25.50) | unknown until #298 measures key reuse |
+| StaleBench | as published, anchor-free cur@1, n=150 | ERASE 0.733 among systems; the paper's own rungs reach 0.920 (symmetric key) and 0.887 (overwrite oracle); Graphiti 0.180 / 0.640, older Mem0 0.653 | unknown until #298 |
+| STALE | GPT-4o-mini reader, paper's judge | LightMem 17.8; CUP-Mem 68.0 | unknown: it scores implicit conflict and premise resistance, which same-key supersession does not address |
 | OmniMemEval LoCoMo and LongMemEval | fixed answerer and grader | above Mem0, Zep and Supermemory (55%); table lead (10%) | see left |
-| DolphinBench | full 600 tasks, extraction and embedding compute reported | lowest total cost at >= 70% | 35% |
+| DolphinBench (written by Mem0, which tops two of its three groups; deferred, #277) | full 600 tasks, extraction and embedding compute reported | lowest total cost at >= 70% | 35% |
 | LongMemEval, BEAM judged | via OmniMemEval | report, no lead claimed | - |
 
 Run and report the comparison we would rather avoid: naive RAG and plain BM25
@@ -246,9 +286,12 @@ tops it and is unreleased. Ask; do not plan on it. MemConflict has no licence.
 
 ## 5. Claims
 
-**Cost.** MEASURED inputs: $38/month, 18.9 writes/s, so $0.78 per million
-facts written at full duty, plus about $0.16-0.20 per million retained per
-month at 384 dimensions. Embedding CPU-seconds per fact is UNMEASURED and is
+**Cost.** PROJECTION: $38/month is the hosted machine's bill and 18.9 turns/s
+was measured by the LoCoMo harness on a development machine, so $0.78 per
+million facts written mixes two machines and is not published until the rate
+is measured on the billed host (#270). About $0.16-0.20 per million retained
+per month at 384 dimensions is arithmetic on vector size and a storage price,
+not a measurement. Embedding CPU-seconds per fact is UNMEASURED and is
 the marginal cost. Publish write and retention separately, with the caveats
 (duty cycle, one worker, one corpus, and that extraction is paid by the
 caller).
@@ -275,7 +318,7 @@ treat a stored vector as equivalent to its text.
 | Graph rebuild on every write | O(edges) per write; unsafe with two writers | design review |
 | Writing `stale` rows along causal edges | no fact-to-fact edge; un-rejects facts | design review |
 | Server-side extraction | breaks the write-cost property; throughput figures not re-sourced | PROJECTION |
-| Searchable encryption | OPE recovers 99% of first names (eprint 2016/895) | CITED |
+| Searchable encryption | order-preserving encryption, one family of it, recovers 99% of first names (eprint 2016/895); the decision rests on the self-hosted claim (section 5), not on this attack alone | CITED |
 | A document file format | documents are a source to extract from, not a second corpus | decision |
 | Truncating or swapping the embedder | deferred until embedding CPU-seconds is measured | deferred |
 
@@ -283,16 +326,23 @@ treat a stored vector as equivalent to its text.
 
 ## 7. Order
 
-0. Production version check. Judged baseline, two rows. Floor and `k` with
-   intervals. BM25-only and dense-only rows. Full recall in the harness.
+0. Production version check. Merge #247 and #248, then the judged baseline,
+   two rows. BM25-only and dense-only rows. Full recall in the harness.
+   Measure relation-name reuse on agent-written facts (#298).
 1. Supersession: cardinality table, valid-time rule, retraction, read-time
-   `upstream_retired`. HaluMem before and after; then STALE and StaleBench.
+   `upstream_retired`, scoped by what #298 finds. HaluMem before and after;
+   then StaleBench; STALE only after a pilot shows same-key supersession moves
+   it.
 2. Context packet, measured on the judged baseline.
-3. Turn on attestation and evidence; erasure reconciler.
-4. Sub-queries; reranker experiment; graph overlay and hit rate; PPR on a
-   graph-bearing ingest.
-5. Cost page, int8 vectors, key ids and published heads, segment keys, TLS.
-6. Plain-Postgres stages C and H; migration squash.
+3. Floor and `k` on the extracted ingest. Sub-queries; reranker experiment;
+   graph overlay and hit rate; PPR on a graph-bearing ingest.
+
+The following are product and hygiene work that earns no benchmark points.
+They are tracked so they are not lost, and are not justified by sections 2-4:
+attestation and evidence (dormant machinery, section 2), the erasure
+reconciler, key ids and published heads (the hosted claim, section 5), TLS,
+segment keys, the cost page, and plain-Postgres stages C and H with the
+migration squash.
 
 ## 8. Rule
 

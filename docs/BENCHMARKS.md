@@ -357,6 +357,58 @@ Multi hop at MRR 0.360 and open domain at 0.260 remain the weak shapes, and
 always shown. The right conversation comes back far more often than the right
 line in it.
 
+### Full recall, 2026-12-12
+
+`recall@k` gives partial credit per cited turn: two of a question's three is
+0.667. A question that cites several turns needs all of them, so
+`full_recall@k`, printed as `FR@k`, is the share of questions with **every**
+cited turn inside the top k. Multi hop is where the two part company, because
+the harness loader counts 3.13 cited turns per multi hop question on average
+against 1.07 for single hop.
+
+LoCoMo in full again on 2026-12-12: 5,882 turns into an empty scratch database
+in 323 seconds, 1,982 questions, the same dataset sha256 as the table above.
+
+<!-- locomo-full-recall: tests/unit/test_benchmark_claims.py reads the table below
+     and checks it against itself and against the baseline's question counts. -->
+
+| Category | n | cited turns | recall@10 | FR@10 | recall@30 | FR@30 |
+|---|---:|---:|---:|---:|---:|---:|
+| **overall** | **1,982** | **1.42** | **0.642** | **0.593** | **0.725** | **0.674** |
+| temporal | 321 | 1.17 | 0.692 | 0.664 | 0.775 | 0.748 |
+| single hop | 841 | 1.07 | 0.709 | 0.692 | 0.784 | 0.772 |
+| adversarial | 446 | 1.03 | 0.722 | 0.715 | 0.794 | 0.789 |
+| multi hop | 282 | 3.13 | 0.361 | 0.142 | 0.503 | 0.252 |
+| open domain | 92 | 2.17 | 0.319 | 0.228 | 0.362 | 0.261 |
+
+**Multi hop recall@10 of 0.361 was 0.142 of questions with all of their
+evidence.** At 30 facts it is 0.252, so three multi hop questions in four are
+missing a cited turn at the largest k this harness reports.
+
+The same questions split by how many turns they cite, whatever their category:
+
+<!-- locomo-cited-turn-split: read by the same test, which holds every cell to
+     the count behind it and the two rows to the overall row above. -->
+
+| Questions citing | n | recall@10 | FR@10 | FR@30 |
+|---|---:|---:|---:|---:|
+| one turn | 1,559 | 0.712 | 0.712 | 0.783 |
+| more than one turn | 423 | 0.382 | 0.154 | 0.274 |
+
+For a question citing one turn, full recall, recall and hit are the same
+number, which is why the single hop, temporal and adversarial rows barely move.
+
+**This is a different run from the table above**, which is why overall
+recall@10 reads 0.642 here and 0.643 there. The anchored baseline is from
+2026-10-27 and stays the row the README quotes; nothing here re-records it.
+
+The FR columns were computed from that run's saved per-question rows rather
+than printed by it, because the run predates the metric: a row's
+`full_recall@k` is 1.0 exactly when its `recall@k` is 1.0, and each was checked
+against the question's cited turn count from the loader. A run from this
+version on prints FR@10 in its table. FR@30, like every other k, is not
+printed: it is `full_recall@30` in `--json` and on each row of `--results`.
+
 ### The attribution problem, which decides whether any of this is honest
 
 Scoring matches what came back against the gold turns by reading a turn key out
