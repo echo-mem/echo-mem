@@ -139,3 +139,291 @@ def test_the_longmemeval_row_agrees_with_its_own_table():
         assert value == run[name], (
             f"the README says LongMemEval {name} {value}, the table says {run[name]}"
         )
+
+
+# --- the full recall table --------------------------------------------------
+
+#: Marks the table that records full recall. Its own anchor rather than a
+#: seventh column on the baseline's, because it is a different run and the
+#: README does not quote it: widening the anchored table would have meant
+#: re-recording six published figures to add one.
+FULL_RECALL_ANCHOR = "<!-- locomo-full-recall"
+
+FULL_RECALL_COLUMNS = ("cited turns", "recall@10", "FR@10", "recall@30", "FR@30")
+
+
+def _table(after: str) -> tuple[list[str], dict[str, list[str]]]:
+    """The first markdown table in `after`: its header cells, and each row's
+    cells keyed by its category with the bold stripped."""
+    lines: list[str] = []
+    for line in after.splitlines():
+        if line.startswith("|"):
+            lines.append(line)
+        elif lines:
+            break
+    assert len(lines) > 2, "no table follows the anchor"
+
+    def cells(line: str) -> list[str]:
+        return [c.strip().strip("*") for c in line.strip().strip("|").split("|")]
+
+    return cells(lines[0]), {row[0]: row[1:] for row in map(cells, lines[2:])}
+
+
+def full_recall() -> dict[str, dict[str, float]]:
+    """Every row of the full recall table, by category, as numbers."""
+    text = BENCHMARKS.read_text()
+    assert FULL_RECALL_ANCHOR in text, (
+        f"{FULL_RECALL_ANCHOR} is gone from docs/BENCHMARKS.md, so the full "
+        f"recall figures are no longer checked by anything."
+    )
+    head, rows = _table(text.split(FULL_RECALL_ANCHOR, 1)[1])
+    # By name, for the reason COLUMNS gives: a column inserted or reordered
+    # would otherwise move every number and still parse.
+    assert tuple(head[2:]) == FULL_RECALL_COLUMNS, (
+        f"the full recall table's columns are {head[2:]}, this test reads "
+        f"{FULL_RECALL_COLUMNS}"
+    )
+    return {
+        category: {
+            "n": float(cells[0].replace(",", "")),
+            **dict(zip(FULL_RECALL_COLUMNS, map(float, cells[1:]), strict=True)),
+        }
+        for category, cells in rows.items()
+    }
+
+
+def test_full_recall_is_never_above_the_recall_it_qualifies():
+    """What the metric means, held against the figures written down for it. A
+    question with every cited turn in the top k has recall 1.0 there, so the
+    share of such questions cannot exceed mean recall, and a turn found at 10
+    is still found at 30. Two columns transposed while editing, which is the
+    likeliest way this table goes wrong, fails here."""
+    rows = full_recall()
+    assert len(rows) == 6, f"expected overall and five categories, read {sorted(rows)}"
+
+    for category, row in rows.items():
+        assert row["FR@10"] <= row["recall@10"], category
+        assert row["FR@30"] <= row["recall@30"], category
+        assert row["FR@10"] <= row["FR@30"], category
+        assert row["recall@10"] <= row["recall@30"], category
+        assert row["cited turns"] >= 1.0, (
+            f"{category}: the loader drops a question citing no turn, so the "
+            f"mean cannot be under one"
+        )
+
+
+def test_the_full_recall_overall_row_is_the_mean_of_its_categories():
+    """The table agreeing with itself. Every question is in exactly one
+    category, so the overall row is the n-weighted mean of the others and a
+    mistyped cell in either breaks the equality. Each cell is rounded to its
+    printed precision, so the two sides can differ by one unit of it and no
+    more."""
+    rows = full_recall()
+    overall = rows.pop("overall")
+    total = sum(row["n"] for row in rows.values())
+
+    assert total == overall["n"], (
+        f"the categories hold {total:,.0f} questions and the overall row says "
+        f"{overall['n']:,.0f}"
+    )
+    for name in FULL_RECALL_COLUMNS:
+        weighted = sum(row["n"] * row[name] for row in rows.values()) / total
+        unit = 0.01 if name == "cited turns" else 0.001
+        assert abs(weighted - overall[name]) <= unit, (
+            f"overall {name} is written as {overall[name]} and its category "
+            f"rows average to {weighted:.4f}"
+        )
+
+
+def test_the_full_recall_table_scores_the_questions_the_baseline_does():
+    """The denominators again. This table sits under the anchored baseline and
+    is read beside it, so it has to be over the same questions split the same
+    way: a row recomputed on a subset would read identically and mean
+    something else."""
+    text = BENCHMARKS.read_text()
+    _, baseline = _table(text.split(ANCHOR, 1)[1].split("-->", 1)[1])
+    _, ours = _table(text.split(FULL_RECALL_ANCHOR, 1)[1])
+
+    assert {c: cells[0] for c, cells in ours.items()} == {
+        c: cells[0] for c, cells in baseline.items()
+    }
+
+
+#: What the 2026-12-12 run counted, as whole numbers, so every cell of the
+#: table is held to the count it was rounded from rather than to its
+#: neighbours. Per category: questions, cited turns summed over them, and the
+#: questions with every cited turn inside the top 10 and the top 30.
+#:
+#: To recompute: for each row of the run's `--results` file a question is
+#: fully recalled at k when its `recall@k` is 1.0 (from this version on, when
+#: its `full_recall@k` is 1.0), and `turns` is the sum of `len(gold_turns)`
+#: over the same questions as `load_locomo` reads them from locomo10.json.
+#:
+#: This is a second copy of the numbers, which the top of this file argues
+#: against, and it is here because the first version of this guard proved the
+#: argument has a limit: agreement between an overall row and its categories
+#: leaves each category cell slack of 0.001 divided by its share of the
+#: questions, which for open domain is 0.02. A copy that is integers is at
+#: least one that cannot be mistyped into another plausible rounding.
+FULL_RECALL_COUNTS = {
+    "overall": {"n": 1982, "turns": 2814, "full@10": 1175, "full@30": 1336},
+    "temporal": {"n": 321, "turns": 375, "full@10": 213, "full@30": 240},
+    "single hop": {"n": 841, "turns": 896, "full@10": 582, "full@30": 649},
+    "adversarial": {"n": 446, "turns": 460, "full@10": 319, "full@30": 352},
+    "multi hop": {"n": 282, "turns": 883, "full@10": 40, "full@30": 71},
+    "open domain": {"n": 92, "turns": 200, "full@10": 21, "full@30": 24},
+}
+
+#: Mean recall is a mean of fractions with different denominators, so there is
+#: no small integer to hold it to. Pinned as printed, from the same rows:
+#: `statistics.mean(row["recall@k"])` per category, to three places.
+FULL_RECALL_RUN_RECALL = {
+    "overall": (0.642, 0.725),
+    "temporal": (0.692, 0.775),
+    "single hop": (0.709, 0.784),
+    "adversarial": (0.722, 0.794),
+    "multi hop": (0.361, 0.503),
+    "open domain": (0.319, 0.362),
+}
+
+
+def test_every_cell_of_the_full_recall_table_is_the_count_it_was_rounded_from():
+    """The check the weighted mean could not make. Multi hop FR@10 written as
+    0.147, 0.137 or 0.150 instead of 0.142 passed every test above it, and so
+    did open domain 0.228 as 0.223 or 0.240 and its cited turns 2.17 as 2.07:
+    a small category barely moves an overall mean, and the rows this table
+    exists for are the small ones."""
+    rows = full_recall()
+    assert set(rows) == set(FULL_RECALL_COUNTS)
+
+    for category, counted in FULL_RECALL_COUNTS.items():
+        row, n = rows[category], counted["n"]
+        assert row["n"] == n, category
+        assert row["cited turns"] == round(counted["turns"] / n, 2), (
+            f"{category}: {counted['turns']} cited turns over {n} questions is "
+            f"{counted['turns'] / n:.2f}, the table says {row['cited turns']}"
+        )
+        for k in (10, 30):
+            assert row[f"FR@{k}"] == round(counted[f"full@{k}"] / n, 3), (
+                f"{category}: {counted[f'full@{k}']} of {n} questions had "
+                f"every cited turn in the top {k}, which is "
+                f"{counted[f'full@{k}'] / n:.3f}; the table says {row[f'FR@{k}']}"
+            )
+        assert (row["recall@10"], row["recall@30"]) == FULL_RECALL_RUN_RECALL[category], (
+            f"{category}: recall@10 and recall@30 are not the run's"
+        )
+
+
+def test_the_pinned_counts_agree_with_each_other():
+    """The copy held to itself, so a count mistyped here is caught here: the
+    five categories partition the questions, so each column of counts sums to
+    the overall row exactly, with no rounding to hide in."""
+    categories = [c for name, c in FULL_RECALL_COUNTS.items() if name != "overall"]
+
+    for key, total in FULL_RECALL_COUNTS["overall"].items():
+        assert sum(c[key] for c in categories) == total, key
+    for name, counted in FULL_RECALL_COUNTS.items():
+        assert counted["full@10"] <= counted["full@30"] <= counted["n"] <= counted["turns"], name
+
+
+# --- the same run split by cited turns, and the sentences around both ------
+
+SPLIT_ANCHOR = "<!-- locomo-cited-turn-split"
+
+SPLIT_COLUMNS = ("recall@10", "FR@10", "FR@30")
+
+#: The same rows as FULL_RECALL_COUNTS, grouped by `len(gold_turns)` instead
+#: of by category. recall@10 as printed, for the reason given above.
+SPLIT_COUNTS = {
+    "one turn": {"n": 1559, "full@10": 1110, "full@30": 1220, "recall@10": 0.712},
+    "more than one turn": {"n": 423, "full@10": 65, "full@30": 116, "recall@10": 0.382},
+}
+
+#: `turns_written` and `seconds` (323.4) from the run's --json. Neither is in a
+#: table, so there is nothing in the document to hold the sentence to.
+FULL_RECALL_RUN = {"turns": 5882, "seconds": 323}
+
+SECTION = "### Full recall, 2026-12-12"
+
+
+def test_the_cited_turn_split_is_the_count_behind_each_cell():
+    """These figures were first written as a sentence, where nothing could
+    read them. As a table they are held the way the one above is, and to it:
+    a question cites one turn or more than one, so the two rows sum to the
+    overall row's counts exactly."""
+    text = BENCHMARKS.read_text()
+    assert SPLIT_ANCHOR in text, f"{SPLIT_ANCHOR} is gone from docs/BENCHMARKS.md"
+    head, rows = _table(text.split(SPLIT_ANCHOR, 1)[1])
+    assert tuple(head[2:]) == SPLIT_COLUMNS
+    assert set(rows) == set(SPLIT_COUNTS)
+
+    for name, counted in SPLIT_COUNTS.items():
+        n, *cells = rows[name]
+        row = dict(zip(SPLIT_COLUMNS, map(float, cells), strict=True))
+        assert int(n.replace(",", "")) == counted["n"], name
+        assert row["recall@10"] == counted["recall@10"], name
+        for k in (10, 30):
+            assert row[f"FR@{k}"] == round(counted[f"full@{k}"] / counted["n"], 3), (
+                f"{name}: {counted[f'full@{k}']} of {counted['n']} is "
+                f"{counted[f'full@{k}'] / counted['n']:.3f}, the table says "
+                f"{row[f'FR@{k}']}"
+            )
+
+    for key in ("n", "full@10", "full@30"):
+        assert sum(c[key] for c in SPLIT_COUNTS.values()) == FULL_RECALL_COUNTS["overall"][key], key
+    # One cited turn is found or it is not, so the share of it found and the
+    # share of questions with all of it found are one number.
+    one = SPLIT_COUNTS["one turn"]
+    assert one["recall@10"] == round(one["full@10"] / one["n"], 3)
+
+
+def _full_recall_prose() -> str:
+    """The section's sentences on one line each side of nothing: tables and
+    comments removed, whitespace collapsed, so a figure can be matched across
+    a line break."""
+    text = BENCHMARKS.read_text()
+    assert SECTION in text, f"the {SECTION!r} heading is gone from docs/BENCHMARKS.md"
+    section = text.split(SECTION, 1)[1].split("\n### ", 1)[0]
+    section = re.sub(r"<!--.*?-->", " ", section, flags=re.DOTALL)
+    return " ".join(
+        " ".join(line for line in section.splitlines() if not line.startswith("|")).split()
+    )
+
+
+def test_the_sentences_around_the_full_recall_table_quote_its_cells():
+    """The headline is the sentence people will repeat, and it sat under the
+    table it summarises with nothing reading it. Each figure in the prose is
+    matched in its own sentence and held to the cell it restates, and then the
+    prose is searched for any decimal not accounted for that way, so a figure
+    added later cannot arrive unguarded."""
+    prose, rows = _full_recall_prose(), full_recall()
+    quoted: list[str] = []
+
+    def held(pattern: str, *expected: float) -> None:
+        found = re.search(pattern, prose)
+        assert found, f"the full recall section no longer says: {pattern}"
+        got = tuple(float(g.replace(",", "")) for g in found.groups())
+        assert got == expected, (
+            f"the sentence matching {pattern!r} says {got} and the table says {expected}"
+        )
+        quoted.extend(found.groups())
+
+    held(r"Multi hop recall@10 of ([\d.]+\d) was ([\d.]+\d) of questions",
+         rows["multi hop"]["recall@10"], rows["multi hop"]["FR@10"])
+    held(r"At 30 facts it is ([\d.]+\d),", rows["multi hop"]["FR@30"])
+    held(r"counts ([\d.]+\d) cited turns per multi hop question on average "
+         r"against ([\d.]+\d) for single hop",
+         rows["multi hop"]["cited turns"], rows["single hop"]["cited turns"])
+    held(r"overall recall@10 reads ([\d.]+\d) here and ([\d.]+\d) there",
+         rows["overall"]["recall@10"], measured()["recall@10"])
+    held(r"([\d,]+) turns into an empty scratch database in (\d+) seconds, "
+         r"([\d,]+) questions",
+         FULL_RECALL_RUN["turns"], FULL_RECALL_RUN["seconds"], rows["overall"]["n"])
+    # The worked example in the definition: two cited turns of three.
+    held(r"two of a question's three is ([\d.]+\d)\.", round(2 / 3, 3))
+
+    decimals = re.findall(r"\d\.\d{2,}", prose)
+    assert sorted(decimals) == sorted(q for q in quoted if re.fullmatch(r"\d\.\d{2,}", q)), (
+        f"the full recall prose states {sorted(decimals)}; a decimal in it is "
+        f"not matched to a cell by this test"
+    )
