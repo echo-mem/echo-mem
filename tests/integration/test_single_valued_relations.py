@@ -36,6 +36,7 @@ from hash_embedder import HashEmbedder
 
 from echo_memory.graph import cardinality
 from echo_memory.infra.db import connect
+from echo_memory.ingestion import write_episode as we
 from echo_memory.ingestion.write_episode import write_episode
 from echo_memory.retrieval.query_memory import query_memory
 
@@ -621,33 +622,90 @@ def test_a_fact_between_two_live_values_retires_only_the_older(migrated_db):
 # Two writers.
 
 
-def test_two_writers_of_different_values_leave_exactly_one_live(migrated_db):
+def test_two_writers_of_different_values_leave_exactly_one_live(
+    migrated_db, monkeypatch
+):
     """`graph_edge_active_uniq` includes `end_id`, so it cannot refuse this:
     two different employers are two different keys and both inserts are
     legal. Only the scope's write lock stands between two concurrent writers
-    and two live values, each having looked and seen none."""
+    and two live values, each having looked and seen the same incumbent.
+
+    ## Why this forces the interleaving rather than hoping for it
+
+    The first version started two threads off a barrier and counted live
+    rows. A reviewer replaced the advisory lock with a no-op and it passed
+    five times out of five: two threads released together do not interleave
+    inside a read-modify-write that takes a few milliseconds, so the test
+    was measuring the scheduler.
+
+    So the first writer is STOPPED between reading the live values and
+    writing its own, and held there while the second writer is given every
+    chance to run its whole episode. With the lock, the second writer cannot
+    get past the transaction's first statement, the wait times out, and the
+    first writer finishes alone. Without it, the second writer reads the same
+    incumbent, retires it, commits, and the first writer then adds a second
+    live value beside it.
+
+    ## Why the write counter is stubbed
+
+    `_increment_write_episode_count` upserts `group_state`, and as an early
+    statement of the transaction its row lock serialises writers by accident;
+    the comment at the advisory lock says so and says nothing records that
+    the counter is load-bearing. Left in, this test would pass with the
+    advisory lock deleted, pinned by a side effect of a counter. Stubbed, the
+    advisory lock is the only thing under test.
+
+    Verified by removing it: with `pg_advisory_xact_lock` replaced by
+    `SELECT %s::text` this fails, on the first assertion below.
+    """
     setup = connect(migrated_db)
     _declare(setup)
-    # The subject exists first, so the race is over the value and not over
-    # who creates the node.
+    # The subject and its incumbent exist first, so the race is over the
+    # value and not over who creates the node.
     _employ(setup, "Acme", person=SUBJECT)
 
-    barrier = threading.Barrier(2)
-    errors: list[Exception] = []
-    results: list[dict] = []
+    monkeypatch.setattr(we, "_increment_write_episode_count", lambda conn, group_id: 1)
 
-    def writer(employer: str, session: str) -> None:
+    read_done = threading.Event()
+    second_finished = threading.Event()
+    overtaken: list[bool] = []
+    real_find = we._find_live_values
+
+    def find_then_wait(conn, group_id, source_id, relation_type):
+        values = real_find(conn, group_id, source_id, relation_type)
+        if threading.current_thread().name == "first-writer":
+            read_done.set()
+            # Long enough for a whole unlocked episode, several times over.
+            overtaken.append(second_finished.wait(timeout=3.0))
+        return values
+
+    monkeypatch.setattr(we, "_find_live_values", find_then_wait)
+
+    errors: list[Exception] = []
+    results: dict[str, dict] = {}
+
+    def first() -> None:
         try:
             conn = connect(migrated_db)
-            barrier.wait(timeout=10)
-            results.append(_employ(conn, employer, session=session))
+            results["first"] = _employ(conn, "Globex", session="w1")
             conn.close()
         except Exception as e:  # noqa: BLE001 - surfaced by the assertion below
             errors.append(e)
 
+    def second() -> None:
+        try:
+            assert read_done.wait(timeout=10), "the first writer never read"
+            conn = connect(migrated_db)
+            results["second"] = _employ(conn, "Initech", session="w2")
+            conn.close()
+        except Exception as e:  # noqa: BLE001 - surfaced by the assertion below
+            errors.append(e)
+        finally:
+            second_finished.set()
+
     threads = [
-        threading.Thread(target=writer, args=("Globex", "w1")),
-        threading.Thread(target=writer, args=("Initech", "w2")),
+        threading.Thread(target=first, name="first-writer"),
+        threading.Thread(target=second, name="second-writer"),
     ]
     for t in threads:
         t.start()
@@ -655,14 +713,22 @@ def test_two_writers_of_different_values_leave_exactly_one_live(migrated_db):
         t.join(timeout=30)
 
     assert not errors, f"writer raised: {errors}"
-    assert all(r["stored"] for r in results), results
-    live = _live(setup)
-    assert len(live) == 1, f"two concurrent writers left {live} live"
-    assert live[0] in ("Globex", "Initech")
-    retired = [s["replaced"] for r in results for s in r["superseded"]]
-    assert len(retired) == 2 and "Alice works at Acme" in retired, (
-        "the second writer did not retire what the first one wrote"
+    assert overtaken == [False], (
+        "the second writer ran its whole episode while the first was between "
+        "reading the live values and writing its own: nothing serialised them"
     )
+    assert all(r["stored"] for r in results.values()), results
+    live = _live(setup)
+    assert live == ["Initech"], (
+        f"two concurrent writers left {live} live; the second to commit "
+        f"should have retired the first's value"
+    )
+    assert [s["replaced"] for s in results["first"]["superseded"]] == [
+        "Alice works at Acme"
+    ]
+    assert [s["replaced"] for s in results["second"]["superseded"]] == [
+        "Alice works at Globex"
+    ], "the second writer did not retire what the first one wrote"
 
 
 def test_the_live_value_lookup_does_not_scan_the_table(migrated_db):
