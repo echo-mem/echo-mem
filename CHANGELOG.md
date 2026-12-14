@@ -9,6 +9,65 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+**A changed value did not supersede: both employers stayed live.** Writing
+`Alice employed_by Acme` and then `Alice employed_by Globex` left both facts
+current, and every read returned both. A fact's identity is `(scope, source,
+target, relation_type)`, so a new target was a new fact rather than a new
+value of an old one (#256).
+
+The store cannot tell `employed_by` from `knows` by looking, because a
+relation name is free text from the calling model, so it is declared. A new
+MCP tool, `declare_relation(scope, relation_type, cardinality="single")`,
+records once per relation per scope that it holds one value per subject.
+**Nothing changes for a relation nobody declares**: undeclared means
+multi-valued, which is what every relation was, and migration 0050 adds an
+empty `relation_cardinality` table and backfills nothing.
+
+For a declared relation, `write_episode` now retires every live value the
+subject held, oldest first. Each is reported in `superseded` with
+`cardinality: "single"` and writes a `fact_superseded` audit entry carrying
+the retired text. Retired is not deleted: an `as_of` read still returns what
+was true then.
+
+Valid time decides, not arrival order. A fact whose `valid_from` is earlier
+than the current value's does not replace it. It is stored already closed at
+the moment the current value took over and reported in a new `backdated` key,
+present only when that happened. On the fixture the issue asks for - one
+subject, one single-valued relation, revised 0 to 4 times - the store's
+current answer is the newest value and only it at every depth, in order and in
+every arrival order the suite tries; with no declaration the same fixture is
+right at depth 0 and holds every value live at depths 1 to 4, as before.
+
+`query_memory` gains `include_superseded` (default false, and then the answer
+is unchanged). When true, each returned fact of a single-valued relation
+carries `superseded`: the values it replaced, each with `retired_at` and
+`retired_on`. It is refused together with `as_of` or `known_at`.
+
+`echo-memory merge` no longer leaves two values on a single-valued relation
+when both nodes held one: the newer by valid time survives and the other is
+retired with its own audit entry.
+
+A declaration refuses rather than guesses. Repeating one is a no-op; the
+opposite value is refused, naming who declared the existing one; and `single`
+is refused while any subject already holds several live values, listing them.
+No tool changes a declaration once made.
+
+Limits, stated: `single` keys on a fact's source, so a relation written in
+either direction (`married_to`) is not eligible. It is last writer wins within
+valid time. It trusts entity resolution, so a mention resolved onto the wrong
+node now retires that node's value where it used to add a stray fact. A
+narrowing ("Boston", then "Back Bay") is treated as a replacement. A
+declaration cannot yet be made over data that already conflicts, because no
+tool retires a single fact by id. And a write that retires a value with a
+`valid_from` older than a scope's Echo Index segment is not seen by that
+segment until its next rebuild: the retired value keeps being served by
+ranked reads and the replacement does not appear. That last one predates
+this change - it is true of any backdated supersession since `valid_from`
+shipped - and is not fixed here.
+
+The MCP server registers eight tools, up from seven. The seven that existed
+are unchanged in name and in every parameter they had.
+
 **The LoCoMo figures measure the lexical path, and the benchmark file now says so.**
 No number changed; what the numbers mean did. The ingest writes one fact
 per turn as `speaker --said--> utterance`, which leaves 5,882 of 5,902 nodes
