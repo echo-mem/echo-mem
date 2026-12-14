@@ -1,6 +1,6 @@
 # The MCP surface
 
-The engine registers seven MCP tools over stdio. The hosted endpoint serves a
+The engine registers eight MCP tools over stdio. The hosted endpoint serves a
 subset of them, named below rather than counted: this document lives in the
 engine, and the engine cannot read the cloud repository to check a figure about
 it. A number nothing can verify is the kind this project keeps having to
@@ -98,12 +98,41 @@ with no exception:
 Check `stored` on every call. This is the single most common way a caller
 believes it has written something it has not.
 
+**What a write retires.** A fact's identity is `(scope, source, target,
+relation_type)`. Writing the same four again with different text supersedes:
+the old fact is closed, not deleted, and comes back in `superseded` as
+`{fact_id, replaced, with}`. A different `target` is a different fact, so
+`Alice employed_by Acme` followed by `Alice employed_by Globex` leaves **both
+live** unless `employed_by` has been declared single-valued in that scope with
+[`declare_relation`](#declare_relation). Once it has:
+
+- The new value retires every live value the subject held for that relation.
+  Each one is in `superseded` with `cardinality: "single"`, and each writes a
+  `fact_superseded` audit entry carrying the retired text.
+- **Valid time decides, not arrival order.** A fact may carry `valid_from`
+  (unix seconds; absent means now). One whose `valid_from` is earlier than the
+  current value's does not replace it. It is stored already closed at the
+  moment the current value took over, returned by an `as_of` read inside that
+  window and by no current read, and reported in `backdated` as
+  `{fact_id, fact, valid_until, current_fact_id, current}`. `stored` is true:
+  the fact was written. It is not the current value, and `backdated` is how
+  the response says so. Two values with the same instant fall back to arrival
+  order.
+- Rewriting the same value (same target, new text) supersedes exactly as it
+  does on an undeclared relation.
+- An exact restatement is still `restated`, including a re-sent backdated
+  fact.
+
+The rule is last writer wins within valid time, and it trusts entity
+resolution: a mention resolved onto the wrong node retires that node's value,
+where on an undeclared relation it would only have added a stray fact.
+
 ### `query_memory`
 
 | | |
 |---|---|
 | required | `scope` |
-| optional | `query`, `top_k` (10), `digest` (false), `as_of`, `about` |
+| optional | `query`, `top_k` (10), `digest` (false), `as_of`, `known_at`, `about`, `include_superseded` (false) |
 
 Vector and lexical channels fused by reciprocal rank. `digest: true` ignores
 `query` and returns the most recently valid facts instead of ranking — an
@@ -113,6 +142,17 @@ opt-in "catch me up", never automatic.
 `t_valid <= as_of` and the fact not yet superseded. This is the capability most
 competitors do not have, and it is why a retracted claim stops being returned
 without anything being deleted.
+
+`include_superseded: true` adds history to the answer without changing the
+answer. Each returned fact of a relation declared single-valued gains
+`superseded`: the facts that used to hold that value for the same subject,
+newest retirement first, as `{fact_id, fact, value, valid_from, retired_at,
+retired_on}`. `retired_at` is the unix second the value stopped being true and
+`retired_on` the same instant as a UTC date. At most 20 per fact, with
+`superseded_omitted` counting the rest. The retired facts are not candidates:
+they take no slot in `top_k` and are never ranked. A fact of an undeclared
+relation gains nothing. It is refused together with `as_of` or `known_at`,
+which already answer the past.
 
 **`query_memory` has no entity scoping.** `about` filters by entity where
 supported; there is no parameter that restricts a read to one subject the way
@@ -158,6 +198,48 @@ returned, so it cannot be used to manufacture evidence that memory helped.
 | optional | `since` |
 
 Every mutation, hash-chained.
+
+### `declare_relation`
+
+| | |
+|---|---|
+| required | `scope`, `relation_type` |
+| optional | `cardinality` (`"single"`) |
+
+Declares how many values a relation holds per subject in one scope:
+`"single"` or `"multi"`. It is what makes a changed value retire the old one;
+see *What a write retires* under `write_episode`. An undeclared relation is
+multi-valued, which is what every relation was before this tool existed.
+
+The subject is a fact's `source` and the value its `target`: one live
+`employed_by` fact per person, not one per company. **A relation written in
+either direction is not eligible.** `married_to` has no fixed subject end, so
+`Alice married_to Bob` and `Carol married_to Alice` are two subjects and
+neither retires the other. Declare `single` only for a relation always
+written subject first.
+
+It returns `{declared, relation_type, cardinality, declared_by, declared_at,
+unchanged}`. `declared_by` is the server's own agent id, not something the
+caller passes. Three outcomes are not a new declaration:
+
+- **Repeated.** The same value again is a no-op: `unchanged: true`, and the
+  original declarer is kept.
+- **Conflicting.** The other value is refused with `declared: false` and
+  `existing` naming who declared it and when. No tool changes a declaration:
+  flipping one changes what every later write retires.
+- **Over conflicting data.** `single` is refused while any subject already
+  holds more than one live value, with `conflicts` listing up to 20 subjects
+  as `{subject, node_id, values: [{fact_id, value, fact, valid_from}]}` and
+  `n_subjects` giving the true count. Nothing is retired on the caller's
+  behalf, and there is not yet a tool that retires a single fact by id.
+
+Declaring is deliberate and hard to undo, and this tool is reachable from a
+prompt. It deletes nothing - a retired fact stays readable through `as_of`,
+`include_superseded` and the audit log - but a relation wrongly declared
+`single` will retire a live value on the next write to it.
+
+It is not among the tools listed under *What the hosted endpoint serves*
+below, and stays off that list until the hosted service registers it.
 
 ### `pending_documents` and `mark_ingested`
 
