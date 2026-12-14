@@ -19,9 +19,12 @@ The store cannot tell `employed_by` from `knows` by looking, because a
 relation name is free text from the calling model, so it is declared. A new
 MCP tool, `declare_relation(scope, relation_type, cardinality="single")`,
 records once per relation per scope that it holds one value per subject.
-**Nothing changes for a relation nobody declares**: undeclared means
-multi-valued, which is what every relation was, and migration 0050 adds an
-empty `relation_cardinality` table and backfills nothing.
+**A write to a relation nobody declares does what it did before**: undeclared
+means multi-valued, which is what every relation was, and migration 0050 adds
+an empty `relation_cardinality` table and backfills nothing. One thing does
+change in every scope, declared or not, and it is a fix rather than a new
+behaviour: Echo Index now serves backdated writes, which it was missing. That
+has its own paragraph below.
 
 For a declared relation, `write_episode` now retires every live value the
 subject held, oldest first. Each is reported in `superseded` with
@@ -71,9 +74,24 @@ never added, until an unrelated rebuild. True of every backdated supersession
 since `valid_from` shipped. The delta now compares `t_created` and
 `t_expired`, when the store itself changed. One consequence: the rule that an
 `as_of` at or before the watermark is answered by the segment alone is gone,
-because backdating made it false, so a historical read of a scope that has
-changed since its build now takes the delta's round trip. That cost is not
-measured. A scope that has not changed is still answered by its segment alone.
+because backdating made it false, so a historical read now takes the path a
+current read does: the epoch check, and the delta's round trip if the scope
+has changed since its build.
+
+What that costs, measured in review over 3,000 live facts and 300 warm reads,
+median / p95 in milliseconds, before and after:
+
+| read | before | after |
+|---|---|---|
+| current, index fresh | 0.61 / 0.71 | 0.60 / 0.64 |
+| `as_of`, scope unchanged since the build | 0.30 / 0.36 | 0.61 / 0.79 |
+| `as_of`, after a write | 0.30 / 0.32 | 1.07 / 1.45 |
+| `query_memory` end to end, `as_of` after a write | 4.57 / 7.61 | 5.25 / 9.55 |
+| `query_memory` end to end, current | 19.3 / 24.7 | 19.3 / 24.7 |
+
+Current reads are unchanged. A historical read pays for the check it used to
+skip, about 15% end to end once the scope has been written to. The "before"
+column for `as_of` is the cost of an answer that could be wrong.
 
 Limits, stated: `single` keys on a fact's source, so a relation written in
 either direction (`married_to`) is not eligible. It is last writer wins within
@@ -88,9 +106,13 @@ A merge reconciles the two nodes' live values and not their retired
 histories, which can still overlap. An episode that shortens an already
 retired fact's window discards that scope's Echo Index segment, since the
 delta cannot see such a change; reads take the SQL path until it is rebuilt.
-And `trace_cause` reads Echo Graph's CSR, which still treats an `as_of` at or
-before its watermark as exact. By the reasoning above that is no longer safe
-after a backdated write; it has not been measured and is not changed here.
+And `trace_cause` keeps the watermark test in one narrow case. It reads Echo
+Graph's CSR, and `index/graph_reader.py` decides freshness by the epoch for
+every CSR that records the epoch it was built from; only a legacy CSR with no
+`source_version` falls back to treating an `as_of` at or before its watermark
+as exact. For those, a backdated write can leave a historical traversal stale
+until the scope is rebuilt, which also brings the CSR up to date. Not changed
+here.
 
 Where this differs from the design in #256, each a decision and not an
 accident:
@@ -113,6 +135,16 @@ accident:
 7. Signed exchange bundles do not carry declarations, and the in-process
    `EchoMemory` client exposes neither the declaration nor
    `include_superseded`.
+8. This ships ahead of its gate. The issue names entity-resolution precision
+   as the design's main risk and points at a measurement; the related
+   measurement of whether agents reuse a relation name for the same slot
+   (#298, written up in PR #302) came back at 0.190 [0.050, 0.353] against a
+   bar of 0.8. Supersession keyed on a relation name can only fire when the
+   name is reused, so at that rate a declaration will retire little until
+   agents are steered to the existing name (#301). It is safe to ship
+   regardless because nothing is declared by default: a write to an
+   undeclared relation is unchanged, and the only change that reaches every
+   scope is the Echo Index fix.
 
 The MCP server registers eight tools, up from seven. The seven that existed
 are unchanged in name and in every parameter they had.
