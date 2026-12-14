@@ -33,6 +33,24 @@ existing store changes behaviour by upgrading.
 `declared_by` is the agent id that made the declaration and `declared_at`
 when, because a declaration changes what later writes retire and the first
 question about a retired fact is who decided that relation held one value.
+
+## Two audit kinds, in the same revision
+
+The row above answers "who declared this" only while the row exists. A
+declaration can be revoked, and then the table says nothing at all - about a
+decision that may already have retired facts. So both acts are written to
+`audit_entry`, which is append only, as `relation_declared` and
+`relation_revoked`.
+
+`audit_mutation_type` is an enum, so they are added here. In this revision
+rather than a 0051 because 0050 has not been released: no database outside a
+test run has ever been at it, and one migration that adds a table and the two
+labels its code writes is easier to read than two that have to be applied
+together.
+
+The downgrade leaves the labels, for the reason 0026 gives: Postgres cannot
+drop a value from a type, and `ADD VALUE IF NOT EXISTS` makes a re-upgrade
+find them already there.
 """
 
 from alembic import op
@@ -57,7 +75,16 @@ def upgrade() -> None:
                    CHECK (cardinality IN ('single', 'multi'))
            )"""
     )
+    op.execute(
+        "ALTER TYPE public.audit_mutation_type "
+        "ADD VALUE IF NOT EXISTS 'relation_declared'"
+    )
+    op.execute(
+        "ALTER TYPE public.audit_mutation_type "
+        "ADD VALUE IF NOT EXISTS 'relation_revoked'"
+    )
 
 
 def downgrade() -> None:
+    # The two enum values stay; see the docstring.
     op.execute("DROP TABLE IF EXISTS public.relation_cardinality")

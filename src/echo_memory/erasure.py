@@ -537,6 +537,22 @@ def erase(
                 "DELETE FROM public.relation_cardinality WHERE group_id = %s",
                 (group_id,),
             )
+            # And the audit rows that recorded them. They name no edge and
+            # no node, so the redactions above never reach them, and their
+            # text carries the relation name and the declaring agent.
+            # Redacted like every other audit row rather than deleted: the
+            # row stays as evidence that a declaration happened.
+            redacted += conn.execute(
+                """UPDATE public.audit_entry
+                      SET summary = %s, resolution_detail = NULL
+                    WHERE group_id = %s
+                      AND mutation_type::text = ANY(%s)
+                      AND summary <> %s""",
+                (
+                    REDACTED, group_id,
+                    ["relation_declared", "relation_revoked"], REDACTED,
+                ),
+            ).rowcount
 
         row = conn.execute(
             """INSERT INTO public.erasure_event

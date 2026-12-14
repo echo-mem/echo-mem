@@ -49,7 +49,9 @@ CREATE TYPE public.audit_mutation_type AS ENUM (
     'fact_superseded',
     'entity_resolved',
     'causal_hint_set',
-    'causal_hint_cleared'
+    'causal_hint_cleared',
+    'relation_declared',
+    'relation_revoked'
 );
 
 

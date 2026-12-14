@@ -21,10 +21,19 @@ right.
   relation with no row, does exactly what it always did.
 - Declaring the value a relation already has is a no-op and says so.
 - Declaring the other value is refused, and the refusal names who declared
-  the existing one and when. There is deliberately no "change it" here: going
-  from multi to single retires facts on the next write and going from single
-  to multi stops retiring them, and neither should be a side effect of a call
-  that looked like a repeat.
+  the existing one and when. There is deliberately no "change it" in
+  `declare`: going from multi to single retires facts on the next write and
+  going from single to multi stops retiring them, and neither should be a
+  side effect of a call that looked like a repeat.
+- A declaration can be taken back with `revoke`, which returns the relation
+  to undeclared. That is an operator's act - `echo-memory relation revoke` -
+  and no MCP tool reaches it. It changes what LATER writes do and nothing
+  else: a fact a declaration already retired stays retired, because the
+  store cannot tell a value retired by a wrong declaration from one retired
+  by a right one.
+- Both acts are written to the audit trail, `relation_declared` and
+  `relation_revoked`. The table row says who declared a relation only while
+  the row exists, and a revoked declaration may already have retired facts.
 - Declaring `single` is refused while any subject in the scope already holds
   more than one live value of the relation, and the refusal lists them. The
   alternative is choosing a survivor for each, which is a decision about the
@@ -157,8 +166,34 @@ def live_conflicts(
     return conflicts[:MAX_CONFLICTS_LISTED], len(conflicts)
 
 
+#: `audit_entry.session_id` for a declaration made with no session to name.
+#: The MCP tool takes no session id and the column is NOT NULL.
+NO_SESSION = "declaration"
+
+
+def _audit(
+    conn, group_id: str, session_id: str | None, mutation_type: str,
+    summary: str, detail: str,
+) -> None:
+    # Read at call time, as `write_episode._write_audit_entry` does and for
+    # its reason: the row is stamped by the process doing the writing.
+    from echo_memory import __writer_version__
+
+    conn.execute(
+        """INSERT INTO public.audit_entry
+               (group_id, session_id, writer_version, mutation_type, summary,
+                resolution_detail)
+           VALUES (%s, %s, %s, %s::public.audit_mutation_type, %s, %s)""",
+        (
+            group_id, session_id or NO_SESSION, __writer_version__,
+            mutation_type, summary, detail,
+        ),
+    )
+
+
 def declare(
-    conn, group_id: str, relation_type: str, cardinality: str, declared_by: str
+    conn, group_id: str, relation_type: str, cardinality: str, declared_by: str,
+    session_id: str | None = None,
 ) -> dict:
     """Declare how many values `relation_type` holds per subject in a scope.
 
@@ -218,7 +253,75 @@ def declare(
             (group_id, relation_type, cardinality, declared_by),
         )
         declared = _existing(conn, group_id, relation_type)
+        # In the same transaction as the row, so there is never a
+        # declaration the audit trail does not know about. Only a NEW
+        # declaration gets one: a repeat changed nothing and a refusal
+        # changed nothing, and a log of things that did not happen buries
+        # the one that did.
+        _audit(
+            conn, group_id, session_id, "relation_declared",
+            f"declared {relation_type!r} {cardinality}-valued in this scope",
+            f"declared by {declared_by!r}"
+            + (
+                "; from now on a new value of it retires the value it replaces"
+                if cardinality == SINGLE else ""
+            ),
+        )
     return {**declared, "unchanged": False}
+
+
+def revoke(
+    conn, group_id: str, relation_type: str, revoked_by: str,
+    session_id: str | None = None,
+) -> dict:
+    """Take a declaration back, returning the relation to undeclared.
+
+    From then on a write to it behaves as it did before anything was
+    declared: a new value does not retire the old one.
+
+    It does NOT bring back anything the declaration retired. Those facts
+    stay closed, readable through `as_of`, `include_superseded` and the
+    audit log, and are not made current again. The store cannot tell a
+    value retired by a wrong declaration from one retired by a right one,
+    so undoing them would be a guess about which facts are true; a caller
+    who knows writes the value again.
+
+    Raises `CardinalityError` when the relation is not declared. Returns
+    the declaration that was removed, under `was`.
+    """
+    if not revoked_by:
+        raise CardinalityError(
+            f"refusing to revoke a declaration with no revoked_by (got {revoked_by!r})"
+        )
+    with conn.transaction():
+        # The scope's write lock, first, for the reasons `declare` gives. A
+        # write that read the declaration a statement ago must finish under
+        # it or start after it is gone, not straddle the two.
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"episode|{group_id}",)
+        )
+        existing = _existing(conn, group_id, relation_type)
+        if existing is None:
+            raise CardinalityError(
+                f"{relation_type!r} is not declared in this scope, so there is "
+                f"nothing to revoke"
+            )
+        conn.execute(
+            """DELETE FROM public.relation_cardinality
+                WHERE group_id = %s AND relation_type = %s""",
+            (group_id, relation_type),
+        )
+        # The only record, once the row is gone, that this relation was ever
+        # declared: by whom, when, as what, and who took it back.
+        _audit(
+            conn, group_id, session_id, "relation_revoked",
+            f"revoked the declaration of {relation_type!r} as "
+            f"{existing['cardinality']}-valued; it is undeclared again",
+            f"revoked by {revoked_by!r}; it had been declared by "
+            f"{existing['declared_by']!r} at {existing['declared_at']}. Facts "
+            f"already retired under it stay retired",
+        )
+    return {"revoked": True, "relation_type": relation_type, "was": existing}
 
 
 def single_relations(conn, group_id: str) -> frozenset[str]:
