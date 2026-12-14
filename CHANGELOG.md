@@ -9,6 +9,42 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+**The LoCoMo figures measure the lexical path, and the benchmark file now says so.**
+No number changed; what the numbers mean did. The ingest writes one fact
+per turn as `speaker --said--> utterance`, which leaves 5,882 of 5,902 nodes
+at degree 1 under a single relation type, so the graph hop and the path
+channel have nothing to walk in any LoCoMo row. `docs/BENCHMARKS.md` carries
+the measurement and a pointer to it under the main table. Read recall@10
+0.643 as a retriever over turns, not as a result about the graph.
+
+**A "this recall came back thin" verdict was measured and not built.**
+Calibrated against ground-truth hit@10 for all 1,982 questions using only
+what a caller can see: the best signal reaches AUC 0.552 [0.523, 0.579], and
+the best threshold flags 100 queries of which 45.0% are real misses against
+a 30.1% base rate, catching 7.5% of misses. Agreement between channels points
+the wrong way. Recorded in `docs/BENCHMARKS.md` so it is not proposed again
+without new evidence.
+
+`docs/designs/what-to-build-next.md` is the plan that follows from these and
+from a reviewed literature sweep; the tracking issue is #272.
+
+**`eval-external` reports full recall, and on LoCoMo multi hop it is 0.142
+where `recall@10` says 0.361.** `recall@k` gives partial credit per cited
+turn, and a question that cites three turns needs three. `full_recall@k` is
+1.0 when every cited turn of a question is inside the top k and 0.0
+otherwise; it is null wherever `recall@k` is null, and for a question citing
+one turn it equals `hit@k`.
+
+It is on every row of a `--results` file and in `--json` at every k, overall
+and per category, and the printed table gains one column, `FR@10`, between
+`recall@30` and `hit@10`. The three columns after it, `hit@10`, `session@10`
+and `MRR`, each move one place to the right, so anything that parses that
+table by position has to account for it. No existing metric changes value.
+
+Measured on the 2026-12-12 LoCoMo run, 1,982 questions: overall FR@10 0.593
+and FR@30 0.674, multi hop 0.142 and 0.252. The table is in
+docs/BENCHMARKS.md under "Full recall, 2026-12-12".
+
 **A recall check answered differently in every store.** `index_recall.measure`
 drew its probe sample `ORDER BY md5(edge_id::text)`, and `edge_id` is a
 sequence, so the same facts written into a second store, or re-ingested after
