@@ -95,19 +95,6 @@ class LiveConflicts(CardinalityError):
         )
 
 
-def _lock(conn, group_id: str) -> None:
-    """The lock `write_episode` and `merge` take, with the same key.
-
-    A declaration decides what the next write retires, and the check that no
-    subject holds two live values is a read followed by a write. Without the
-    lock a writer could add the second value between the two, and the scope
-    would be declared single over data that is not.
-    """
-    conn.execute(
-        "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"episode|{group_id}",)
-    )
-
-
 def _existing(conn, group_id: str, relation_type: str) -> dict | None:
     row = conn.execute(
         """SELECT cardinality, declared_by, declared_at
@@ -195,10 +182,23 @@ def declare(
         )
 
     with conn.transaction():
-        # First statement in the transaction, for the reason merge.py gives:
-        # a holder that takes anything else first can wait on a writer that
-        # is waiting on it.
-        _lock(conn, group_id)
+        # The lock `write_episode` and `merge` take, with the same key.
+        #
+        # A declaration decides what the next write retires, and the check
+        # below that no subject holds two live values is a read followed by
+        # a write. Without the lock a writer could add the second value
+        # between the two, and the scope would be declared single over data
+        # that is not.
+        #
+        # Transaction scoped, so it is taken here, lexically inside the
+        # transaction, rather than in a helper: on an autocommit connection
+        # a lock taken outside one is acquired and released by its own
+        # statement and holds nothing. And first, for the reason merge.py
+        # gives: a holder that takes anything else first can wait on a
+        # writer that is waiting on it.
+        conn.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"episode|{group_id}",)
+        )
 
         existing = _existing(conn, group_id, relation_type)
         if existing is not None:
