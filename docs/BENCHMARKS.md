@@ -331,6 +331,11 @@ sha256 `79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4`.
 `answer_words@10` 0.629 over the 1,242 questions with two or more content
 words in their gold answer.
 
+**These numbers do not measure the graph.** The ingest writes one fact per
+turn as `speaker --said--> utterance`, which leaves a star rather than a
+graph, so the hop and the path channel have nothing to walk. See
+[What the LoCoMo ingest leaves behind](#what-the-locomo-ingest-leaves-behind-2026-12-12).
+
 **This is not the same as the 2026-09-26 row above.** MRR 0.460 to 0.485,
 recall@10 0.601 to 0.643, on the identical corpus, the identical question set
 and the same scoring code.
@@ -861,3 +866,120 @@ The measurements that would settle it, in order of value:
 3. **A concentrated question set**, which is the distribution LIGHT's ablation
    actually ran on, and the only one in which a centrality-ordered block has a
    mechanism to win.
+
+## Telling the caller a recall came back thin, measured and rejected, 2026-12-13
+
+The most common criticism of a memory layer is that a miss is silent: the
+answer is not in the returned facts, the agent cannot tell, and it proceeds as
+though the constraint it needed does not exist. The obvious fix is to return a
+verdict alongside the facts - "this recall looks thin" - so the agent knows to
+widen or ask.
+
+**It cannot be built from anything a caller can see.** Calibrated on
+`locomo_hop`, the full LoCoMo ingest, against ground-truth `hit@10` for all
+1,982 questions. Every read was re-run and only caller-visible quantities were
+recorded: the top score, the median score, how many channels agreed, and how
+many facts came back.
+
+n=1,982, hit=1,385, miss=597, base hit rate 0.699. AUC is the probability that
+a random hit scores above a random miss; 0.5 is a coin flip. Intervals are
+4,000-sample bootstrap percentiles over the full set.
+
+| signal | AUC | 95% CI | hit mean | miss mean |
+|---|---:|---|---:|---:|
+| gap (top - median) | 0.552 | [0.523, 0.579] | 0.176 | 0.164 |
+| top score | 0.546 | [0.517, 0.574] | 0.582 | 0.567 |
+| median score | 0.506 | [0.478, 0.535] | 0.406 | 0.403 |
+| channel agreement | 0.498 | [0.484, 0.512] | 0.143 | 0.156 |
+| count returned | 0.498 | [0.496, 0.499] | 9.969 | 10.000 |
+
+Two of those intervals clear 0.5, so the score signals are not *literally*
+chance. They are still useless, and the operating point is how you see it. At
+the single best threshold available anywhere in the sweep:
+
+```
+top score < 0.41  ->  flags 100 of 1,982 queries
+                      45.0% of those are real misses, against a 30.1% base rate
+                      catches 7.5% of all misses
+```
+
+A warning that stays silent for 92.5% of real misses and is wrong more than
+half the time it fires is worse than no warning, because it teaches the caller
+that silence means safety. A 1.5x lift over the base rate is not a verdict.
+
+**Channel agreement is the surprising one.** It was the signal most expected to
+work - a fact found by vector, lexical and graph channels together ought to be
+more trustworthy than one found by a single channel - and it points the **wrong
+way**: missed queries averaged 0.156 agreeing channels against 0.143 for hits.
+
+**What this does not rule out.** `returned < asked_for` is a fact about the
+store rather than a prediction about the answer, and it stays available. This
+corpus cannot test it: only **6 of 1,982** queries returned fewer facts than
+they asked for, so the short-answer case is untested here rather than
+disproven.
+
+**Why this is in the benchmarks file rather than quietly dropped.** The feature
+was specified, the threshold was going to be chosen by hand, and the
+calibration is the only reason it was not. An invented threshold would have
+shipped a confident label over noise, and nothing downstream would have
+contradicted it. Retrieval confidence estimation is an open problem; the
+honest position is that our output currently contains no signal that predicts
+its own failure, and that measuring it was cheaper than believing it.
+
+
+## What the LoCoMo ingest leaves behind, 2026-12-12
+
+Every LoCoMo figure above is produced by an ingest that writes one fact per
+turn, `speaker --said--> utterance`. Nobody checked what graph that leaves
+until now. Measured directly on the ingested store:
+
+```sql
+SELECT count(*) FROM public.graph_node;               -- 5,902
+SELECT count(*) FROM public.graph_edge;               --  5,882
+SELECT count(DISTINCT relation_type) FROM graph_edge; --      1  ("said")
+```
+
+Degree over live edges: **5,882 of 5,902 nodes have degree 1**, and the
+maximum is 346.
+
+That is a **star, not a graph**: roughly twenty speaker hubs, each with
+hundreds of degree-1 utterance leaves. No two utterances are connected except
+through a speaker. One hop from an utterance reaches only its speaker; two
+hops reaches all 346 other things that speaker said.
+
+**Three consequences, all of which were being missed.**
+
+1. **Graph expansion cannot help here, so testing it is vacuous.** A routed
+   run scored overall recall@10 0.632 against 0.642 and multihop 0.353
+   against 0.361 - small negatives that read as a refutation of the hop, but
+   the hop had nothing to walk. `needs_expansion` fires when two named
+   entities exist with no edge between them, and this store holds no entity
+   nodes at all, only speakers and utterances.
+2. **Every LoCoMo number in this file measures a flat vector and BM25
+   retriever.** recall@10 0.643, multihop 0.361 and the per-category table are
+   all the non-graph path. The graph is inert in them. Against Mem0 and
+   Zep/Graphiti, who extract entities and build real graphs at write time,
+   this compares our non-graph path to their graph path.
+3. **It also explains why three embedders landed within 0.006 AUC.** With no
+   structure, the benchmark is pure text similarity, so the embedder is the
+   whole system.
+
+**The ingest is not wrong**, and this is not a bug report against it. Its
+docstring records the two hard-won reasons for the shape: without a
+per-utterance node every turn by one speaker supersedes the last and a
+conversation collapses to a single fact, and without asserting the speaker new
+two close speaker embeddings are flagged ambiguous and every fact touching the
+second is deferred. Both failures were found the expensive way. What was never
+checked is what the resulting graph looked like.
+
+**Production does not look like this.** A same-day claim that it did was
+wrong: 2,084 of 3,167 nodes in the measured store were `benchmark:scratch`
+fixtures, degree-1 by construction. Excluding them, real agent memory reads
+1,083 nodes, 1,020 facts, **582 relation types**, median degree 1, mean 1.76,
+30.0% of nodes at degree 2 or more, 142 at degree 3 or more, and a maximum of
+40. Three times the connectivity first reported, and a real connected core.
+
+**How to apply this.** Before attributing a benchmark result to a feature,
+check the feature is reachable in that run. One query settles it:
+`SELECT relation_type, count(*) FROM public.graph_edge GROUP BY 1`, plus a
+degree histogram.
