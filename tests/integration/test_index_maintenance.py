@@ -287,3 +287,114 @@ def test_a_rebuild_already_underway_is_not_duplicated(
         # Released, so the next one proceeds.
         assert maintain.rebuild_if_due(conn, GROUP, now=int(time.time())) is True
     monkeypatch.delenv("ECHO_MEMORY_INDEX", raising=False)
+
+
+# A segment discarded because it was known to be wrong.
+#
+# `write_episode` discards a scope's segment when it shortens the valid
+# window of an already retired fact, which the delta cannot see. A small scope
+# is rebuilt in the same call. A large one is not, on purpose - see
+# AUTO_BUILD_MAX - and then the scope is on the SQL path until an operator
+# rebuilds it. Review asked what tells the operator.
+
+WHEN = int(time.time()) - 30 * 86400
+
+
+def _employ(conn, employer, day, session):
+    result = write_episode(
+        conn, GROUP, session,
+        [{"name": "Alice", "type": "person"}, {"name": employer, "type": "company"}],
+        [{"source": "Alice", "target": employer, "relation_type": "employed_by",
+          "confidence": "extracted", "fact": f"Alice works at {employer}",
+          "valid_from": WHEN + day * 86400}],
+        None, HashEmbedder(), assume_new=True, agent_id="claude-code",
+    )
+    assert result["stored"], result
+
+
+def _history_with_a_segment(conn, root):
+    """Globex from day 3, Acme from day 1 stored closed, then a segment."""
+    from echo_memory.graph import cardinality
+
+    cardinality.declare(conn, GROUP, "employed_by", "single", "test")
+    _employ(conn, "Globex", 3, "s1")
+    _employ(conn, "Acme", 1, "s2")
+    build_scope(conn, root, GROUP)
+    assert _generation(root) is not None, "precondition: there is a segment"
+
+
+def test_a_discarded_segment_is_logged_as_a_warning(
+    migrated_db, tmp_path, monkeypatch, caplog,
+):
+    """At info it is invisible in every deployment that logs warnings and
+    above, and it is the only record that a scope lost its index."""
+    import logging
+
+    monkeypatch.setenv("ECHO_MEMORY_INDEX", "1")
+    monkeypatch.setenv("ECHO_MEMORY_INDEX_ROOT", str(tmp_path))
+    # Attached directly: the package logger does not always propagate.
+    maintain._logger.addHandler(caplog.handler)
+    try:
+        with connect(migrated_db) as conn:
+            _history_with_a_segment(conn, tmp_path)
+            caplog.clear()
+
+            _employ(conn, "Initech", 2, "s3")
+    finally:
+        maintain._logger.removeHandler(caplog.handler)
+
+    discarded = [r for r in caplog.records if r.getMessage() == "index_discarded"]
+    assert discarded, "discarding a segment logged nothing"
+    assert {r.levelno for r in discarded} == {logging.WARNING}
+    assert discarded[0].group_id == GROUP
+    assert discarded[0].otherwise == "echo-memory index build"
+
+
+def test_a_small_scope_is_rebuilt_in_the_same_write(
+    migrated_db, tmp_path, monkeypatch,
+):
+    monkeypatch.setenv("ECHO_MEMORY_INDEX", "1")
+    monkeypatch.setenv("ECHO_MEMORY_INDEX_ROOT", str(tmp_path))
+    with connect(migrated_db) as conn:
+        _history_with_a_segment(conn, tmp_path)
+
+        _employ(conn, "Initech", 2, "s3")
+
+        idx = ScopeIndex.open(tmp_path, GROUP)
+        assert idx is not None, "a small scope was left without a segment"
+        try:
+            assert idx.n == 3, "the rebuilt segment does not hold the new fact"
+        finally:
+            idx.close()
+
+
+def test_a_scope_too_large_to_rebuild_shows_in_index_status(
+    migrated_db, tmp_path, monkeypatch,
+):
+    """Above AUTO_BUILD_MAX nothing rebuilds, so the scope has no segment
+    and reads take the SQL path. `index status` has to say so, and count it,
+    or the warning above is the only trace and it is in a log."""
+    from echo_memory.cli import index_cmd
+
+    monkeypatch.setenv("ECHO_MEMORY_INDEX", "1")
+    monkeypatch.setenv("ECHO_MEMORY_INDEX_ROOT", str(tmp_path))
+    # Every scope is "too large", which is the condition without the rows.
+    monkeypatch.setattr(maintain, "AUTO_BUILD_MAX", 0)
+    with connect(migrated_db) as conn:
+        _history_with_a_segment(conn, tmp_path)
+        (before,) = index_cmd.status(conn, tmp_path)
+        assert not before.missing and not before.stale, "precondition"
+
+        _employ(conn, "Initech", 2, "s3")
+
+        assert _generation(tmp_path) is None, "it was rebuilt despite the ceiling"
+        (after,) = index_cmd.status(conn, tmp_path)
+        assert after.missing and after.stale
+        rendered = index_cmd.render_status([after], tmp_path)
+        assert "not built" in rendered
+        assert "1 needing a rebuild" in rendered
+
+        # And the remedy the warning names is the one that works.
+        index_cmd.build(conn, tmp_path, [GROUP])
+        (rebuilt,) = index_cmd.status(conn, tmp_path)
+        assert not rebuilt.missing and rebuilt.rows == 3
