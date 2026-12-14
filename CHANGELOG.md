@@ -9,6 +9,13 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+**Relation-name reuse was measured, and supersession needs an alias table first.**
+On the maintainer's live store, of the subject slots holding two or more
+facts only 0.190 [0.050, 0.353] used one relation name throughout; the rule
+fixed in #298 needed 0.8. Supersession keyed on `(subject, relation)` (#256)
+would miss most changed values unless names are aliased per scope.
+`docs/BENCHMARKS.md` carries the counts, the labelling rule and the agreement.
+
 **The LoCoMo figures measure the lexical path, and the benchmark file now says so.**
 No number changed; what the numbers mean did. The ingest writes one fact
 per turn as `speaker --said--> utterance`, which leaves 5,882 of 5,902 nodes
