@@ -157,7 +157,15 @@ def test_detects_loss_and_pins_what_each_scan_mode_recovers(migrated_db):
         "with iterative_scan off the index returned everything a full scan "
         "did, so this checker cannot see loss at all"
     )
-    assert without.mean_recall < 0.2, without
+    # Inclusive, with a tolerance, and that is not slack. 0.2 is a designed
+    # ceiling: the fixture is built so this mode recovers at most one of five.
+    # Three probes each recovering exactly 0.2 average to 0.20000000000000004
+    # in IEEE754, so a strict `< 0.2` fails on the float representation while
+    # the property it checks holds. That is what failed contributor PR #237 in
+    # CI, printing `assert 0.20000000000000004 < 0.2`, and it would keep
+    # failing now that the probe sample is deterministic rather than failing
+    # only sometimes.
+    assert without.mean_recall <= 0.2 + 1e-9, without
     assert without.short > 0, without
     assert "returning less than the data holds" in index_recall.render(without)
 
@@ -185,3 +193,55 @@ def test_an_empty_scope_is_not_an_error(migrated_db):
     assert report.probes == 0
     assert report.facts == 0
     assert "nothing to verify" in index_recall.render(report)
+
+
+def test_the_probe_sample_is_the_same_in_two_stores_holding_the_same_facts(
+    migrated_db,
+):
+    """The sample must follow the data, not the row ids.
+
+    `_probe_vectors` ordered by `md5(edge_id::text)` and its docstring called
+    that stable. It was stable across repeated calls on one store and nothing
+    more: `edge_id` is a sequence, so the same facts written a second time
+    draw a different sample and `measure` reports a different recall for data
+    that did not change. A diagnostic whose answer moves on its own cannot be
+    used to decide anything.
+
+    This is written as two scopes rather than two databases because that is
+    the same defect in the cheap form: the second scope's rows are allocated
+    ids after the first's, exactly as a re-ingest or a second store would be.
+    Under the old ordering the two samples shared nothing.
+    """
+    conn = connect(migrated_db)
+    embedder = HashEmbedder()
+    facts = [
+        f"service {i} went down during incident {i}" for i in range(12)
+    ]
+
+    def write(group: str) -> None:
+        for i, fact in enumerate(facts):
+            write_episode(
+                conn, group, f"{group}-s{i}",
+                [{"name": f"service {i}", "type": "component"},
+                 {"name": f"incident {i}", "type": "event"}],
+                [{"source": f"service {i}", "target": f"incident {i}",
+                  "relation_type": "caused", "confidence": "extracted",
+                  "fact": fact}],
+                {}, embedder, assume_new=True,
+            )
+
+    write("probe-stability-first")
+    write("probe-stability-second")
+
+    first = index_recall._probe_vectors(conn, "probe-stability-first", 3)
+    second = index_recall._probe_vectors(conn, "probe-stability-second", 3)
+
+    assert len(first) == 3, first
+    assert first == second, (
+        "two scopes holding identical facts drew different probe samples, so "
+        "the sample is keyed on row ids rather than on the data"
+    )
+
+    # And still stable call to call, which is the property the original
+    # ordering did have and this must not lose.
+    assert index_recall._probe_vectors(conn, "probe-stability-first", 3) == first

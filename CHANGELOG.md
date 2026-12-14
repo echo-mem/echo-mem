@@ -185,6 +185,17 @@ Measured on the 2026-12-12 LoCoMo run, 1,982 questions: overall FR@10 0.593
 and FR@30 0.674, multi hop 0.142 and 0.252. The table is in
 docs/BENCHMARKS.md under "Full recall, 2026-12-12".
 
+**A recall check answered differently in every store.** `index_recall.measure`
+drew its probe sample `ORDER BY md5(edge_id::text)`, and `edge_id` is a
+sequence, so the same facts written into a second store, or re-ingested after
+an erasure, produced a different sample and a different recall for data that
+had not changed. Two scopes holding byte-identical facts drew `{6, 2, 9}` and
+`{0, 10, 11}`. It now orders on `md5(embedding::text)`, which is in the same
+table, needs no join, and follows the data: both scopes draw `{0, 4, 11}`.
+This also made `test_detects_loss_and_pins_what_each_scan_mode_recovers`
+nondeterministic, which failed one contributor's pull request and passed the
+same merge commit on a re-run.
+
 **A benchmark run now says why it cannot be compared.** `backends/mem0.py`
 talks to Mem0's hosted service, on a model and an embedder Mem0 chooses, and
 Zep, cognee and Letta are the same shape, while the echo backend calls no
