@@ -43,6 +43,38 @@ The harness's published protocol is `gpt-4.1-mini-2025-04-14` answering and
 `gpt-4o-mini-2024-07-18` grading. Match it exactly or the number is not
 comparable to the table.
 
+## Two configurations, and they are two systems
+
+`ECHOMEM_EXTRACT=1` switches the adapter from storing turns to extracting
+entities and facts first, through `echo_memory.distil.candidates` and the
+model named by `ECHO_MEMORY_LLM_API_KEY` + `ECHO_MEMORY_LLM_MODEL` (both or
+neither; half a provider is refused rather than silently falling back). Use
+the model the harness designates, `gpt-4.1-mini-2025-04-14`, which its
+protocol already provides for backends that need one.
+
+The difference is the whole reason the mode exists. Measured on the same two
+turns:
+
+| | verbatim | extracted |
+|---|---|---|
+| relation types | 1 (`said`) | 4 (`adopted`, `loves`, `moved_to`, `dislikes`) |
+| node degrees | every utterance 1 | `Rusty` 3, `Caroline` 2 |
+| entities reused across `add()` calls | never | yes |
+| model calls at write | 0 | one per 40-turn batch |
+
+Ingested as turns, LoCoMo gives Echo Mem **5,882 degree-1 leaves under one
+relation type**. Nothing in that shape touches the graph, so a number from it
+is evidence about flat vector and BM25 retrieval and about nothing else, in
+either direction. Extraction mode is the configuration Echo Mem actually
+sells, and it is the only one in which a benchmark result describes the
+product.
+
+Entities are deliberately **not** asserted new in extraction mode. That is
+what lets a later session land on an entity an earlier one created. It also
+means resolution can refuse: `write_episode` DEFERS on ambiguity and returns
+successfully having stored nothing, so `ingest_report()` counts deferrals and
+a run should print them. A silent deferral once cost a customer 25,000 facts.
+
 ## Two things to state with any number this produces
 
 **This measures the retrieval configuration, not the extraction one.** Echo
