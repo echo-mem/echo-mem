@@ -307,18 +307,18 @@ def query_memory(
 ) -> dict:
     """Recall prior facts relevant to query, from this agent's own memory
     (scope="solo") or the pool shared across this user's agents
-    (scope="shared"). Call this at session start, and whenever recalling
-    prior context would spare the user re-explaining.
+    (scope="shared"). Call it at session start and whenever prior context
+    would spare the user re-explaining.
 
     digest=True ignores query and returns the scope's most recent active
     facts: an opt-in "catch me up".
 
-    as_of: unix seconds. What was TRUE then, superseded facts included.
-    known_at: unix seconds. What this scope ASSERTED then - a fact backdated
-    today was true then but was not yet known.
+    as_of, known_at: unix seconds. as_of is what was TRUE then, superseded
+    facts included; known_at what this scope ASSERTED then - a fact
+    backdated today was true then but not yet known.
 
-    about: one or two entity names, matched exactly and
-    case-insensitively. Returns only facts that ARE about them, not facts
+    about: one or two entity names, matched exactly, ignoring case.
+    Returns only facts ABOUT them, not facts
     resembling your query: about=["Kohli"] is that entity's facts,
     about=["Kohli", "Bumrah"] the facts between them, either direction. Use it
     when you know whose fact you want; resemblance confuses similar
@@ -326,12 +326,12 @@ def query_memory(
     note says whether the name is unknown or has nothing recorded.
 
     about with NO query is everything held about that entity, newest first,
-    honouring top_k and as_of; ask that way rather than inventing a broad
-    query. It says ordered_by="recency" and carries no score: nothing ranked.
+    honouring top_k and as_of; ask that way, not with a broad query. It
+    says ordered_by="recency" and has no score: nothing ranked.
 
-    include_superseded=True: a fact of a relation declared single (see
-    declare_relation) also carries superseded: the values it replaced, each
-    with retired_at. Not with as_of or known_at.
+    include_superseded=True: a fact of a single-valued relation (see
+    declare_relation) also carries superseded, the values it replaced with
+    retired_at. Not with as_of/known_at.
 
     A ranked answer gives each fact rank (1 first), score and matched. Drop by
     rank to fit a budget: it fuses every channel, and re-sorting by score
@@ -342,7 +342,8 @@ def query_memory(
 
     pending_ingest appears when memory files exist that the graph hasn't heard
     about. Read each, call write_episode with what it states, then
-    `echo-memory pending --done <path>`."""
+    `echo-memory pending --done <path>`. Extraction needs a model and this
+    server never calls one."""
     try:
         group_id = _state.config.group_id(scope)
     except ConfigError as e:
