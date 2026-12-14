@@ -1035,3 +1035,135 @@ fixtures, degree-1 by construction. Excluding them, real agent memory reads
 check the feature is reachable in that run. One query settles it:
 `SELECT relation_type, count(*) FROM public.graph_edge GROUP BY 1`, plus a
 degree histogram.
+
+
+## Do agents reuse relation names for the same slot? 2026-12-14
+
+Supersession keyed on `(subject, relation)` retires an old value only when the
+new fact uses the same relation name. Relation names here are free text from
+the calling model, so this was measured before building on it (#298).
+
+**Where.** The maintainer's live store, read-only, two real user scopes:
+`user:ayush:agent:claude-code` and `user:ayush:shared`. `benchmark:scratch` and
+every other non-user scope are excluded. Live facts are `public.graph_edge`
+rows with `t_invalid IS NULL`; a subject is the start node.
+
+### 1. Mechanical counts, no judgement
+
+| scope | live facts | distinct names | used exactly once | after inflection | after inflection and `X_by` |
+|---|---:|---:|---:|---:|---:|
+| agent:claude-code | 509 | 302 | 231 (76.5%) | 289 | 280 |
+| shared | 493 | 334 | 271 (81.1%) | 323 | 313 |
+
+The two scopes together hold 582 distinct names over 1,002 facts.
+"After inflection" lowercases, splits on separators, drops a leading
+`is`/`was`/`has`, and strips simple suffixes, so `fixes`/`fixed`,
+`relates_to`/`related_to` and `blocked_by`/`was_blocked_by` collapse (13 classes
+covering 26 names, and 11 covering 22). Also dropping a trailing `_by` merges 18
+classes per scope, but those extra merges join a name to its **inverse**
+(`fixes`/`fixed_by`, `governs`/`governed_by`), which on one subject point in
+opposite directions, so the last column overstates what normalisation can
+safely do. Normalisation removes at most about 4% of the names; the scatter is
+in the vocabulary, not the spelling.
+
+Top 20 by count. claude-code: `fixes` 18, `decided` 15, `status` 12,
+`requires` 11, `uses` 9, `relates_to` 9, `governs` 8,
+`already_fixed_confirmed` 8, `implemented_in` 7, `added_to` 6, `blocked_by` 6,
+`caused_by` 6, `extends` 6, `constrains` 5, `implements` 5, `shipped` 5,
+`describes` 5, `gotcha` 5, `caused` 4, `fixed_by` 4. shared: `builds` 17,
+`describes` 16, `constrains` 11, `fixed` 8, `governs` 8, `blocks` 7,
+`lesson_from` 6, `part_of` 6, `applies_to` 5, `broke` 5, `governed_by` 4,
+`caused_bug_in` 4, `gotcha_in` 4, `guards` 4, `defines` 4, `led_to` 4,
+`demonstrates` 4, `targets` 3, `corrects` 3, `recurs_in` 3.
+
+### 2. Labelled: same slot or not
+
+**Frame.** Every subject carrying two or more distinct relation names: 97
+subjects (41 and 56), 371 name pairs. The issue asked for a sample of 200
+subject groups; the population is smaller, so this is a **census**. Seed 298
+fixed the labelling order and the agreement draw.
+
+**Rule, written before labelling.** A pair is SAME SLOT when both names
+describe the same attribute of the subject with the subject in the same role,
+so that a writer restating either fact could plausibly have used either name
+and a cardinality declared on one ought to cover the other. Tense variants and
+paraphrases qualify; a name and its inverse do not. Judged from the names and
+the facts they carry on that subject. Cardinality is not part of the rule. Any
+doubt resolves to DIFFERENT, which can only raise the reuse rate, so the
+labels err toward #256 proceeding. A slot is the transitive closure of SAME
+pairs on one subject.
+
+**Result.** 33 of 371 name pairs are SAME, forming 17 slots written under two
+or more names.
+
+- **Reuse rate**: of the (subject, slot) occurrences holding two or more facts,
+  the share that used one relation name throughout. **4 of 21 = 0.190, 95%
+  bootstrap interval [0.050, 0.353]** (10,000 resamples of the 97 subjects).
+  Per scope 2 of 11 (0.182) and 2 of 10 (0.200).
+- The frame leaves out 3 subjects that hold 2+ facts under a single name, which
+  count as reuse by construction. Adding them gives 7 of 24 = 0.292
+  [0.130, 0.476]. That is the most favourable reading available.
+- **Same-slot fact pairs under more than one name**: 58 of 216 (0.269). This
+  pair-weighted figure is dominated by one 17-fact slot written under one name
+  (136 of the 216 pairs); without it, 58 of 80 (0.725).
+
+**Agreement.** 40 pairs drawn at random from the 371 were re-labelled by a
+second labeller given only the rule and the facts, not the first labels: 37 of
+40 agree (0.925), Cohen's kappa 0.68. The draw held 6 SAME by the first pass
+and 5 by the second, 4 of them shared. All three disagreements are close
+paraphrases of a user directive or a specification; taking the second
+labeller's side on all three moves the reuse rate to at most 0.211.
+
+**Most common synonym clusters** (relation names only, each seen once):
+`fifth_revision_review ~ fourth_revision_review ~ third_revision_review ~
+review_finding ~ updated_review_finding`; `decided ~ instructed ~ requires ~
+states`; `deployed_as ~ never_deployed_to ~ reapplied_to`;
+`now_current_on ~ stale_on`; `has ~ status`; `prioritizes ~ targets`;
+`central_lesson ~ presentation_direction`; `led_to ~ resulted_in`;
+`caught ~ found_real_bug_in`; `caused_bug_in ~ recurs_in`;
+`constrains ~ governs_reuse_in`; `reorganised ~ restructured`;
+`follows ~ implements`; `models ~ renders`; `finding ~ gotcha`;
+`prefers ~ wants`; `hardening_round ~ hardening_round_3`. The ones that are
+single-valued, where supersession would actually matter (`now_current_on ~
+stale_on`, `has ~ status`, `deployed_as ~ never_deployed_to`, `prioritizes ~
+targets`), are exactly the ones a later fact meant to correct an earlier one,
+and each correction used a new name.
+
+### 3. Decision, by the rule fixed in #298
+
+**Reuse is 0.190 [0.050, 0.353], below 0.8, and the interval does not reach
+0.8; the most favourable reading's upper bound is 0.476.** #256 needs a
+relation alias table per scope before supersession on `(subject, relation)`
+does anything, and the write tool must show agents the scope's existing names
+before they write. For 0.8 to be reached, 16 of the 17 multi-name slots would
+have to be labelling errors.
+
+A second finding the decision rests on: only 24 (subject, slot) occurrences
+in 1,002 facts hold more than one fact at all. 699 of the 799 subjects (366 of
+410 and 333 of 389) carry exactly one fact, so supersession of any kind has
+little to act on in this store today.
+
+**What this does not show.** One maintainer's store, two scopes, about 1,000
+facts, written almost entirely by one kind of agent (Claude Code) under one
+tool description. It does not say how another model, a tool description that
+lists existing names, or a store with more repeated subjects would behave, and
+17 multi-name slots is a small count. The labelled rows contain private fact
+text and are kept outside the repository; only aggregates and relation names
+are recorded here.
+
+**Reproducing the mechanical part.**
+
+```sql
+SET default_transaction_read_only = on;
+SELECT group_id, count(*) AS facts, count(DISTINCT relation_type) AS names
+FROM public.graph_edge
+WHERE t_invalid IS NULL AND group_id LIKE 'user:%'
+GROUP BY 1;
+
+-- subjects in the labelling frame
+SELECT group_id, start_id, array_agg(DISTINCT relation_type)
+FROM public.graph_edge
+WHERE t_invalid IS NULL AND group_id LIKE 'user:%'
+GROUP BY 1, 2
+HAVING count(DISTINCT relation_type) >= 2;
+```
