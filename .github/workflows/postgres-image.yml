@@ -51,8 +51,16 @@ jobs:
           push: true
           # Pinned by the AGE release the Dockerfile clones, so a published
           # tag always says which AGE it contains.
+          # Owner comes from the repository, not a literal. This workflow
+          # failed every run from 2026-10-26 to 2026-12-13 because the tags
+          # named ayushcodes10 while the repository had moved to the echo-mem
+          # organisation, and an org token cannot push to a user namespace:
+          # "denied: permission_denied: The requested installation does not
+          # exist". Six consecutive red runs, and nobody noticed because the
+          # one published image stayed pullable the whole time. A literal
+          # owner breaks silently on the next move; this does not.
           tags: |
-            ghcr.io/ayushcodes10/echo-mem-postgres:pg16-age1.5.0
-            ghcr.io/ayushcodes10/echo-mem-postgres:latest
+            ghcr.io/${{ github.repository_owner }}/echo-mem-postgres:pg16-age1.5.0
+            ghcr.io/${{ github.repository_owner }}/echo-mem-postgres:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max

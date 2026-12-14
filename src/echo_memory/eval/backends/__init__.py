@@ -21,7 +21,7 @@ quietly dishonest. Mem0 and Zep call a model on write and store something
 *derived* from the turns: one memory can summarise several turns, and several
 can be dropped. Asking "which turn did this come from" can then have no single
 answer. Where a system cannot answer it, the turn-keyed metrics - `rr`,
-`recall@k`, `hit@k`, `session@k` - are not computable.
+`recall@k`, `full_recall@k`, `hit@k`, `session@k` - are not computable.
 
 The tempting thing is to score a missing attribution as a miss. That reports
 0.0 for a competitor that retrieved the right content and merely could not name
