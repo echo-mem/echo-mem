@@ -156,7 +156,7 @@ def _retire_collisions(
             continue
         # Newest first; the head survives and everything behind it retires.
         members.sort(reverse=True)
-        for t_valid, edge_id, fact_text in members[1:]:
+        for position, (t_valid, edge_id, fact_text) in enumerate(members[1:]):
             # Strictly after the edge's own t_valid, never equal to it.
             #
             # The wall clock alone is not enough: `t_valid` is second
@@ -168,6 +168,36 @@ def _retire_collisions(
             # by a test rather than by reading, because at human speed the
             # clock usually hides it.
             instant = max(now, t_valid + 1)
+            if key[1] is None:
+                # A single-valued relation, and a different rule, because
+                # the two cases are different claims.
+                #
+                # Two IDENTICAL facts say the same thing, and nobody decided
+                # either stopped being true before the merge found them: the
+                # paragraph above is about that, and `now` is right for it.
+                #
+                # Two VALUES of a single-valued relation are a history. The
+                # newer one says when it became true, and that is when the
+                # older one stopped: Acme from January, Globex from June,
+                # is Acme until June, whenever the merge happened to run.
+                # Closing the loser at `now` instead leaves both true from
+                # June until today, and every as-of read in that stretch
+                # returns two values of a relation declared to hold one -
+                # which is the state this function exists to prevent, moved
+                # into the past where the current-value tests cannot see it.
+                #
+                # So it closes where the next newer value began. `members`
+                # is newest first, and `position` indexes `members[1:]`, so
+                # `members[position]` is the one just ahead of this one:
+                # with three values each closes at its own successor rather
+                # than all of them at the winner. Still never at its own
+                # `t_valid`; when two tie, the older gets one second.
+                #
+                # That instant can be far in the past, so it may be before a
+                # reader's `as_of` has already been answered and recorded.
+                # That is accepted here and not above because here the
+                # merge is not inventing a moment: both facts carried it.
+                instant = max(members[position][0], t_valid + 1)
             # Both times, not just one. `t_invalid` says the world stopped
             # matching the fact; `t_expired` says this store stopped asserting
             # it, and this store stopped asserting it NOW - when the merge ran

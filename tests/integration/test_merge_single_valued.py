@@ -166,3 +166,120 @@ def test_incoming_edges_of_a_single_valued_relation_all_survive(migrated_db):
     merge(conn, GROUP, "s-merge", _id(conn, "Acme"), _id(conn, "Acme Corporation"))
 
     assert _live(conn) == [("Bob", "Acme"), ("Carol", "Acme")]
+
+
+def _true_at(conn, moment):
+    """The employers the store says the merged entity had at an instant."""
+    rows = conn.execute(
+        """SELECT t.name
+             FROM public.graph_edge e
+             JOIN public.graph_node t ON t.node_id = e.end_id
+            WHERE e.group_id = %s AND e.relation_type = %s
+              AND e.t_valid <= %s
+              AND (e.t_invalid IS NULL OR e.t_invalid > %s)
+            ORDER BY t.name""",
+        (GROUP, RELATION, moment, moment),
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def _window(conn, fact_id):
+    return tuple(conn.execute(
+        "SELECT t_valid, t_invalid FROM public.graph_edge WHERE edge_id = %s::bigint",
+        (fact_id,),
+    ).fetchone())
+
+
+def test_the_older_value_ends_when_the_newer_one_began_not_when_the_merge_ran(
+    migrated_db,
+):
+    """Acme from EARLIER, Globex from LATER, merged today. Closing Acme at
+    the merge's own clock leaves both true from LATER until today, and an
+    as-of read anywhere in that stretch returns two values of a relation
+    declared to hold one. Review finding."""
+    conn = connect(migrated_db)
+    _declare(conn)
+    acme = _employ(conn, KEEP, "Acme", EARLIER)
+    _employ(conn, DROP, "Globex", LATER, session="s2")
+
+    merge(conn, GROUP, "s-merge", _id(conn, KEEP), _id(conn, DROP))
+
+    assert _window(conn, acme) == (EARLIER, LATER)
+    assert _true_at(conn, EARLIER + 3600) == ["Acme"]
+    assert _true_at(conn, LATER + 3600) == ["Globex"], (
+        "after the newer value took over, the older one was still true"
+    )
+    assert _true_at(conn, int(time.time())) == ["Globex"]
+
+
+def test_three_values_each_end_at_their_own_successor(migrated_db):
+    """Two live values on the surviving node cannot be declared, so the
+    declaration is placed underneath them: this is the store that got there
+    some other way, and the merge must still leave a history and not a
+    pile closed at one instant."""
+    conn = connect(migrated_db)
+    first = _employ(conn, KEEP, "Acme", EARLIER)
+    second = _employ(conn, KEEP, "Initech", EARLIER + 3600, session="s2")
+    _employ(conn, DROP, "Globex", LATER, session="s3")
+    conn.execute(
+        """INSERT INTO public.relation_cardinality
+               (group_id, relation_type, cardinality, declared_by)
+           VALUES (%s, %s, 'single', 'test')""",
+        (GROUP, RELATION),
+    )
+
+    merge(conn, GROUP, "s-merge", _id(conn, KEEP), _id(conn, DROP))
+
+    assert _window(conn, first) == (EARLIER, EARLIER + 3600)
+    assert _window(conn, second) == (EARLIER + 3600, LATER)
+    assert _true_at(conn, EARLIER + 60) == ["Acme"]
+    assert _true_at(conn, EARLIER + 3660) == ["Initech"]
+    assert _true_at(conn, LATER + 60) == ["Globex"]
+
+
+def test_two_values_from_the_same_instant_leave_the_loser_one_second(migrated_db):
+    """A tie cannot be ordered by valid time, so the edge id breaks it, and
+    the loser must still have been true at some instant."""
+    conn = connect(migrated_db)
+    _declare(conn)
+    acme = _employ(conn, KEEP, "Acme", EARLIER)
+    _employ(conn, DROP, "Globex", EARLIER, session="s2")
+
+    merge(conn, GROUP, "s-merge", _id(conn, KEEP), _id(conn, DROP))
+
+    assert _window(conn, acme) == (EARLIER, EARLIER + 1)
+    assert _live(conn) == [(KEEP, "Globex")]
+
+
+def test_an_identical_collision_still_closes_at_the_merges_own_clock(migrated_db):
+    """The rule above is for two VALUES. Two identical facts on an
+    undeclared relation are one claim made twice, nobody decided either
+    stopped being true before the merge found them, and that retirement
+    keeps the instant it always had."""
+    conn = connect(migrated_db)
+    older = _employ(conn, KEEP, "Acme", EARLIER, relation="advises")
+    conn.execute(
+        """INSERT INTO public.graph_node (node_id, group_id, name, type)
+           VALUES (nextval('public.graph_node_id_seq'), %s, %s, 'person')""",
+        (GROUP, DROP),
+    )
+    # The same fact again, from the node about to be folded in.
+    conn.execute(
+        """INSERT INTO public.graph_edge
+               (edge_id, group_id, start_id, end_id, relation_type, fact,
+                confidence, t_valid, t_created, project, agent_id)
+           SELECT nextval('public.graph_edge_id_seq'), e.group_id, %s::bigint,
+                  e.end_id, e.relation_type, e.fact, e.confidence, %s, %s,
+                  e.project, e.agent_id
+             FROM public.graph_edge e WHERE e.edge_id = %s::bigint""",
+        (_id(conn, DROP), LATER, LATER, older),
+    )
+    before = int(time.time())
+
+    merge(conn, GROUP, "s-merge", _id(conn, KEEP), _id(conn, DROP))
+
+    t_valid, t_invalid = _window(conn, older)
+    assert t_valid == EARLIER and t_invalid >= before, (
+        "an identical collision was closed in the past, at a moment nobody "
+        "decided anything"
+    )
