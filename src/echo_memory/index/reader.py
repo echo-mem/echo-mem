@@ -24,23 +24,50 @@ supersession kept passing.
 
 So the delta has two halves, not one:
 
-    additions     t_valid   > watermark   -> in Postgres, missing from the segment
-    suppressions  t_invalid > watermark   -> in the segment as live, actually dead
+    additions     t_created > watermark   -> in Postgres, missing from the segment
+    suppressions  t_expired > watermark   -> in the segment as live, actually dead
+
+The second trap, which the first version of this fell into
+----------------------------------------------------------
+Those two lines used to read `t_valid` and `t_invalid`. That was the same
+thing for as long as a fact's valid time was stamped by the write and nothing
+else, and it stopped being the same thing when `valid_from` let a caller say
+a fact became true before the store was told (migration 0049).
+
+A watermark is a wall-clock instant: when the segment was built. "What has
+changed since the build" is therefore a question about when the STORE
+changed, which is transaction time, and valid time answers a different
+question. A fact written today and backdated to March has a `t_valid` in
+March, far behind any watermark, so a delta keyed on `t_valid` never adds it.
+The fact it replaces is closed in March too, so a delta keyed on `t_invalid`
+never suppresses it. The read keeps returning the retired value and never
+returns the new one, with no error anywhere, until something unrelated
+rebuilds the segment - the first trap again, reached by backdating.
+
+`t_created` and `t_expired` are when this store began and stopped asserting a
+fact. Both are stamped from the write's own clock whatever the caller says
+about valid time, so they are the columns a watermark can be compared with.
+Valid time still decides whether a fact belongs in THIS answer: an addition
+must be live at the moment asked about, and a suppression must be dead at it.
 
 When the segment is enough
 --------------------------
-Both halves only matter for the window after the watermark, which gives a
-clean rule:
+Only when the scope has not changed since the build, which `graph_epoch`
+answers exactly. Then the segment is the whole answer for every `as_of`.
 
-    as_of <= watermark   ->  the segment alone is exact, no query needed
-    otherwise            ->  union additions, subtract suppressions
+It used to be enough for a second reason: `as_of <= watermark`, on the
+argument that a fact superseded at T only differs from the segment for a
+moment at or after T, and T is later than the watermark by construction.
+Backdating removed the construction. A fact retired today as of March
+differs from the segment for every moment since March, and a read asking
+about April is before the watermark and wrong from the segment alone. So a
+changed scope always takes the delta, for any moment, and a historical read
+of one costs the round trip a current read does.
 
-The first case is worth stating because it is not an optimisation, it is a
-proof. A fact superseded at time T only differs from the segment for queries
-asking about a moment at or after T, and T is later than the watermark by
-construction. An as-of read into the past therefore needs no delta at all,
-and historical reads are exactly the ones a hot store would otherwise make
-expensive.
+What the delta still cannot see is a fact whose valid window was SHORTENED
+after it had already been retired: neither created nor expired since the
+build. `write_episode` does that in one case and discards the segment when it
+does; see `maintain.discard_quietly`.
 """
 
 from __future__ import annotations
@@ -78,7 +105,7 @@ _ADDITIONS_SQL: Final = """
       FROM public.fact_embedding fe
       JOIN public.graph_edge f ON f.edge_id = fe.edge_id
      WHERE fe.group_id = %s
-       AND f.t_valid > %s
+       AND f.t_created > %s
        AND f.t_valid <= %s
        AND (f.t_invalid IS NULL OR f.t_invalid > %s)
      LIMIT %s
@@ -109,7 +136,7 @@ _DELTA_SQL: Final = """
           FROM public.fact_embedding fe
           JOIN public.graph_edge f ON f.edge_id = fe.edge_id
          WHERE fe.group_id = %s
-           AND f.t_valid > %s
+           AND f.t_created > %s
            AND f.t_valid <= %s
            AND (f.t_invalid IS NULL OR f.t_invalid > %s)
          LIMIT %s
@@ -118,8 +145,9 @@ _DELTA_SQL: Final = """
           FROM public.fact_embedding fe
           JOIN public.graph_edge f ON f.edge_id = fe.edge_id
          WHERE fe.group_id = %s
+           AND f.t_expired IS NOT NULL
+           AND f.t_expired > %s
            AND f.t_invalid IS NOT NULL
-           AND f.t_invalid > %s
            AND f.t_invalid <= %s
     )
     SELECT 'a' AS kind, edge_id, embedding FROM additions
@@ -133,8 +161,9 @@ _SUPPRESSIONS_SQL: Final = """
       FROM public.fact_embedding fe
       JOIN public.graph_edge f ON f.edge_id = fe.edge_id
      WHERE fe.group_id = %s
+       AND f.t_expired IS NOT NULL
+       AND f.t_expired > %s
        AND f.t_invalid IS NOT NULL
-       AND f.t_invalid > %s
        AND f.t_invalid <= %s
 """
 
@@ -195,24 +224,23 @@ def scoped_search(
     try:
         moment = now if as_of is None else as_of
 
-        # Two independent ways the segment can be the whole answer.
+        # One way the segment can be the whole answer: the SCOPE has not
+        # changed since the build, in which case it is exact for every
+        # `as_of`, including now. That is the common case in a read-heavy
+        # store, where most reads follow no write at all.
         #
-        # The watermark one is about the QUESTION: a moment at or before the
-        # build cannot be affected by anything written after it. It serves
-        # historical reads and never a current-time one, because `now` is
-        # always past the watermark.
-        #
-        # The epoch one is about the SCOPE: if nothing has changed it since
-        # the build, the segment is exact for every `as_of`, including now.
-        # That is the case the watermark can never cover and the common case
-        # in a read-heavy store, where most reads follow no write at all.
+        # There used to be a second, about the QUESTION: `moment <=
+        # idx.watermark`, on the argument that a moment at or before the
+        # build cannot be affected by anything written after it. A write
+        # with `valid_from` in the past is exactly something written after
+        # the build that affects a moment before it, so that argument no
+        # longer holds and the shortcut is gone. The module docstring has
+        # the whole of it.
         #
         # Fails closed twice over: a segment with no recorded version never
         # matches, and the epoch is read fresh rather than cached, so a write
         # between two reads is seen by the second.
-        fresh = moment <= idx.watermark or idx.matches_source(
-            graph_epoch.current_epoch(conn, group_id)
-        )
+        fresh = idx.matches_source(graph_epoch.current_epoch(conn, group_id))
 
         # The segment alone, over-fetched unless it is already exact, because
         # suppressions shorten the list after the fact.
@@ -286,7 +314,7 @@ def delta_size(conn, root: Path, group_id: str, *, now: int) -> tuple[int, int]:
                       FROM public.fact_embedding fe
                       JOIN public.graph_edge f ON f.edge_id = fe.edge_id
                      WHERE fe.group_id = %s
-                       AND f.t_valid > %s""",
+                       AND f.t_created > %s""",
                 (group_id, idx.watermark),
             ).fetchall()
             sups = conn.execute(

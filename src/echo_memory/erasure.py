@@ -523,6 +523,37 @@ def erase(
         conn.execute("DELETE FROM public.lexical_term WHERE group_id = %s", (group_id,))
         conn.execute("DELETE FROM public.lexical_scope WHERE group_id = %s", (group_id,))
 
+        # A scope's cardinality declarations go with the scope and only with
+        # the scope. `relation_cardinality` holds a relation name, the agent
+        # that declared it and when: no fact text and no entity name, so a
+        # `--fact` or `--entity` erasure has nothing of the subject's to
+        # remove from it, and deleting a declaration there would silently
+        # change what the surviving facts' next write retires. Erasing the
+        # whole scope is different: nothing survives for the declaration to
+        # govern, the relation names are free text a caller chose, and a
+        # scope that has been erased should not come back single-valued.
+        if target.verb == "scope":
+            conn.execute(
+                "DELETE FROM public.relation_cardinality WHERE group_id = %s",
+                (group_id,),
+            )
+            # And the audit rows that recorded them. They name no edge and
+            # no node, so the redactions above never reach them, and their
+            # text carries the relation name and the declaring agent.
+            # Redacted like every other audit row rather than deleted: the
+            # row stays as evidence that a declaration happened.
+            redacted += conn.execute(
+                """UPDATE public.audit_entry
+                      SET summary = %s, resolution_detail = NULL
+                    WHERE group_id = %s
+                      AND mutation_type::text = ANY(%s)
+                      AND summary <> %s""",
+                (
+                    REDACTED, group_id,
+                    ["relation_declared", "relation_revoked"], REDACTED,
+                ),
+            ).rowcount
+
         row = conn.execute(
             """INSERT INTO public.erasure_event
                    (status, completed_at, group_id, verb, subject_digest,
@@ -612,6 +643,8 @@ def vacuum(conn, group_id: str) -> None:
         "public.fact_evidence",
         "public.evidence",
         "public.eval_judgement",
+        # Deleted from only by a `--whole-scope` erasure; see `erase()`.
+        "public.relation_cardinality",
     ):
         conn.execute(f"VACUUM {table}")
 

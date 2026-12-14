@@ -151,6 +151,7 @@ echo-memory embedding              # which model the vectors came from, and chan
 echo-memory graph                  # a scope's graph, as text or JSON
 echo-memory merge                  # fold one node into another, once confirmed to be one entity
 echo-memory unmerge                # take back an alias a node absorbed from a different entity
+echo-memory relation               # list or revoke declarations that a relation holds one value at a time
 echo-memory reattribute            # set the project on facts written before projects were recorded
 echo-memory distil                 # read facts out of a session the harness already recorded
 echo-memory bootstrap              # import the work that already exists on this machine
@@ -207,15 +208,16 @@ the scope being readable from then on; it cannot recall facts already returned
 into an agent's context, which is a property of having handed data over rather
 than a gap, and `exchange export` says so before it writes anything.
 
-### The seven MCP tools
+### The eight MCP tools
 
 | Tool | What it does |
 |---|---|
 | `write_episode` | Store entities and the facts connecting them. No model call. |
-| `query_memory` | Hybrid vector and full text retrieval, fused by reciprocal rank. Full text ranks by BM25. Takes `as_of` to read the store as it stood at an instant, and `about` to return the facts recorded against one or two named entities. |
+| `query_memory` | Hybrid vector and full text retrieval, fused by reciprocal rank. Full text ranks by BM25. Takes `as_of` to read the store as it stood at an instant, `about` to return the facts recorded against one or two named entities, and `include_superseded` to return the values a single-valued relation used to hold, each with the instant it was retired. |
 | `trace_cause` | Causal chains through the entities a subject matches, not a ranked list. |
 | `record_recall_save` | Mark that a recalled fact saved re explaining something. Refuses a fact no read returned. |
 | `get_audit_log` | Every change to memory, with a plain language reason. |
+| `declare_relation` | Declare that a relation holds one value per subject in a scope, so a new value retires the old one. Undeclared relations keep every value. Refused over data that already holds two. |
 | `pending_documents` | Memory files this project wrote that the graph has not heard about. |
 | `mark_ingested` | Close one of those out. |
 
@@ -404,8 +406,10 @@ and `ECHO_MEMORY_LESSONS` both default off.
 **What "in the engine" means, exactly.** Each of these is a Python API plus its tables.
 Two have a command: `echo-memory exchange` and `echo-memory trust`. This line used to say
 exchange was the only one, while the table two rows above named `echo-memory trust` in its
-own description. This release still registers
-exactly 7 MCP tools, with the names and parameters 0.5.7 had, so nothing above reaches an
+own description. This release registers
+exactly 8 MCP tools: the seven 0.5.7 had, unchanged in name and in every parameter they
+had then, plus `declare_relation`. None of the six capabilities above is among them, so
+nothing above reaches an
 agent until something calls it: your own code, a future command, or the hosted service.
 The event door in particular is an acceptance policy and an inbox, not a socket; a CI job
 cannot post to the engine. `docs/INTELLIGENCE.md` names the entry point, or the absence of
@@ -524,8 +528,8 @@ echo-memory install [path]         # one project: MCP config plus a skill, commi
 
 `adopt` shows the diff before writing anything.
 
-[`docs/MCP.md`](docs/MCP.md) is the tool reference: all seven schemas read from the live
-registry, which five the hosted endpoint serves and why the other two cannot be, and the
+[`docs/MCP.md`](docs/MCP.md) is the tool reference: all eight schemas read from the live
+registry, which five the hosted endpoint serves and why two of the others cannot be, and the
 Claude Desktop config shape, which differs from every other client's and used to be
 written wrongly without saying so. For an agent that does not speak MCP at all, see
 [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md).
@@ -648,7 +652,7 @@ and the v1a to v1b plan.
 
 | | |
 |---|---|
-| **v1a, built** | Basic recall. Seven MCP tools, 42 CLI commands, on PyPI and in the MCP registry. |
+| **v1a, built** | Basic recall. Eight MCP tools, 43 CLI commands, on PyPI and in the MCP registry. |
 | **v1b, part built** | Causal typing and `trace_cause` shipped in 0.5.0. Multi hop associative retrieval has not: 259 questions no single fact answers score MRR 0.242 today, and that number is what the rest of v1b has to beat. |
 | **v1c, designed** | Consolidation: hot, consolidated and archived tiers, so retrieval cost stops tracking total facts written. Nothing implemented. |
 | **v1.1, planned** | Organisation wide tenancy: per agent, per team, or org wide graphs. |
