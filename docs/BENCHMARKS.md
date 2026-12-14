@@ -1035,3 +1035,43 @@ fixtures, degree-1 by construction. Excluding them, real agent memory reads
 check the feature is reachable in that run. One query settles it:
 `SELECT relation_type, count(*) FROM public.graph_edge GROUP BY 1`, plus a
 degree histogram.
+
+
+## Do agents reuse relation names for the same slot? 2026-12-14
+
+Supersession keyed on `(subject, relation)` retires an old value only when the
+new fact uses the same relation name. Relation names here are free text from
+the calling model, so this was measured before building on it (#298).
+
+**Where.** The maintainer's live store, read-only, two real user scopes:
+`user:ayush:agent:claude-code` and `user:ayush:shared`. `benchmark:scratch` and
+every other non-user scope are excluded. Live facts are `public.graph_edge`
+rows with `t_invalid IS NULL`; a subject is the start node.
+
+### 1. Mechanical counts, no judgement
+
+| scope | live facts | distinct names | used exactly once | after inflection | after inflection and `X_by` |
+|---|---:|---:|---:|---:|---:|
+| agent:claude-code | 509 | 302 | 231 (76.5%) | 289 | 280 |
+| shared | 493 | 334 | 271 (81.1%) | 323 | 313 |
+
+The two scopes together hold 582 distinct names over 1,002 facts.
+"After inflection" lowercases, splits on separators, drops a leading
+`is`/`was`/`has`, and strips simple suffixes, so `fixes`/`fixed`,
+`relates_to`/`related_to` and `blocked_by`/`was_blocked_by` collapse (13 classes
+covering 26 names, and 11 covering 22). Also dropping a trailing `_by` merges 18
+classes per scope, but those extra merges join a name to its **inverse**
+(`fixes`/`fixed_by`, `governs`/`governed_by`), which on one subject point in
+opposite directions, so the last column overstates what normalisation can
+safely do. Normalisation removes at most about 4% of the names; the scatter is
+in the vocabulary, not the spelling.
+
+Top 20 by count. claude-code: `fixes` 18, `decided` 15, `status` 12,
+`requires` 11, `uses` 9, `relates_to` 9, `governs` 8,
+`already_fixed_confirmed` 8, `implemented_in` 7, `added_to` 6, `blocked_by` 6,
+`caused_by` 6, `extends` 6, `constrains` 5, `implements` 5, `shipped` 5,
+`describes` 5, `gotcha` 5, `caused` 4, `fixed_by` 4. shared: `builds` 17,
+`describes` 16, `constrains` 11, `fixed` 8, `governs` 8, `blocks` 7,
+`lesson_from` 6, `part_of` 6, `applies_to` 5, `broke` 5, `governed_by` 4,
+`caused_bug_in` 4, `gotcha_in` 4, `guards` 4, `defines` 4, `led_to` 4,
+`demonstrates` 4, `targets` 3, `corrects` 3, `recurs_in` 3.
