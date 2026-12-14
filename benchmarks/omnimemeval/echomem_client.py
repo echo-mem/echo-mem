@@ -24,8 +24,6 @@ costs, and a number from this one should be reported as such.
 
 from __future__ import annotations
 
-import os
-
 from .base_client import env_int, env_str, require_env
 
 __all__ = ["EchoMemClient"]
