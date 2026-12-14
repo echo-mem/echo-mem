@@ -253,6 +253,13 @@ def declare(
             (group_id, relation_type, cardinality, declared_by),
         )
         declared = _existing(conn, group_id, relation_type)
+        # The row was inserted two statements ago in this transaction, so it
+        # is there; this says so to the type checker rather than letting
+        # `{**None}` fail at runtime if that ever stops being true.
+        if declared is None:
+            raise RuntimeError(
+                f"declared {relation_type!r} in {group_id!r} but cannot read it back"
+            )
         # In the same transaction as the row, so there is never a
         # declaration the audit trail does not know about. Only a NEW
         # declaration gets one: a repeat changed nothing and a refusal
