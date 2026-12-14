@@ -178,7 +178,10 @@ keeping readable, but no step depends on the previous one having committed.
 3. audit text:       before_fact, after_fact, resolution_detail nulled;
                      summary replaced; rows kept
 4. the content:      the AGE edges, then the nodes orphaned by them
-5. statistics:       the scope's lexical_term and lexical_scope rows
+5. statistics:       the scope's lexical_term and lexical_scope rows;
+                     on --whole-scope only, its relation_cardinality rows
+                     (declarations hold no fact text, so a --fact or
+                     --entity erasure leaves them governing what survives)
 6. the record:       erasure_event, status 'completed'
 ```
 

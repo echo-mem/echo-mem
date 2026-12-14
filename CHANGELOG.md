@@ -9,6 +9,145 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+**A changed value did not supersede: both employers stayed live.** Writing
+`Alice employed_by Acme` and then `Alice employed_by Globex` left both facts
+current, and every read returned both. A fact's identity is `(scope, source,
+target, relation_type)`, so a new target was a new fact rather than a new
+value of an old one (#256).
+
+The store cannot tell `employed_by` from `knows` by looking, because a
+relation name is free text from the calling model, so it is declared. A new
+MCP tool, `declare_relation(scope, relation_type, cardinality="single")`,
+records once per relation per scope that it holds one value per subject.
+**A write to a relation nobody declares does what it did before**: undeclared
+means multi-valued, which is what every relation was, and migration 0050 adds
+an empty `relation_cardinality` table and backfills nothing. One thing does
+change in every scope, declared or not, and it is a fix rather than a new
+behaviour: Echo Index now serves backdated writes, which it was missing. That
+has its own paragraph below.
+
+For a declared relation, `write_episode` now retires every live value the
+subject held, oldest first. Each is reported in `superseded` with
+`cardinality: "single"` and writes a `fact_superseded` audit entry carrying
+the retired text. Retired is not deleted: an `as_of` read still returns what
+was true then.
+
+Valid time decides, not arrival order. A fact whose `valid_from` is earlier
+than the current value's does not replace it. It is stored already closed at
+the moment the subject's next value began and reported in a new `backdated`
+key, present only when that happened. Recorded windows do not overlap: each
+value is true from its own `valid_from` until the next one's, in whatever
+order they were written, and a fact landing in the middle of recorded history
+ends the retired fact before it there, with an `invalidated` audit entry. On the fixture the issue asks for - one
+subject, one single-valued relation, revised 0 to 4 times - the store's
+current answer is the newest value and only it at every depth, in order and in
+every arrival order the suite tries; with no declaration the same fixture is
+right at depth 0 and holds every value live at depths 1 to 4, as before.
+
+`query_memory` gains `include_superseded` (default false, and then the answer
+is unchanged). When true, each returned fact of a single-valued relation
+carries `superseded`: the values it replaced, each with `retired_at` and
+`retired_on`. It is refused together with `as_of` or `known_at`.
+
+`echo-memory merge` no longer leaves two values on a single-valued relation
+when both nodes held one: the newer by valid time survives, and the other is
+retired at the instant the newer one began, with its own audit entry.
+
+A declaration refuses rather than guesses. Repeating one is a no-op; the
+opposite value is refused, naming who declared the existing one; and `single`
+is refused while any subject already holds several live values, listing them.
+A new declaration is written to the audit log as `relation_declared`.
+
+No MCP tool changes a declaration once made. An operator can take one back
+with a new command, `echo-memory relation revoke <name>` (`relation list`
+shows what is declared), which writes `relation_revoked`. **Revoking does not
+un-retire anything**: it changes what later writes do, and facts already
+retired stay retired. The CLI now has 43 commands.
+
+**Echo Index no longer serves a value retired by a backdated write.** This
+one is not limited to single-valued relations. The delta that reconciles a
+segment with later writes compared `t_valid` and `t_invalid` with the
+segment's watermark, and a watermark is a wall-clock instant. A write with a
+`valid_from` before the segment was built therefore fell outside both halves:
+the fact it retired kept being served by ranked reads and its replacement was
+never added, until an unrelated rebuild. True of every backdated supersession
+since `valid_from` shipped. The delta now compares `t_created` and
+`t_expired`, when the store itself changed. One consequence: the rule that an
+`as_of` at or before the watermark is answered by the segment alone is gone,
+because backdating made it false, so a historical read now takes the path a
+current read does: the epoch check, and the delta's round trip if the scope
+has changed since its build.
+
+What that costs, measured in review over 3,000 live facts and 300 warm reads,
+median / p95 in milliseconds, before and after:
+
+| read | before | after |
+|---|---|---|
+| current, index fresh | 0.61 / 0.71 | 0.60 / 0.64 |
+| `as_of`, scope unchanged since the build | 0.30 / 0.36 | 0.61 / 0.79 |
+| `as_of`, after a write | 0.30 / 0.32 | 1.07 / 1.45 |
+| `query_memory` end to end, `as_of` after a write | 4.57 / 7.61 | 5.25 / 9.55 |
+| `query_memory` end to end, current | 19.3 / 24.7 | 19.3 / 24.7 |
+
+Current reads are unchanged. A historical read pays for the check it used to
+skip, about 15% end to end once the scope has been written to. The "before"
+column for `as_of` is the cost of an answer that could be wrong.
+
+Limits, stated: `single` keys on a fact's source, so a relation written in
+either direction (`married_to`) is not eligible. It is last writer wins within
+valid time. It trusts entity resolution, so a mention resolved onto the wrong
+node now retires that node's value where it used to add a stray fact. A
+narrowing ("Boston", then "Back Bay") is treated as a replacement. A
+declaration cannot yet be made over data that already conflicts, because no
+tool retires a single fact by id. Two values with the same `valid_from`, to
+the second, are both true for one second: the earlier is closed a second
+after it opened, because an empty window is invisible to every `as_of` read.
+A merge reconciles the two nodes' live values and not their retired
+histories, which can still overlap. An episode that shortens an already
+retired fact's window discards that scope's Echo Index segment, since the
+delta cannot see such a change; reads take the SQL path until it is rebuilt.
+And `trace_cause` keeps the watermark test in one narrow case. It reads Echo
+Graph's CSR, and `index/graph_reader.py` decides freshness by the epoch for
+every CSR that records the epoch it was built from; only a legacy CSR with no
+`source_version` falls back to treating an `as_of` at or before its watermark
+as exact. For those, a backdated write can leave a historical traversal stale
+until the scope is rebuilt, which also brings the CSR up to date. Not changed
+here.
+
+Where this differs from the design in #256, each a decision and not an
+accident:
+
+1. `backdated` is a response key the issue does not name. Without it a caller
+   cannot tell that a fact it wrote was stored closed.
+2. Valid time is compared only across targets. A rewrite of the same value
+   with an earlier `valid_from` keeps the behaviour it had, as a correction to
+   one fact.
+3. A backdated fact closes at the next value's start, live or retired, where
+   the issue says the incumbent's. With one value in between they differ, and
+   the issue's rule overlaps.
+4. `include_superseded` hangs history off each live fact rather than adding
+   rows to the answer, is capped at 20 per fact, and is refused with `as_of`
+   or `known_at`.
+5. A whole-scope erasure removes a scope's declarations and redacts their
+   audit entries; a fact or entity erasure leaves both.
+6. Revocation, the two audit kinds and the Echo Index change are not in the
+   issue. They came from review.
+7. Signed exchange bundles do not carry declarations, and the in-process
+   `EchoMemory` client exposes neither the declaration nor
+   `include_superseded`.
+8. This ships ahead of its gate. The issue names entity-resolution precision
+   as the design's main risk and points at a measurement; the related
+   measurement of whether agents reuse a relation name for the same slot
+   (#298, written up in PR #302) came back at 0.190 [0.050, 0.353] against a
+   bar of 0.8. Supersession keyed on a relation name can only fire when the
+   name is reused, so at that rate a declaration will retire little until
+   agents are steered to the existing name (#301). It is safe to ship
+   regardless because nothing is declared by default: a write to an
+   undeclared relation is unchanged, and the only change that reaches every
+   scope is the Echo Index fix.
+
+The MCP server registers eight tools, up from seven. The seven that existed
+are unchanged in name and in every parameter they had.
 **Relation-name reuse was measured, and supersession needs an alias table first.**
 On the maintainer's live store, of the subject slots holding two or more
 facts only 0.190 [0.050, 0.353] used one relation name throughout; the rule

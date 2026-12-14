@@ -1,6 +1,6 @@
 # The MCP surface
 
-The engine registers seven MCP tools over stdio. The hosted endpoint serves a
+The engine registers eight MCP tools over stdio. The hosted endpoint serves a
 subset of them, named below rather than counted: this document lives in the
 engine, and the engine cannot read the cloud repository to check a figure about
 it. A number nothing can verify is the kind this project keeps having to
@@ -98,12 +98,51 @@ with no exception:
 Check `stored` on every call. This is the single most common way a caller
 believes it has written something it has not.
 
+**What a write retires.** A fact's identity is `(scope, source, target,
+relation_type)`. Writing the same four again with different text supersedes:
+the old fact is closed, not deleted, and comes back in `superseded` as
+`{fact_id, replaced, with}`. A different `target` is a different fact, so
+`Alice employed_by Acme` followed by `Alice employed_by Globex` leaves **both
+live** unless `employed_by` has been declared single-valued in that scope with
+[`declare_relation`](#declare_relation). Once it has:
+
+- The new value retires every live value the subject held for that relation.
+  Each one is in `superseded` with `cardinality: "single"`, and each writes a
+  `fact_superseded` audit entry carrying the retired text.
+- **Valid time decides, not arrival order.** A fact may carry `valid_from`
+  (unix seconds; absent means now). One whose `valid_from` is earlier than the
+  current value's does not replace it. It is stored already closed at the
+  moment the subject's next value began, returned by an `as_of` read inside
+  that window and by no current read, and reported in `backdated` as
+  `{fact_id, fact, valid_until, current_fact_id, current}`. `stored` is true:
+  the fact was written. It is not the current value, and `backdated` is how
+  the response says so.
+- **Windows do not overlap.** Each value is true from its own `valid_from`
+  until the next one's, whatever order they were written in. A fact landing in
+  the middle of recorded history ends the already retired fact before it at
+  that instant, with an `invalidated` audit entry, since that fact is in no
+  `superseded` list.
+- **A tie costs one second.** Two values with the same instant fall back to
+  arrival order, and the earlier is closed one second after it opened rather
+  than at the instant it opened: an empty window is invisible to every `as_of`
+  read, so the value would not have been retired, it would have vanished. For
+  that one second both are true. Two values of one single-valued relation in
+  one episode tie this way; the last in the list is current.
+- Rewriting the same value (same target, new text) supersedes exactly as it
+  does on an undeclared relation.
+- An exact restatement is still `restated`, including a re-sent backdated
+  fact.
+
+The rule is last writer wins within valid time, and it trusts entity
+resolution: a mention resolved onto the wrong node retires that node's value,
+where on an undeclared relation it would only have added a stray fact.
+
 ### `query_memory`
 
 | | |
 |---|---|
 | required | `scope` |
-| optional | `query`, `top_k` (10), `digest` (false), `as_of`, `about` |
+| optional | `query`, `top_k` (10), `digest` (false), `as_of`, `known_at`, `about`, `include_superseded` (false) |
 
 Vector and lexical channels fused by reciprocal rank. `digest: true` ignores
 `query` and returns the most recently valid facts instead of ranking — an
@@ -113,6 +152,17 @@ opt-in "catch me up", never automatic.
 `t_valid <= as_of` and the fact not yet superseded. This is the capability most
 competitors do not have, and it is why a retracted claim stops being returned
 without anything being deleted.
+
+`include_superseded: true` adds history to the answer without changing the
+answer. Each returned fact of a relation declared single-valued gains
+`superseded`: the facts that used to hold that value for the same subject,
+newest retirement first, as `{fact_id, fact, value, valid_from, retired_at,
+retired_on}`. `retired_at` is the unix second the value stopped being true and
+`retired_on` the same instant as a UTC date. At most 20 per fact, with
+`superseded_omitted` counting the rest. The retired facts are not candidates:
+they take no slot in `top_k` and are never ranked. A fact of an undeclared
+relation gains nothing. It is refused together with `as_of` or `known_at`,
+which already answer the past.
 
 **`query_memory` has no entity scoping.** `about` filters by entity where
 supported; there is no parameter that restricts a read to one subject the way
@@ -158,6 +208,68 @@ returned, so it cannot be used to manufacture evidence that memory helped.
 | optional | `since` |
 
 Every mutation, hash-chained.
+
+### `declare_relation`
+
+| | |
+|---|---|
+| required | `scope`, `relation_type` |
+| optional | `cardinality` (`"single"`) |
+
+Declares how many values a relation holds per subject in one scope:
+`"single"` or `"multi"`. It is what makes a changed value retire the old one;
+see *What a write retires* under `write_episode`. An undeclared relation is
+multi-valued, which is what every relation was before this tool existed.
+
+The subject is a fact's `source` and the value its `target`: one live
+`employed_by` fact per person, not one per company. **A relation written in
+either direction is not eligible.** `married_to` has no fixed subject end, so
+`Alice married_to Bob` and `Carol married_to Alice` are two subjects and
+neither retires the other. Declare `single` only for a relation always
+written subject first.
+
+It returns `{declared, relation_type, cardinality, declared_by, declared_at,
+unchanged}`. `declared_by` is the server's own agent id, not something the
+caller passes. Three outcomes are not a new declaration:
+
+- **Repeated.** The same value again is a no-op: `unchanged: true`, and the
+  original declarer is kept.
+- **Conflicting.** The other value is refused with `declared: false` and
+  `existing` naming who declared it and when. No tool changes a declaration:
+  flipping one changes what every later write retires. An operator can
+  revoke it; see below.
+- **Over conflicting data.** `single` is refused while any subject already
+  holds more than one live value, with `conflicts` listing up to 20 subjects
+  as `{subject, node_id, values: [{fact_id, value, fact, valid_from}]}` and
+  `n_subjects` giving the true count. Nothing is retired on the caller's
+  behalf, and there is not yet a tool that retires a single fact by id.
+
+A new declaration writes a `relation_declared` entry to the audit log. A
+repeat and a refusal write nothing.
+
+Declaring is deliberate, and this tool is reachable from a prompt. It deletes
+nothing - a retired fact stays readable through `as_of`, `include_superseded`
+and the audit log - but a relation wrongly declared `single` will retire a
+live value on the next write to it.
+
+**Undoing one is an operator's command, not a tool:**
+
+```bash
+echo-memory --scope shared relation list
+echo-memory --scope shared relation revoke employed_by
+```
+
+`revoke` returns the relation to undeclared and writes a `relation_revoked`
+audit entry naming who revoked it, who had declared it and when. From then on
+a new value no longer retires the old one. **It does not un-retire anything.**
+Facts the declaration already retired stay retired: the store cannot tell a
+value a wrong declaration retired from one a right declaration would have.
+`relation list` counts them, the audit log names each, and writing a value
+again makes it current. No MCP tool reaches `revoke`, because a tool that
+revoked would be the refused flip in two calls.
+
+It is not among the tools listed under *What the hosted endpoint serves*
+below, and stays off that list until the hosted service registers it.
 
 ### `pending_documents` and `mark_ingested`
 

@@ -9,6 +9,7 @@ import math
 import os
 import re
 import time
+from datetime import UTC, datetime
 from typing import NamedTuple
 
 import numpy as np
@@ -101,7 +102,7 @@ def _listing(query: str | None, digest: bool, about: list[str] | None) -> bool:
 def _validate(
     query: str | None, top_k: int, digest: bool, as_of: int | None = None,
     about: list[str] | None = None, known_at: int | None = None,
-    lexical_only: bool = False,
+    lexical_only: bool = False, include_superseded: bool = False,
 ) -> None:
     # A query is required unless something else says WHICH facts. A digest
     # says "all of them, newest first"; `about` says "these entities'".
@@ -114,6 +115,18 @@ def _validate(
         # Refused rather than ignored. lexical_only ranks by full text search,
         # and there is no text to search for.
         raise ValidationError("lexical_only needs a query")
+    if include_superseded and (as_of is not None or known_at is not None):
+        # Refused rather than given a meaning nobody chose. `include_superseded`
+        # hangs the values a single-valued relation USED to hold off the one
+        # it holds now. An as_of or known_at answer has no "now" to hang them
+        # from: its facts are whatever was live at that instant, and "retired"
+        # relative to a past instant is a different list from "retired". The
+        # caller already has the tool for the past, which is as_of itself.
+        raise ValidationError(
+            "include_superseded describes the current value's history, so it "
+            "cannot be combined with as_of or known_at. Ask as_of for what "
+            "was true at an instant."
+        )
     if not isinstance(top_k, int) or top_k < 1:
         raise ValidationError(f"top_k must be a positive integer, got {top_k!r}")
     if top_k > MAX_TOP_K:
@@ -1238,6 +1251,81 @@ def _fetch_facts(conn, group_id: str, edge_ids: list[str]) -> dict[str, dict]:
     }
 
 
+#: How many retired values `include_superseded` hangs off one fact, newest
+#: first. A value revised weekly for two years is a hundred rows on every
+#: read of one fact, and the caller asked a question, not for the log;
+#: `superseded_omitted` says how many older ones were left out, and
+#: `get_audit_log` has all of them.
+MAX_SUPERSEDED = 20
+
+
+def _attach_superseded(conn, group_id: str, facts: list[dict]) -> None:
+    """Hang each returned fact's retired predecessors off it, in place.
+
+    Only for a relation this scope declared single-valued
+    (`graph/cardinality.py`), because only there is "the value this replaced"
+    a defined thing: every other fact of the same (source, relation) that has
+    since been retired, whatever its target. For an undeclared relation two
+    facts with different targets are two facts, neither the other's history,
+    and nothing is attached.
+
+    Each entry carries `retired_at`, the instant the value stopped being
+    true (`t_invalid`, unix seconds like `as_of`), and `retired_on`, the same
+    instant as a UTC date for a caller that is going to show it to somebody.
+    Newest retirement first.
+
+    Only onto a fact that is itself live. This runs on current-time answers
+    alone - `_validate` refuses the combination with `as_of` and `known_at` -
+    and the predicate is repeated in the statement so that stays true of the
+    SQL and not only of its one caller.
+
+    A key is added only to a fact that has history. A fact with none looks
+    exactly as it does without the flag.
+    """
+    if not facts:
+        return
+    rows = conn.execute(
+        """SELECT e.edge_id::text, f.edge_id::text, f.fact, t.name,
+                  f.t_valid, f.t_invalid
+             FROM public.graph_edge e
+             JOIN public.relation_cardinality rc
+               ON rc.group_id = e.group_id
+              AND rc.relation_type = e.relation_type
+              AND rc.cardinality = 'single'
+             JOIN public.graph_edge f
+               ON f.group_id = e.group_id
+              AND f.start_id = e.start_id
+              AND f.relation_type = e.relation_type
+              AND f.t_invalid IS NOT NULL
+              AND f.edge_id <> e.edge_id
+             JOIN public.graph_node t ON t.node_id = f.end_id
+            WHERE e.group_id = %s
+              AND e.edge_id = ANY(%s::text[]::bigint[])
+              AND e.t_invalid IS NULL
+            ORDER BY e.edge_id, f.t_invalid DESC, f.edge_id DESC""",
+        (group_id, [f["fact_id"] for f in facts]),
+    ).fetchall()
+    history: dict[str, list[dict]] = {}
+    for current_id, old_id, text, value, t_valid, t_invalid in rows:
+        history.setdefault(current_id, []).append({
+            "fact_id": old_id,
+            "fact": text,
+            "value": value,
+            "valid_from": int(t_valid),
+            "retired_at": int(t_invalid),
+            "retired_on": datetime.fromtimestamp(
+                int(t_invalid), tz=UTC
+            ).date().isoformat(),
+        })
+    for fact in facts:
+        retired = history.get(fact["fact_id"])
+        if not retired:
+            continue
+        fact["superseded"] = retired[:MAX_SUPERSEDED]
+        if len(retired) > MAX_SUPERSEDED:
+            fact["superseded_omitted"] = len(retired) - MAX_SUPERSEDED
+
+
 def _provenance(raw, agent_id, project) -> dict | None:
     """Attribution belongs inside `provenance` rather than beside it: session and
     episode already live there, and a caller asking "where did this come from?"
@@ -1382,6 +1470,7 @@ def query_memory(
     trust: bool | None = None, lessons: bool | None = None,
     use_paths: bool | None = None, path_weight: float | None = None,
     path_depth: int | None = None,
+    include_superseded: bool = False,
 ) -> dict:
     """top_k has no default here: DEFAULT_TOP_K=10 is applied at the MCP tool
     schema layer (PR5), which is the natural place to declare it, rather
@@ -1428,6 +1517,7 @@ def query_memory(
         _validate(
             query, top_k, digest, as_of, about,
             known_at=known_at, lexical_only=lexical_only,
+            include_superseded=include_superseded,
         )
     except ValidationError as e:
         log_query_memory(
@@ -1767,6 +1857,12 @@ def query_memory(
         facts, similarity, set(vector_ids), set(lexical_ids), set(graph_ids),
         set(path_ids),
     )
+    # After ranking and never part of it. The retired values ride on the
+    # fact that replaced them; they are not candidates, take no slot in
+    # top_k, and cannot push a live fact out of the answer. Off unless asked
+    # for, and then one statement over at most top_k ids.
+    if include_superseded:
+        _attach_superseded(conn, group_id, facts)
 
     log_query_memory(
         _logger,
