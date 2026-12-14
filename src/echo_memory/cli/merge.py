@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import time
 
+from echo_memory.graph import cardinality
 from echo_memory.graph import epoch as graph_epoch
 from echo_memory.infra.graphlock import require_transaction
 
@@ -65,10 +66,41 @@ def _identity(conn, group_id: str, node_id: str) -> tuple[str, list[str]] | None
     return row[0], list(row[1])
 
 
+#: Why a merge retired a fact. Two reasons, and the audit row says which.
+IDENTICAL = "identical"
+SINGLE_VALUED = "single_valued"
+
+
 def _retire_collisions(
-    conn, group_id: str, now: int, *, keep_id: int, drop_id: int | None = None
-) -> list[tuple[str, str]]:
-    """Retire the older of any two live edges a merge has made identical.
+    conn, group_id: str, now: int, *, keep_id: int, drop_id: int | None = None,
+    single_valued: frozenset[str] = frozenset(),
+) -> list[tuple[str, str, str]]:
+    """Retire the older of any live edges a merge has made rivals.
+
+    Returns `(edge_id, fact_text, reason)` for each one retired.
+
+    Two ways a merge produces rivals, and the second is the newer.
+
+    IDENTICAL. Two live edges of one kind between the same two nodes, which
+    `graph_edge_active_uniq` refuses; the rest of this docstring is about
+    that case and predates the other.
+
+    SINGLE_VALUED. The survivor and the dropped node each hold a live value
+    of a relation this scope declared single-valued (`graph/cardinality.py`):
+    Alice employed_by Globex, "Alice S." employed_by Acme. The targets
+    differ, so the unique index has no objection and the merged entity would
+    hold two employers - the state a `single` declaration is refused over,
+    reached through the one operation that moves edges without going through
+    `write_episode`. For such a relation the key drops the target, so the
+    two meet in one group and the same rule picks between them: the newer by
+    `t_valid` survives, ties broken on edge id. That is the write path's
+    rule, valid time rather than arrival order, applied to two facts that
+    only became rivals now.
+
+    Only on the surviving node's outgoing edges. Grouping the whole scope
+    without the target would also retire a second live value on some
+    unrelated subject, if one existed, under an audit row blaming a merge
+    that never touched it.
 
     `graph_edge_active_uniq` is UNIQUE (group_id, start_id, end_id,
     relation_type) WHERE t_invalid IS NULL: at most one live edge of a kind
@@ -109,14 +141,17 @@ def _retire_collisions(
         """Where this endpoint will point once the merge has run."""
         return keep_id if drop_id is not None and node_id == drop_id else node_id
 
-    by_key: dict[tuple[int, int, str], list[tuple[int, int, str]]] = {}
+    by_key: dict[tuple[int, int | None, str], list[tuple[int, int, str]]] = {}
     for edge_id, start, end, rel, t_valid, fact_text in rows:
-        by_key.setdefault((after(start), after(end), rel), []).append(
-            (t_valid, edge_id, fact_text)
-        )
+        # The value is the target, so for a single-valued relation on the
+        # merged entity the target is left out of the key. `None` cannot
+        # collide with a node id.
+        merged_value = rel in single_valued and after(start) == keep_id
+        key = (after(start), None if merged_value else after(end), rel)
+        by_key.setdefault(key, []).append((t_valid, edge_id, fact_text))
 
-    retired: list[tuple[str, str]] = []
-    for members in by_key.values():
+    retired: list[tuple[str, str, str]] = []
+    for key, members in by_key.items():
         if len(members) < 2:
             continue
         # Newest first; the head survives and everything behind it retires.
@@ -146,7 +181,9 @@ def _retire_collisions(
                     WHERE edge_id = %s""",
                 (instant, now, edge_id),
             )
-            retired.append((str(edge_id), fact_text))
+            retired.append(
+                (str(edge_id), fact_text, IDENTICAL if key[1] is not None else SINGLE_VALUED)
+            )
     return retired
 
 
@@ -241,7 +278,11 @@ def merge(conn, group_id: str, session_id: str, keep_id: str, drop_id: str) -> d
         # is about to run so it can key on where each endpoint WILL point.
         now = int(time.time())
         retired = _retire_collisions(
-            conn, group_id, now, keep_id=int(keep_id), drop_id=int(drop_id)
+            conn, group_id, now, keep_id=int(keep_id), drop_id=int(drop_id),
+            # Read under the advisory lock above, which `cardinality.declare`
+            # also takes, so a declaration cannot land between this read and
+            # the repointing below.
+            single_valued=cardinality.single_relations(conn, group_id),
         )
         # One audit row per fact this retired, and NOT folded into the single
         # `entity_resolved` entry below. A fact retired by a merge is a
@@ -249,7 +290,13 @@ def merge(conn, group_id: str, session_id: str, keep_id: str, drop_id: str) -> d
         # merge that silently retired a claim and recorded only "entities merged"
         # would leave the fact's disappearance unexplained in the only record
         # that could explain it. `attestation._explain` reads these.
-        for edge_id, text in retired:
+        for edge_id, text, reason in retired:
+            why = (
+                "another live fact of the same kind already joined these entities"
+                if reason == IDENTICAL
+                else "the merged entity held a newer value of a relation "
+                     "declared single-valued in this scope"
+            )
             conn.execute(
                 """INSERT INTO public.audit_entry
                        (group_id, session_id, mutation_type, affected_edge_ids,
@@ -257,11 +304,7 @@ def merge(conn, group_id: str, session_id: str, keep_id: str, drop_id: str) -> d
                    VALUES (%s, %s, 'fact_superseded', %s::text[]::bigint[], %s, %s)""",
                 (
                     group_id, session_id, [edge_id], text,
-                    (
-                        f"retired by the merge of {drop_name!r} into "
-                        f"{keep_name!r}: another live fact of the same kind "
-                        f"already joined these entities"
-                    ),
+                    f"retired by the merge of {drop_name!r} into {keep_name!r}: {why}",
                 ),
             )
 
