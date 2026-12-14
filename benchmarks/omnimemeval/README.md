@@ -1,0 +1,79 @@
+# OmniMemEval adapter
+
+[OmniMemEval](https://github.com/MemTensor/OmniMemEval) is the only harness that
+runs memory backends through one answerer and one grader, so it is the only
+place a reader can compare us with Mem0, Zep, Supermemory, Letta, Cognee and a
+dozen others without reconciling four protocols first. Nineteen systems are in
+its table. We are not, and that is the gap this directory exists to close.
+
+`echomem_client.py` is the adapter. It lives here rather than only in a fork so
+that it is reviewed with the engine it calls, and so a change to
+`write_episode` or `query_memory` breaks something a reader of this repo can
+see.
+
+## Applying it
+
+The harness loads backends from its own tree, so the adapter has to be copied
+in and registered:
+
+```sh
+git clone https://github.com/MemTensor/OmniMemEval.git
+cp benchmarks/omnimemeval/echomem_client.py OmniMemEval/scripts/client_factory/
+```
+
+Then two one-line edits inside the clone:
+
+- `scripts/client_factory/registry.py`, in `_LIB_CLIENT_REGISTRY`:
+  `"echomem": ("echomem_client", "EchoMemClient"),`
+- `scripts/utils/ingest_helpers.py`, add `"echomem"` to `_CHAT_TIME_LIBS`, so
+  each turn arrives with its `chat_time`.
+
+Search needs no entry: `generic_text_search` is the default dispatch and
+`search()` returns the newline-joined string it expects.
+
+## Running it
+
+```sh
+export ECHO_MEMORY_DATABASE_URL=postgresql://...   # a scratch database, never the live store
+export ECHO_MEMORY_USER_ID=bench ECHO_MEMORY_AGENT_ID=omnimemeval
+echo-memory init-db
+```
+
+The harness's published protocol is `gpt-4.1-mini-2025-04-14` answering and
+`gpt-4o-mini-2024-07-18` grading. Match it exactly or the number is not
+comparable to the table.
+
+## Two things to state with any number this produces
+
+**This measures the retrieval configuration, not the extraction one.** Echo
+Mem's server never calls a model: in production the calling agent supplies the
+entities and facts as part of a turn it was taking anyway. A benchmark harness
+has no agent, so the adapter stores each turn verbatim as one fact and
+retrieves over those. That is a faithful run of the write path and it costs
+zero model calls, but it is not the same system as Echo Mem holding
+agent-extracted facts, and the two have different recall. Publishing a number
+from one while marketing the other is the mismatch that has already forced a
+public correction elsewhere in this field.
+
+**The embedder is a known ceiling.** `LocalEmbedder` defaults to
+`all-MiniLM-L6-v2`, whose effective rank on the author's store is 43 of 384.
+Any score here is bounded by that, and the bound is ours, not the harness's.
+
+## Measured locally, 12 December 2026
+
+Against a fresh scratch database on PostgreSQL 17:
+
+| | |
+|---|---|
+| Write throughput, steady state | 34 ms/turn, 29 turns/s |
+| First call | ~1.8 s, the one-time `LocalEmbedder` model load |
+| Model calls at write | 0 |
+| User isolation | verified both directions, no leakage |
+| `delete_all` | verified, scope returns empty |
+
+Throughput decays as the store grows (29 ms to 129 ms across 1,057 to 24,054
+nodes, `docs/BENCHMARKS.md`), so size a full run from the upper figure.
+
+`drop_scope` has no guard on the scope name: it deletes whatever it is handed.
+The `omnimemeval:` prefix the adapter puts on every scope is the only thing
+separating `delete_all` from a real store, so keep it.
