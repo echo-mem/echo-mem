@@ -112,12 +112,22 @@ live** unless `employed_by` has been declared single-valued in that scope with
 - **Valid time decides, not arrival order.** A fact may carry `valid_from`
   (unix seconds; absent means now). One whose `valid_from` is earlier than the
   current value's does not replace it. It is stored already closed at the
-  moment the current value took over, returned by an `as_of` read inside that
-  window and by no current read, and reported in `backdated` as
+  moment the subject's next value began, returned by an `as_of` read inside
+  that window and by no current read, and reported in `backdated` as
   `{fact_id, fact, valid_until, current_fact_id, current}`. `stored` is true:
   the fact was written. It is not the current value, and `backdated` is how
-  the response says so. Two values with the same instant fall back to arrival
-  order.
+  the response says so.
+- **Windows do not overlap.** Each value is true from its own `valid_from`
+  until the next one's, whatever order they were written in. A fact landing in
+  the middle of recorded history ends the already retired fact before it at
+  that instant, with an `invalidated` audit entry, since that fact is in no
+  `superseded` list.
+- **A tie costs one second.** Two values with the same instant fall back to
+  arrival order, and the earlier is closed one second after it opened rather
+  than at the instant it opened: an empty window is invisible to every `as_of`
+  read, so the value would not have been retired, it would have vanished. For
+  that one second both are true. Two values of one single-valued relation in
+  one episode tie this way; the last in the list is current.
 - Rewriting the same value (same target, new text) supersedes exactly as it
   does on an undeclared relation.
 - An exact restatement is still `restated`, including a re-sent backdated
@@ -226,17 +236,37 @@ caller passes. Three outcomes are not a new declaration:
   original declarer is kept.
 - **Conflicting.** The other value is refused with `declared: false` and
   `existing` naming who declared it and when. No tool changes a declaration:
-  flipping one changes what every later write retires.
+  flipping one changes what every later write retires. An operator can
+  revoke it; see below.
 - **Over conflicting data.** `single` is refused while any subject already
   holds more than one live value, with `conflicts` listing up to 20 subjects
   as `{subject, node_id, values: [{fact_id, value, fact, valid_from}]}` and
   `n_subjects` giving the true count. Nothing is retired on the caller's
   behalf, and there is not yet a tool that retires a single fact by id.
 
-Declaring is deliberate and hard to undo, and this tool is reachable from a
-prompt. It deletes nothing - a retired fact stays readable through `as_of`,
-`include_superseded` and the audit log - but a relation wrongly declared
-`single` will retire a live value on the next write to it.
+A new declaration writes a `relation_declared` entry to the audit log. A
+repeat and a refusal write nothing.
+
+Declaring is deliberate, and this tool is reachable from a prompt. It deletes
+nothing - a retired fact stays readable through `as_of`, `include_superseded`
+and the audit log - but a relation wrongly declared `single` will retire a
+live value on the next write to it.
+
+**Undoing one is an operator's command, not a tool:**
+
+```bash
+echo-memory --scope shared relation list
+echo-memory --scope shared relation revoke employed_by
+```
+
+`revoke` returns the relation to undeclared and writes a `relation_revoked`
+audit entry naming who revoked it, who had declared it and when. From then on
+a new value no longer retires the old one. **It does not un-retire anything.**
+Facts the declaration already retired stay retired: the store cannot tell a
+value a wrong declaration retired from one a right declaration would have.
+`relation list` counts them, the audit log names each, and writing a value
+again makes it current. No MCP tool reaches `revoke`, because a tool that
+revoked would be the refused flip in two calls.
 
 It is not among the tools listed under *What the hosted endpoint serves*
 below, and stays off that list until the hosted service registers it.

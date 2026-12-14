@@ -31,8 +31,11 @@ was true then.
 
 Valid time decides, not arrival order. A fact whose `valid_from` is earlier
 than the current value's does not replace it. It is stored already closed at
-the moment the current value took over and reported in a new `backdated` key,
-present only when that happened. On the fixture the issue asks for - one
+the moment the subject's next value began and reported in a new `backdated`
+key, present only when that happened. Recorded windows do not overlap: each
+value is true from its own `valid_from` until the next one's, in whatever
+order they were written, and a fact landing in the middle of recorded history
+ends the retired fact before it there, with an `invalidated` audit entry. On the fixture the issue asks for - one
 subject, one single-valued relation, revised 0 to 4 times - the store's
 current answer is the newest value and only it at every depth, in order and in
 every arrival order the suite tries; with no declaration the same fixture is
@@ -44,13 +47,33 @@ carries `superseded`: the values it replaced, each with `retired_at` and
 `retired_on`. It is refused together with `as_of` or `known_at`.
 
 `echo-memory merge` no longer leaves two values on a single-valued relation
-when both nodes held one: the newer by valid time survives and the other is
-retired with its own audit entry.
+when both nodes held one: the newer by valid time survives, and the other is
+retired at the instant the newer one began, with its own audit entry.
 
 A declaration refuses rather than guesses. Repeating one is a no-op; the
 opposite value is refused, naming who declared the existing one; and `single`
 is refused while any subject already holds several live values, listing them.
-No tool changes a declaration once made.
+A new declaration is written to the audit log as `relation_declared`.
+
+No MCP tool changes a declaration once made. An operator can take one back
+with a new command, `echo-memory relation revoke <name>` (`relation list`
+shows what is declared), which writes `relation_revoked`. **Revoking does not
+un-retire anything**: it changes what later writes do, and facts already
+retired stay retired. The CLI now has 43 commands.
+
+**Echo Index no longer serves a value retired by a backdated write.** This
+one is not limited to single-valued relations. The delta that reconciles a
+segment with later writes compared `t_valid` and `t_invalid` with the
+segment's watermark, and a watermark is a wall-clock instant. A write with a
+`valid_from` before the segment was built therefore fell outside both halves:
+the fact it retired kept being served by ranked reads and its replacement was
+never added, until an unrelated rebuild. True of every backdated supersession
+since `valid_from` shipped. The delta now compares `t_created` and
+`t_expired`, when the store itself changed. One consequence: the rule that an
+`as_of` at or before the watermark is answered by the segment alone is gone,
+because backdating made it false, so a historical read of a scope that has
+changed since its build now takes the delta's round trip. That cost is not
+measured. A scope that has not changed is still answered by its segment alone.
 
 Limits, stated: `single` keys on a fact's source, so a relation written in
 either direction (`married_to`) is not eligible. It is last writer wins within
@@ -58,12 +81,38 @@ valid time. It trusts entity resolution, so a mention resolved onto the wrong
 node now retires that node's value where it used to add a stray fact. A
 narrowing ("Boston", then "Back Bay") is treated as a replacement. A
 declaration cannot yet be made over data that already conflicts, because no
-tool retires a single fact by id. And a write that retires a value with a
-`valid_from` older than a scope's Echo Index segment is not seen by that
-segment until its next rebuild: the retired value keeps being served by
-ranked reads and the replacement does not appear. That last one predates
-this change - it is true of any backdated supersession since `valid_from`
-shipped - and is not fixed here.
+tool retires a single fact by id. Two values with the same `valid_from`, to
+the second, are both true for one second: the earlier is closed a second
+after it opened, because an empty window is invisible to every `as_of` read.
+A merge reconciles the two nodes' live values and not their retired
+histories, which can still overlap. An episode that shortens an already
+retired fact's window discards that scope's Echo Index segment, since the
+delta cannot see such a change; reads take the SQL path until it is rebuilt.
+And `trace_cause` reads Echo Graph's CSR, which still treats an `as_of` at or
+before its watermark as exact. By the reasoning above that is no longer safe
+after a backdated write; it has not been measured and is not changed here.
+
+Where this differs from the design in #256, each a decision and not an
+accident:
+
+1. `backdated` is a response key the issue does not name. Without it a caller
+   cannot tell that a fact it wrote was stored closed.
+2. Valid time is compared only across targets. A rewrite of the same value
+   with an earlier `valid_from` keeps the behaviour it had, as a correction to
+   one fact.
+3. A backdated fact closes at the next value's start, live or retired, where
+   the issue says the incumbent's. With one value in between they differ, and
+   the issue's rule overlaps.
+4. `include_superseded` hangs history off each live fact rather than adding
+   rows to the answer, is capped at 20 per fact, and is refused with `as_of`
+   or `known_at`.
+5. A whole-scope erasure removes a scope's declarations and redacts their
+   audit entries; a fact or entity erasure leaves both.
+6. Revocation, the two audit kinds and the Echo Index change are not in the
+   issue. They came from review.
+7. Signed exchange bundles do not carry declarations, and the in-process
+   `EchoMemory` client exposes neither the declaration nor
+   `include_superseded`.
 
 The MCP server registers eight tools, up from seven. The seven that existed
 are unchanged in name and in every parameter they had.
