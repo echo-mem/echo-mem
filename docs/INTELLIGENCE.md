@@ -29,7 +29,7 @@ Two things to know before any of the rest.
 reach a read until an operator turns them on. The full list is in
 [Environment variables](#environment-variables).
 
-**None of the six is an MCP tool.** The eight MCP tools are unchanged by them. The
+**None of the six is an MCP tool.** The nine MCP tools are unchanged by them. The
 reporting door is a function the hosted service calls, the exchange surface is
 `echo-memory exchange` on the command line, and the retrieval additions are
 parameters on existing Python functions. `cli/forget.py` records the reasoning

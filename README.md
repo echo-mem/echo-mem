@@ -208,7 +208,7 @@ the scope being readable from then on; it cannot recall facts already returned
 into an agent's context, which is a property of having handed data over rather
 than a gap, and `exchange export` says so before it writes anything.
 
-### The eight MCP tools
+### The nine MCP tools
 
 | Tool | What it does |
 |---|---|
@@ -218,6 +218,7 @@ than a gap, and `exchange export` says so before it writes anything.
 | `record_recall_save` | Mark that a recalled fact saved re explaining something. Refuses a fact no read returned. |
 | `get_audit_log` | Every change to memory, with a plain language reason. |
 | `declare_relation` | Declare that a relation holds one value per subject in a scope, so a new value retires the old one. Undeclared relations keep every value. Refused over data that already holds two. |
+| `alias_relation` | Declare that two relation names are the same slot in a scope, so a value under either retires the value under the other. Refused if it would make a chain, or two live values of one slot. |
 | `pending_documents` | Memory files this project wrote that the graph has not heard about. |
 | `mark_ingested` | Close one of those out. |
 
@@ -407,8 +408,8 @@ and `ECHO_MEMORY_LESSONS` both default off.
 Two have a command: `echo-memory exchange` and `echo-memory trust`. This line used to say
 exchange was the only one, while the table two rows above named `echo-memory trust` in its
 own description. This release registers
-exactly 8 MCP tools: the seven 0.5.7 had, unchanged in name and in every parameter they
-had then, plus `declare_relation`. None of the six capabilities above is among them, so
+exactly 9 MCP tools: the seven 0.5.7 had, unchanged in name and in every parameter they
+had then, plus `declare_relation` and `alias_relation`. None of the six capabilities above is among them, so
 nothing above reaches an
 agent until something calls it: your own code, a future command, or the hosted service.
 The event door in particular is an acceptance policy and an inbox, not a socket; a CI job
@@ -528,7 +529,7 @@ echo-memory install [path]         # one project: MCP config plus a skill, commi
 
 `adopt` shows the diff before writing anything.
 
-[`docs/MCP.md`](docs/MCP.md) is the tool reference: all eight schemas read from the live
+[`docs/MCP.md`](docs/MCP.md) is the tool reference: all nine schemas read from the live
 registry, which five the hosted endpoint serves and why two of the others cannot be, and the
 Claude Desktop config shape, which differs from every other client's and used to be
 written wrongly without saying so. For an agent that does not speak MCP at all, see
@@ -652,7 +653,7 @@ and the v1a to v1b plan.
 
 | | |
 |---|---|
-| **v1a, built** | Basic recall. Eight MCP tools, 43 CLI commands, on PyPI and in the MCP registry. |
+| **v1a, built** | Basic recall. Nine MCP tools, 43 CLI commands, on PyPI and in the MCP registry. |
 | **v1b, part built** | Causal typing and `trace_cause` shipped in 0.5.0. Multi hop associative retrieval has not: 259 questions no single fact answers score MRR 0.242 today, and that number is what the rest of v1b has to beat. |
 | **v1c, designed** | Consolidation: hot, consolidated and archived tiers, so retrieval cost stops tracking total facts written. Nothing implemented. |
 | **v1.1, planned** | Organisation wide tenancy: per agent, per team, or org wide graphs. |

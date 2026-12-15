@@ -209,7 +209,7 @@ def test_the_readme_table_lists_exactly_the_registered_tools():
     count check.
     """
     text = (ROOT / "README.md").read_text()
-    section = text[text.index("### The eight MCP tools") :]
+    section = text[text.index("### The nine MCP tools") :]
     section = section[: section.index("\n## ")]
 
     listed = set(re.findall(r"^\| `(\w+)` \|", section, re.MULTILINE))

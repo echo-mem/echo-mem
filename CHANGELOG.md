@@ -9,6 +9,7 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+- **A writer can declare two relation names the same slot** (`alias_relation`, the ninth MCP tool; #301). `alias_relation(scope, alias, canonical)` says `alias` is another name for `canonical`, and a single-valued key reads through it: once `canonical` is declared single, a value written under either name retires the live value under the other. Facts keep the name they were written with. Aliases are one step deep (a chain is refused, naming the name to use), cardinality lives on the canonical (`declare_relation` refuses an alias name, and an alias with its own declaration is refused), and an alias over a single-valued canonical is refused while a subject would hold two live values of the joined slot. Entity merge and `include_superseded` read through aliases too. Undoing one is an operator command, `echo-memory relation unalias`, which un-retires nothing; `relation aliases` lists them. Both acts are audited (`relation_aliased`, `relation_unaliased`), and a whole-scope erasure removes a scope's aliases. Migration 0051 adds the `relation_alias` table. `relation_hints` now names `alias_relation`, and is silent for a name already declared the same slot as one the subject carries.
 **A write now says which relation names its subject already carries.**
 Supersession keys on the relation name, and agents reused a name for the same
 slot 0.190 of the time (#298), so a corrected value under a new name retired
