@@ -1,6 +1,6 @@
 # The MCP surface
 
-The engine registers eight MCP tools over stdio. The hosted endpoint serves a
+The engine registers nine MCP tools over stdio. The hosted endpoint serves a
 subset of them, named below rather than counted: this document lives in the
 engine, and the engine cannot read the cloud repository to check a figure about
 it. A number nothing can verify is the kind this project keeps having to
@@ -156,7 +156,10 @@ facts, the response includes:
 at most five, with `existing_count` counting all of them; at most five
 subjects are reported per call. Only the subject end is read, because that is
 the end `single` keys on. A name the subject once carried and no longer does
-still counts as its own, so writing it again is silent. It is advice: it is
+still counts as its own, so writing it again is silent, and so does any name
+declared the same slot with [`alias_relation`](#alias_relation), which is
+what to call when the new name is a later value of an existing one. It is
+advice: it is
 computed after the write commits, nothing stored depends on it, and the key is
 absent when there is nothing to say. Measured before this existed, agents
 reused a relation name for the same slot 0.190 of the time (#298).
@@ -294,6 +297,56 @@ revoked would be the refused flip in two calls.
 
 It is not among the tools listed under *What the hosted endpoint serves*
 below, and stays off that list until the hosted service registers it.
+
+### `alias_relation`
+
+| | |
+|---|---|
+| required | `scope`, `alias`, `canonical` |
+
+Declares that relation name `alias` is another name for `canonical` in one
+scope: the same slot. A single-valued key then reads through it, so once
+`canonical` is declared `single` a new value written under either name
+retires the live value under the other. Facts keep the name they were
+written with; nothing is renamed.
+
+It exists because writers rarely reuse a name for the same slot. #298
+measured 0.190 on the maintainer's store, and the correction, the write
+supersession is for, was the one that changed the name (`stale_on` then
+`now_current_on`). `relation_hints` on a `write_episode` response is where a
+writer sees the names a subject already carries; this is what it does about
+one.
+
+Cardinality is declared on the canonical. `declare_relation` refuses a name
+that is an alias, naming its canonical, and this tool refuses an alias that
+has a declaration of its own.
+
+It returns `{declared, alias, canonical, declared_by, declared_at,
+unchanged}`. Refused, with `declared: false` and nothing changed:
+
+- **Conflicting.** `alias` already names a different canonical. `existing`
+  says by whom and when. No tool changes an alias.
+- **A chain.** `canonical` is itself an alias (the refusal names the name to
+  use instead), or `alias` is already the canonical of other names. Every
+  alias is one step from its canonical, so a reader never follows a chain.
+- **Its own declaration.** `alias` is declared single or multi in its own
+  right. An operator can revoke that first.
+- **Over conflicting data.** `canonical` is single-valued and some subject
+  would hold two live values of the joined slot. `conflicts` and
+  `n_subjects` have `declare_relation`'s shape.
+
+A new alias writes `relation_aliased` to the audit log. Undoing one is an
+operator's command, with `declare_relation`'s reasoning and its limit: it
+un-retires nothing.
+
+```bash
+echo-memory --scope shared relation aliases
+echo-memory --scope shared relation unalias now_current_on
+```
+
+`unalias` writes `relation_unaliased`. A whole-scope erasure removes a
+scope's aliases with its declarations. Not on the hosted endpoint, for the
+reason `declare_relation` is not.
 
 ### `pending_documents` and `mark_ingested`
 

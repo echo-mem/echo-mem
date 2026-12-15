@@ -29,6 +29,8 @@ It reads the source end only, because that is the end `single` keys on
 
 from __future__ import annotations
 
+from echo_memory.graph import relation_alias
+
 #: Subjects reported per episode. A bulk import touching hundreds of subjects
 #: would otherwise return hundreds of hints; the first few say the same thing.
 MAX_HINTS = 5
@@ -77,9 +79,12 @@ def relation_hints(
 
     A name counts as known to a subject if any of its facts ever carried
     it, live or retired: a name that was used and later superseded is
-    still the subject's name for that slot.
+    still the subject's name for that slot. So does any name declared the
+    same slot (`graph/relation_alias.py`): a writer that used an alias of
+    a name the subject carries has already said they are one.
     """
     exclude = [edge_id for edge_id, _, _, _ in created]
+    alias_map = relation_alias.aliases(conn, group_id)
     hints: list[dict] = []
     seen: set[tuple[str, str]] = set()
     names_by_node: dict[str, list[tuple]] = {}
@@ -92,7 +97,11 @@ def relation_hints(
         if node_id not in names_by_node:
             names_by_node[node_id] = _names_on(conn, group_id, node_id, exclude)
         rows = names_by_node[node_id]
-        if any(name == relation for name, _, _ in rows):
+        slot = relation_alias.canonical_of(alias_map, relation)
+        if any(
+            relation_alias.canonical_of(alias_map, name) == slot
+            for name, _, _ in rows
+        ):
             continue
         live = [(name, n, last) for name, n, last in rows if n]
         if not live:
@@ -116,6 +125,7 @@ def relation_hints(
 GUIDANCE = (
     "these subjects already carry the relation names listed, and this write "
     "used a new one. If the new fact is a later value of one of those, write "
-    "it under that existing name next time: a changed value only replaces "
-    "the old one when the name matches."
+    "it under that existing name next time, or call alias_relation to "
+    "declare the new name another name for it: a changed value only "
+    "replaces the old one when the names are the same slot."
 )

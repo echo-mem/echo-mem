@@ -181,6 +181,9 @@ SCOPE_TABLES = (
     # that run's writes would retire each other with nothing in its own
     # setup saying why.
     "relation_cardinality",
+    # Which relation names are another name for which (migration 0051),
+    # left behind for `relation_cardinality`'s reason.
+    "relation_alias",
     "retention_policy",
     "verification_attestation",
 )

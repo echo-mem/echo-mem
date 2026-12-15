@@ -17,6 +17,7 @@ from mcp.server.mcpserver import MCPServer
 from echo_memory import __version__
 from echo_memory.audit.get_audit_log import get_audit_log as _get_audit_log
 from echo_memory.graph import cardinality as _cardinality
+from echo_memory.graph import relation_alias as _relation_alias
 from echo_memory.infra.config import Config, ConfigError, load_config
 from echo_memory.infra.logging import configure_logging, get_logger
 from echo_memory.infra.pool import make_pool
@@ -724,6 +725,58 @@ def declare_relation(
             "conflicts": e.conflicts, "n_subjects": e.n_subjects,
         }
     except _cardinality.CardinalityError as e:
+        return {"error": str(e), "declared": False}
+    except psycopg.OperationalError as e:
+        return _operational_error(e)
+    return {"declared": True, **declared}
+
+
+@_tool
+def alias_relation(scope: str, alias: str, canonical: str) -> dict:
+    """Declare that relation name `alias` means the same as `canonical` in
+    this scope, so a value written under either one replaces the other.
+
+    Use it when write_episode's `relation_hints` shows a subject already
+    carrying a name for the slot you just wrote under a new name: e.g. you
+    wrote `now_current_on` and the subject has `stale_on`. Declaring
+    `now_current_on` an alias of `stale_on` makes a later value under either
+    name retire the current one, once `stale_on` is declared single with
+    declare_relation. Facts keep the name they were written with.
+
+    Only for two names of one slot. Do NOT alias names that mean different
+    things (works_at and knows): values would retire each other.
+
+    Declare cardinality on the canonical, not the alias. Repeating an alias
+    is safe: `unchanged` is true.
+
+    Refused, with nothing changed and `declared` false, when:
+    - `alias` already names a different canonical. `existing` says by whom
+      and when. This tool cannot change an alias.
+    - `canonical` is itself an alias (declare against its canonical), or
+      `alias` is already a canonical of other names.
+    - `alias` has its own cardinality declaration.
+    - `canonical` is single-valued and some subject would hold two live
+      values of the joined slot. `conflicts` lists them."""
+    try:
+        group_id = _state.config.group_id(scope)
+    except ConfigError as e:
+        return {"error": str(e)}
+    try:
+        with _state.pool.connection() as conn:
+            # `declared_by` is this server's agent id, for `declare_relation`'s
+            # reason: an alias decides what later writes retire.
+            declared = _relation_alias.declare(
+                conn, group_id, alias, canonical,
+                declared_by=_state.config.agent_id,
+            )
+    except _relation_alias.ConflictingAlias as e:
+        return {"error": str(e), "declared": False, "existing": e.existing}
+    except _relation_alias.AliasLiveConflicts as e:
+        return {
+            "error": str(e), "declared": False,
+            "conflicts": e.conflicts, "n_subjects": e.n_subjects,
+        }
+    except _relation_alias.AliasError as e:
         return {"error": str(e), "declared": False}
     except psycopg.OperationalError as e:
         return _operational_error(e)

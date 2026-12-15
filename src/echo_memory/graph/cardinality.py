@@ -57,6 +57,8 @@ that is always written subject first.
 
 from __future__ import annotations
 
+from echo_memory.graph import relation_alias
+
 SINGLE = "single"
 MULTI = "multi"
 CARDINALITIES = (SINGLE, MULTI)
@@ -104,7 +106,7 @@ class LiveConflicts(CardinalityError):
         )
 
 
-def _existing(conn, group_id: str, relation_type: str) -> dict | None:
+def existing(conn, group_id: str, relation_type: str) -> dict | None:
     row = conn.execute(
         """SELECT cardinality, declared_by, declared_at
              FROM public.relation_cardinality
@@ -122,18 +124,26 @@ def _existing(conn, group_id: str, relation_type: str) -> dict | None:
 
 
 def live_conflicts(
-    conn, group_id: str, relation_type: str
+    conn, group_id: str, relation_type: str | list[str]
 ) -> tuple[list[dict], int]:
     """Subjects holding more than one live value, and how many there are.
+
+    `relation_type` is one name or every name in a slot
+    (`relation_alias.slot_names`): a subject holding one live value under a
+    canonical name and another under its alias holds two values of the slot.
 
     Each is `{subject, node_id, values: [{fact_id, value, fact, valid_from}]}`
     with the values oldest first. At most MAX_CONFLICTS_LISTED subjects are
     returned; the count is of all of them.
 
-    `graph_edge_active_uniq` already allows one live edge per (source,
-    target, relation), so two live rows for one source are always two
-    different targets.
+    `graph_edge_active_uniq` allows one live edge per (source, target,
+    relation), so within one name two live rows for one source are two
+    different targets. Across names of one slot they need not be: the same
+    target can be live under both, and that is listed as a conflict too,
+    because a single-valued write retires every live row of the slot but the
+    one on its own exact (target, name).
     """
+    names = [relation_type] if isinstance(relation_type, str) else list(relation_type)
     rows = conn.execute(
         """SELECT e.start_id::text, s.name, e.edge_id::text, t.name, e.fact,
                   e.t_valid
@@ -141,17 +151,17 @@ def live_conflicts(
              JOIN public.graph_node s ON s.node_id = e.start_id
              JOIN public.graph_node t ON t.node_id = e.end_id
             WHERE e.group_id = %s
-              AND e.relation_type = %s
+              AND e.relation_type = ANY(%s::text[])
               AND e.t_invalid IS NULL
               AND e.start_id IN (
                       SELECT start_id FROM public.graph_edge
                        WHERE group_id = %s
-                         AND relation_type = %s
+                         AND relation_type = ANY(%s::text[])
                          AND t_invalid IS NULL
                        GROUP BY start_id
                       HAVING count(*) > 1)
             ORDER BY e.start_id, e.t_valid, e.edge_id""",
-        (group_id, relation_type, group_id, relation_type),
+        (group_id, names, group_id, names),
     ).fetchall()
     by_subject: dict[str, dict] = {}
     for node_id, subject, edge_id, value, fact, t_valid in rows:
@@ -171,7 +181,7 @@ def live_conflicts(
 NO_SESSION = "declaration"
 
 
-def _audit(
+def audit(
     conn, group_id: str, session_id: str | None, mutation_type: str,
     summary: str, detail: str,
 ) -> None:
@@ -235,14 +245,29 @@ def declare(
             "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"episode|{group_id}",)
         )
 
-        existing = _existing(conn, group_id, relation_type)
-        if existing is not None:
-            if existing["cardinality"] != cardinality:
-                raise ConflictingDeclaration(relation_type, cardinality, existing)
-            return {**existing, "unchanged": True}
+        current = existing(conn, group_id, relation_type)
+        if current is not None:
+            if current["cardinality"] != cardinality:
+                raise ConflictingDeclaration(relation_type, cardinality, current)
+            return {**current, "unchanged": True}
+
+        # A cardinality is declared on a slot's canonical name. Declared on
+        # an alias it would govern nothing, because a write resolves the
+        # alias before it reads this table, and the caller would believe a
+        # relation single-valued that is not.
+        canonical = relation_alias.canonical_in_db(conn, group_id, relation_type)
+        if canonical is not None:
+            raise CardinalityError(
+                f"{relation_type!r} is declared another name for {canonical!r} "
+                f"in this scope, and a cardinality is declared on {canonical!r}. "
+                f"Declare {canonical!r} instead."
+            )
 
         if cardinality == SINGLE:
-            conflicts, n_subjects = live_conflicts(conn, group_id, relation_type)
+            names = relation_alias.slot_names(
+                relation_alias.aliases(conn, group_id), relation_type
+            )
+            conflicts, n_subjects = live_conflicts(conn, group_id, names)
             if n_subjects:
                 raise LiveConflicts(relation_type, conflicts, n_subjects)
 
@@ -252,7 +277,7 @@ def declare(
                VALUES (%s, %s, %s, %s)""",
             (group_id, relation_type, cardinality, declared_by),
         )
-        declared = _existing(conn, group_id, relation_type)
+        declared = existing(conn, group_id, relation_type)
         # The row was inserted two statements ago in this transaction, so it
         # is there; this says so to the type checker rather than letting
         # `{**None}` fail at runtime if that ever stops being true.
@@ -265,7 +290,7 @@ def declare(
         # declaration gets one: a repeat changed nothing and a refusal
         # changed nothing, and a log of things that did not happen buries
         # the one that did.
-        _audit(
+        audit(
             conn, group_id, session_id, "relation_declared",
             f"declared {relation_type!r} {cardinality}-valued in this scope",
             f"declared by {declared_by!r}"
@@ -307,8 +332,8 @@ def revoke(
         conn.execute(
             "SELECT pg_advisory_xact_lock(hashtext(%s))", (f"episode|{group_id}",)
         )
-        existing = _existing(conn, group_id, relation_type)
-        if existing is None:
+        current = existing(conn, group_id, relation_type)
+        if current is None:
             raise CardinalityError(
                 f"{relation_type!r} is not declared in this scope, so there is "
                 f"nothing to revoke"
@@ -320,15 +345,15 @@ def revoke(
         )
         # The only record, once the row is gone, that this relation was ever
         # declared: by whom, when, as what, and who took it back.
-        _audit(
+        audit(
             conn, group_id, session_id, "relation_revoked",
             f"revoked the declaration of {relation_type!r} as "
-            f"{existing['cardinality']}-valued; it is undeclared again",
+            f"{current['cardinality']}-valued; it is undeclared again",
             f"revoked by {revoked_by!r}; it had been declared by "
-            f"{existing['declared_by']!r} at {existing['declared_at']}. Facts "
+            f"{current['declared_by']!r} at {current['declared_at']}. Facts "
             f"already retired under it stay retired",
         )
-    return {"revoked": True, "relation_type": relation_type, "was": existing}
+    return {"revoked": True, "relation_type": relation_type, "was": current}
 
 
 def single_relations(conn, group_id: str) -> frozenset[str]:

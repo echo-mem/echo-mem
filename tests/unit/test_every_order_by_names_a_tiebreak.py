@@ -96,6 +96,11 @@ DELIBERATE = {
         "the unique key itself",
     ("graph/cardinality.py", "relation_type"):
         "the primary key within the one scope the statement is filtered to",
+    ("graph/relation_alias.py", "alias LIMIT 1"):
+        "the primary key within the one scope the statement is filtered to",
+    ("graph/relation_alias.py", "canonical, alias"):
+        "ends on the primary key within the one scope the statement is "
+        "filtered to",
     ("retrieval/index_recall.py", "md5(embedding::text) LIMIT %s"):
         "a deterministic pseudo-random sample. The key is NOT unique - two "
         "identical facts embed to the same vector and so hash alike - but a "

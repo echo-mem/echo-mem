@@ -2,6 +2,8 @@
 
     echo-memory --scope shared relation list
     echo-memory --scope shared relation revoke employed_by
+    echo-memory --scope shared relation aliases
+    echo-memory --scope shared relation unalias now_current_on
 
 A declaration (`graph/cardinality.py`) says a relation holds one value per
 subject, and from then on a new value retires the old one. An agent makes one
@@ -20,13 +22,17 @@ back the facts the declaration already retired. They stay closed and
 readable; the store cannot tell which of them a correct declaration would
 have retired anyway. `relation list` shows how many there are, and
 `get_audit_log` names each.
+
+Aliases (`graph/relation_alias.py`) are the same shape: an agent declares one
+through `alias_relation`, and only a person takes one back, here, with
+`unalias`. It un-retires nothing either.
 """
 
 from __future__ import annotations
 
 import getpass
 
-from echo_memory.graph import cardinality
+from echo_memory.graph import cardinality, relation_alias
 
 
 def add_parser(sub) -> None:
@@ -49,6 +55,21 @@ def add_parser(sub) -> None:
     revoke.add_argument("relation_type", help="the relation name, exactly as declared")
     revoke.add_argument("--session-id", metavar="ID", help="session to record in the audit log")
     revoke.add_argument(
+        "--by", metavar="WHO",
+        help="who is revoking it, for the audit log (default: your login name)",
+    )
+
+    commands.add_parser(
+        "aliases", help="every relation name declared another name for another, in this scope"
+    )
+
+    unalias = commands.add_parser(
+        "unalias",
+        help="make an alias its own relation again. Does not un-retire facts already retired",
+    )
+    unalias.add_argument("alias", help="the alias, exactly as declared")
+    unalias.add_argument("--session-id", metavar="ID", help="session to record in the audit log")
+    unalias.add_argument(
         "--by", metavar="WHO",
         help="who is revoking it, for the audit log (default: your login name)",
     )
@@ -110,8 +131,48 @@ def _revoke(args, conn, group_id: str) -> int:
     return 0
 
 
+def _aliases(conn, group_id: str) -> int:
+    declared = relation_alias.declared_aliases(conn, group_id)
+    if not declared:
+        print("No alias is declared in this scope. Every relation name is its own.")
+        return 0
+    for d in declared:
+        print(
+            f"{d['alias']} -> {d['canonical']}, declared by {d['declared_by']} "
+            f"at {d['declared_at']}"
+        )
+    return 0
+
+
+def _unalias(args, conn, group_id: str) -> int:
+    try:
+        result = relation_alias.revoke(
+            conn, group_id, args.alias,
+            revoked_by=args.by or getpass.getuser(),
+            session_id=args.session_id or "cli",
+        )
+    except relation_alias.AliasError as e:
+        print(f"error: {e}")
+        return 1
+    was = result["was"]
+    print(
+        f"Revoked: {args.alias!r} was another name for {was['canonical']!r}, "
+        f"declared by {was['declared_by']} at {was['declared_at']}. It is its "
+        f"own relation again."
+    )
+    print(
+        "Not undone: facts already retired through it stay retired. "
+        "`get_audit_log` names each; write a value again to make it current."
+    )
+    return 0
+
+
 def run(args, config, conn) -> int:
     group_id = config.group_id(args.scope)
     if args.relation_command == "list":
         return _list(conn, group_id)
+    if args.relation_command == "aliases":
+        return _aliases(conn, group_id)
+    if args.relation_command == "unalias":
+        return _unalias(args, conn, group_id)
     return _revoke(args, conn, group_id)

@@ -1,4 +1,4 @@
-"""The eight tools, their names and their parameters, pinned.
+"""The nine tools, their names and their parameters, pinned.
 
 A customer's client is configured against this surface and not against this
 repository. dugout has two memories on unchanged keys and calls `write_episode`
@@ -12,10 +12,10 @@ worth asserting rather than assuming. The list below was taken from v0.5.7 -
 the release a customer is actually running - and from this branch, and the two
 were identical. That is the baseline this file holds.
 
-Two deliberate additions since, both for #256 and both additive: the
-`declare_relation` tool, and `include_superseded` on `query_memory`, optional
-and defaulting to the answer the tool gave before it existed. Neither changes
-a call that worked against 0.5.7. Each was added to the list below by hand,
+Three deliberate additions since, all additive: the `declare_relation` tool
+and `include_superseded` on `query_memory` for #256, optional and defaulting to
+the answer the tool gave before it existed, and the `alias_relation` tool for
+#301. None changes a call that worked against 0.5.7. Each was added to the list below by hand,
 which is the point of the list.
 
 Why a literal list rather than a derivation: a test that builds its expectation
@@ -60,6 +60,10 @@ SURFACE = {
         ["scope", "relation_type", "cardinality"],
         ["scope", "relation_type"],
     ),
+    "alias_relation": (
+        ["scope", "alias", "canonical"],
+        ["scope", "alias", "canonical"],
+    ),
     "pending_documents": (["project"], []),
     "mark_ingested": (["paths", "session_id"], ["paths"]),
 }
@@ -69,7 +73,7 @@ def _tools():
     return {t.name: (t.parameters or {}) for t in server.server._tool_manager.list_tools()}
 
 
-def test_the_engine_registers_exactly_these_eight_tools():
+def test_the_engine_registers_exactly_these_nine_tools():
     assert sorted(_tools()) == sorted(SURFACE)
 
 
