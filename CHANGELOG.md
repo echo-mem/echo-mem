@@ -9,6 +9,18 @@ the pull requests, which carry the reasoning rather than just the diff.
 
 ## Unreleased
 
+**A write now says which relation names its subject already carries.**
+Supersession keys on the relation name, and agents reused a name for the same
+slot 0.190 of the time (#298), so a corrected value under a new name retired
+nothing. When a write puts a relation name on a subject that has never carried
+it, and the subject holds other live facts, the response carries
+`relation_hints`: the subject's live names, most recent first, at most five per
+subject and five subjects per call. Absent otherwise, so a writer that keeps to
+existing names sees no change. Computed after the commit with no model call;
+a failure producing it costs the hint and never the write. This is the first
+half of #301. Whether it moves the 0.190 is not yet measured: that needs writes
+made after it ships.
+
 **A changed value did not supersede: both employers stayed live.** Writing
 `Alice employed_by Acme` and then `Alice employed_by Globex` left both facts
 current, and every read returned both. A fact's identity is `(scope, source,

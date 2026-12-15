@@ -137,6 +137,30 @@ The rule is last writer wins within valid time, and it trusts entity
 resolution: a mention resolved onto the wrong node retires that node's value,
 where on an undeclared relation it would only have added a stray fact.
 
+**Which relation names a subject already has.** The name is the key, so a
+corrected value written under a new name (`employed_by`, then `works_at`)
+retires nothing, declared or not. When a write puts a relation name on a
+subject that has never carried it, and the subject already holds other live
+facts, the response includes:
+
+```json
+"relation_hints": {
+  "note": "...",
+  "subjects": [{"subject": "Alice", "relation_type": "works_at",
+                "existing": [{"relation_type": "employed_by", "facts": 1}],
+                "existing_count": 1}]
+}
+```
+
+`existing` is the subject's live relation names, most recently written first,
+at most five, with `existing_count` counting all of them; at most five
+subjects are reported per call. Only the subject end is read, because that is
+the end `single` keys on. A name the subject once carried and no longer does
+still counts as its own, so writing it again is silent. It is advice: it is
+computed after the write commits, nothing stored depends on it, and the key is
+absent when there is nothing to say. Measured before this existed, agents
+reused a relation name for the same slot 0.190 of the time (#298).
+
 ### `query_memory`
 
 | | |
