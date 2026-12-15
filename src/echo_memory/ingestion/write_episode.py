@@ -8,7 +8,7 @@ import uuid
 import psycopg
 
 from echo_memory import attestation
-from echo_memory.graph import cardinality
+from echo_memory.graph import cardinality, relation_alias
 from echo_memory.graph import epoch as graph_epoch
 from echo_memory.index import maintain as index_maintain
 from echo_memory.infra.logging import get_logger, log_write_episode
@@ -367,12 +367,15 @@ def _find_active_edge(
 
 
 def _find_live_values(
-    conn, group_id: str, source_id: str, relation_type: str
-) -> list[tuple[str, tuple[str, str, str, str | None, int]]]:
-    """Every live value a subject holds for one relation, oldest first.
+    conn, group_id: str, source_id: str, names: list[str]
+) -> list[tuple[str, str, tuple[str, str, str, str | None, int]]]:
+    """Every live value a subject holds for one slot, oldest first.
 
-    Each is `(target_id, edge)` where `edge` has the shape `_find_active_edge`
-    returns, so `_restates` and the supersession path read both the same way.
+    `names` is every relation name in the slot (`relation_alias.slot_names`):
+    the canonical name and any declared aliases of it. Each value is
+    `(target_id, relation_type, edge)` where `edge` has the shape
+    `_find_active_edge` returns, so `_restates` and the supersession path
+    read both the same way.
 
     For a relation declared single-valued (`graph/cardinality.py`). There the
     key that matters is (group_id, source, relation_type) WITHOUT the target:
@@ -398,21 +401,21 @@ def _find_live_values(
     the filter.
     """
     rows = conn.execute(
-        """SELECT end_id::text, edge_id::text, fact, confidence, causal_hint,
-                  t_valid
+        """SELECT end_id::text, relation_type, edge_id::text, fact, confidence,
+                  causal_hint, t_valid
              FROM public.graph_edge
             WHERE group_id = %s
               AND start_id = %s::bigint
-              AND relation_type = %s
+              AND relation_type = ANY(%s::text[])
               AND t_invalid IS NULL
             ORDER BY t_valid, edge_id""",
-        (group_id, str(source_id), relation_type),
+        (group_id, str(source_id), names),
     ).fetchall()
-    return [(r[0], (r[1], r[2], r[3], r[4], int(r[5]))) for r in rows]
+    return [(r[0], r[1], (r[2], r[3], r[4], r[5], int(r[6]))) for r in rows]
 
 
 def _next_value_after(
-    conn, group_id: str, source_id: str, target_id: str, relation_type: str,
+    conn, group_id: str, source_id: str, target_id: str, names: list[str],
     instant: int,
 ) -> int | None:
     """When the subject's next OTHER value began, after `instant`.
@@ -432,19 +435,19 @@ def _next_value_after(
              FROM public.graph_edge
             WHERE group_id = %s
               AND start_id = %s::bigint
-              AND relation_type = %s
+              AND relation_type = ANY(%s::text[])
               AND end_id <> %s::bigint
               AND t_valid > %s
               AND (t_invalid IS NULL OR t_invalid > t_valid)
             ORDER BY t_valid, edge_id
             LIMIT 1""",
-        (group_id, str(source_id), relation_type, str(target_id), instant),
+        (group_id, str(source_id), names, str(target_id), instant),
     ).fetchone()
     return None if row is None else int(row[0])
 
 
 def _close_overlapped(
-    conn, group_id: str, source_id: str, target_id: str, relation_type: str,
+    conn, group_id: str, source_id: str, target_id: str, names: list[str],
     instant: int,
 ) -> list[tuple[str, str]]:
     """End, at `instant`, any RETIRED value whose window runs across it.
@@ -470,14 +473,14 @@ def _close_overlapped(
               SET t_invalid = %s
             WHERE group_id = %s
               AND start_id = %s::bigint
-              AND relation_type = %s
+              AND relation_type = ANY(%s::text[])
               AND end_id <> %s::bigint
               AND t_invalid IS NOT NULL
               AND t_valid < %s
               AND t_invalid > %s
         RETURNING edge_id::text, fact""",
         (
-            instant, group_id, str(source_id), relation_type, str(target_id),
+            instant, group_id, str(source_id), names, str(target_id),
             instant, instant,
         ),
     ).fetchall()
@@ -1010,6 +1013,13 @@ def write_episode(
             # nothing, and then every fact below takes exactly the path it
             # took before the table existed.
             single_valued = cardinality.single_relations(conn, group_id)
+            # And which names are another name for one of those, read under
+            # the same lock for the same reason. A declaration lives on a
+            # slot's canonical name; a fact written under an alias competes
+            # with the live values under every name of its slot
+            # (`graph/relation_alias.py`). Empty for every scope that has
+            # declared none, and then `slot` below is `[relation]`.
+            alias_map = relation_alias.aliases(conn, group_id)
 
             for fact in ready_facts:
                 source_id = name_to_node_id[fact["source"]]
@@ -1027,13 +1037,24 @@ def write_episode(
                 # case. `existing_edge` is still the one on this exact
                 # target, if there is one: it is what a restatement is
                 # measured against, and it supersedes the way it always has.
+                #
+                # The key reads through an alias: the declaration that counts
+                # is the canonical's, and the rivals are live values under any
+                # name of the slot. `existing_edge` stays the exact (target,
+                # name) row, the one `graph_edge_active_uniq` would refuse a
+                # second of; the same target under another name of the slot
+                # is a rival like any other value, and is retired.
                 rivals: list[tuple[str, str, str, str | None, int]] = []
-                if relation in single_valued:
+                slot = relation_alias.slot_names(
+                    alias_map, relation_alias.canonical_of(alias_map, relation)
+                )
+                single = slot[0] in single_valued
+                if single:
                     existing_edge = None
-                    for value_id, edge in _find_live_values(
-                        conn, group_id, source_id, relation
+                    for value_id, value_name, edge in _find_live_values(
+                        conn, group_id, source_id, slot
                     ):
-                        if value_id == str(target_id):
+                        if value_id == str(target_id) and value_name == relation:
                             existing_edge = edge
                         else:
                             rivals.append(edge)
@@ -1092,7 +1113,7 @@ def write_episode(
                     # is always at least the live one to find.
                     overtaken_by = newer[0]
                     closes_at = _next_value_after(
-                        conn, group_id, source_id, target_id, relation,
+                        conn, group_id, source_id, target_id, slot,
                         became_true,
                     )
                     again = _find_closed_restatement(
@@ -1165,9 +1186,9 @@ def write_episode(
                 # start ends there. Only for a single-valued relation, and a
                 # no-op unless the fact landed inside recorded history.
                 shortened: list[tuple[str, str]] = []
-                if relation in single_valued:
+                if single:
                     shortened = _close_overlapped(
-                        conn, group_id, source_id, target_id, relation,
+                        conn, group_id, source_id, target_id, slot,
                         became_true,
                     )
 
@@ -1220,6 +1241,10 @@ def write_episode(
                         summary += (
                             f": {relation!r} is declared single-valued in this "
                             f"scope, and this was the value it held"
+                            if slot[0] == relation else
+                            f": {relation!r} is another name for {slot[0]!r}, "
+                            f"which is declared single-valued in this scope, "
+                            f"and this was the value it held"
                         )
                     superseded.append(entry)
                     _write_audit_entry(
@@ -1249,7 +1274,7 @@ def write_episode(
                         summary=(
                             f"{short_text!r} now ends when {fact['fact']!r} "
                             f"began: both were recorded as values of "
-                            f"single-valued {relation!r} over the same time"
+                            f"single-valued {slot[0]!r} over the same time"
                         ),
                     )
                 if closes_at is not None:
@@ -1262,7 +1287,7 @@ def write_episode(
                         summary=(
                             f"created already closed: {fact['fact']!r} is older "
                             f"than the current value of single-valued "
-                            f"{relation!r}, {overtaken_by[1]!r}, which stays live"
+                            f"{slot[0]!r}, {overtaken_by[1]!r}, which stays live"
                         ),
                     )
                 elif not retiring:

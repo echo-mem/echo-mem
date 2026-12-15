@@ -35,7 +35,7 @@ from __future__ import annotations
 
 import time
 
-from echo_memory.graph import cardinality
+from echo_memory.graph import cardinality, relation_alias
 from echo_memory.graph import epoch as graph_epoch
 from echo_memory.infra.graphlock import require_transaction
 
@@ -74,6 +74,7 @@ SINGLE_VALUED = "single_valued"
 def _retire_collisions(
     conn, group_id: str, now: int, *, keep_id: int, drop_id: int | None = None,
     single_valued: frozenset[str] = frozenset(),
+    alias_map: dict[str, str] | None = None,
 ) -> list[tuple[str, str, str]]:
     """Retire the older of any live edges a merge has made rivals.
 
@@ -96,6 +97,11 @@ def _retire_collisions(
     `t_valid` survives, ties broken on edge id. That is the write path's
     rule, valid time rather than arrival order, applied to two facts that
     only became rivals now.
+
+    Through aliases (`graph/relation_alias.py`): a value under an alias and
+    a value under its canonical are two values of one slot, so for a
+    single-valued slot the key carries the canonical name, not the name each
+    fact was written with.
 
     Only on the surviving node's outgoing edges. Grouping the whole scope
     without the target would also retire a second live value on some
@@ -146,8 +152,13 @@ def _retire_collisions(
         # The value is the target, so for a single-valued relation on the
         # merged entity the target is left out of the key. `None` cannot
         # collide with a node id.
-        merged_value = rel in single_valued and after(start) == keep_id
-        key = (after(start), None if merged_value else after(end), rel)
+        slot = (alias_map or {}).get(rel, rel)
+        merged_value = slot in single_valued and after(start) == keep_id
+        key = (
+            after(start),
+            None if merged_value else after(end),
+            slot if merged_value else rel,
+        )
         by_key.setdefault(key, []).append((t_valid, edge_id, fact_text))
 
     retired: list[tuple[str, str, str]] = []
@@ -313,6 +324,7 @@ def merge(conn, group_id: str, session_id: str, keep_id: str, drop_id: str) -> d
             # also takes, so a declaration cannot land between this read and
             # the repointing below.
             single_valued=cardinality.single_relations(conn, group_id),
+            alias_map=relation_alias.aliases(conn, group_id),
         )
         # One audit row per fact this retired, and NOT folded into the single
         # `entity_resolved` entry below. A fact retired by a merge is a

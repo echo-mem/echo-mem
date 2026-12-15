@@ -1269,6 +1269,10 @@ def _attach_superseded(conn, group_id: str, facts: list[dict]) -> None:
     facts with different targets are two facts, neither the other's history,
     and nothing is attached.
 
+    Through aliases (`graph/relation_alias.py`): the declaration is read on
+    the slot's canonical name, and a retired value under any name of the
+    slot is history of a live one under any other.
+
     Each entry carries `retired_at`, the instant the value stopped being
     true (`t_invalid`, unix seconds like `as_of`), and `retired_on`, the same
     instant as a UTC date for a caller that is going to show it to somebody.
@@ -1288,16 +1292,22 @@ def _attach_superseded(conn, group_id: str, facts: list[dict]) -> None:
         """SELECT e.edge_id::text, f.edge_id::text, f.fact, t.name,
                   f.t_valid, f.t_invalid
              FROM public.graph_edge e
+             LEFT JOIN public.relation_alias ea
+               ON ea.group_id = e.group_id AND ea.alias = e.relation_type
              JOIN public.relation_cardinality rc
                ON rc.group_id = e.group_id
-              AND rc.relation_type = e.relation_type
+              AND rc.relation_type = COALESCE(ea.canonical, e.relation_type)
               AND rc.cardinality = 'single'
              JOIN public.graph_edge f
                ON f.group_id = e.group_id
               AND f.start_id = e.start_id
-              AND f.relation_type = e.relation_type
               AND f.t_invalid IS NOT NULL
               AND f.edge_id <> e.edge_id
+              AND (f.relation_type = rc.relation_type
+                   OR f.relation_type IN (
+                          SELECT fa.alias FROM public.relation_alias fa
+                           WHERE fa.group_id = e.group_id
+                             AND fa.canonical = rc.relation_type))
              JOIN public.graph_node t ON t.node_id = f.end_id
             WHERE e.group_id = %s
               AND e.edge_id = ANY(%s::text[]::bigint[])
