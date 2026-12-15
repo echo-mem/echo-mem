@@ -537,6 +537,14 @@ def erase(
                 "DELETE FROM public.relation_cardinality WHERE group_id = %s",
                 (group_id,),
             )
+            # Aliases (migration 0051) for the same reason: relation names
+            # and an agent id, no fact text, and they govern what the
+            # surviving facts' next write retires, so only a whole-scope
+            # erasure takes them.
+            conn.execute(
+                "DELETE FROM public.relation_alias WHERE group_id = %s",
+                (group_id,),
+            )
             # And the audit rows that recorded them. They name no edge and
             # no node, so the redactions above never reach them, and their
             # text carries the relation name and the declaring agent.
@@ -550,7 +558,11 @@ def erase(
                       AND summary <> %s""",
                 (
                     REDACTED, group_id,
-                    ["relation_declared", "relation_revoked"], REDACTED,
+                    [
+                        "relation_declared", "relation_revoked",
+                        "relation_aliased", "relation_unaliased",
+                    ],
+                    REDACTED,
                 ),
             ).rowcount
 
@@ -645,6 +657,7 @@ def vacuum(conn, group_id: str) -> None:
         "public.eval_judgement",
         # Deleted from only by a `--whole-scope` erasure; see `erase()`.
         "public.relation_cardinality",
+        "public.relation_alias",
     ):
         conn.execute(f"VACUUM {table}")
 

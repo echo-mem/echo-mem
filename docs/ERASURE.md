@@ -179,9 +179,10 @@ keeping readable, but no step depends on the previous one having committed.
                      summary replaced; rows kept
 4. the content:      the AGE edges, then the nodes orphaned by them
 5. statistics:       the scope's lexical_term and lexical_scope rows;
-                     on --whole-scope only, its relation_cardinality rows
-                     (declarations hold no fact text, so a --fact or
-                     --entity erasure leaves them governing what survives)
+                     on --whole-scope only, its relation_cardinality and
+                     relation_alias rows (declarations hold no fact text,
+                     so a --fact or --entity erasure leaves them governing
+                     what survives)
 6. the record:       erasure_event, status 'completed'
 ```
 

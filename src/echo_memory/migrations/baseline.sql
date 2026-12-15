@@ -51,7 +51,9 @@ CREATE TYPE public.audit_mutation_type AS ENUM (
     'causal_hint_set',
     'causal_hint_cleared',
     'relation_declared',
-    'relation_revoked'
+    'relation_revoked',
+    'relation_aliased',
+    'relation_unaliased'
 );
 
 
@@ -606,6 +608,20 @@ ALTER SEQUENCE public.read_event_id_seq OWNED BY public.read_event.id;
 
 
 --
+-- Name: relation_alias; Type: TABLE; Schema: public; Owner: -
+--
+
+CREATE TABLE public.relation_alias (
+    group_id text NOT NULL,
+    alias text NOT NULL,
+    canonical text NOT NULL,
+    declared_by text NOT NULL,
+    declared_at timestamp with time zone DEFAULT now() NOT NULL,
+    CONSTRAINT relation_alias_not_itself CHECK ((alias <> canonical))
+);
+
+
+--
 -- Name: relation_cardinality; Type: TABLE; Schema: public; Owner: -
 --
 
@@ -1063,6 +1079,14 @@ ALTER TABLE ONLY public.project_analysis
 
 ALTER TABLE ONLY public.read_event
     ADD CONSTRAINT read_event_pkey PRIMARY KEY (id);
+
+
+--
+-- Name: relation_alias relation_alias_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+--
+
+ALTER TABLE ONLY public.relation_alias
+    ADD CONSTRAINT relation_alias_pkey PRIMARY KEY (group_id, alias);
 
 
 --
