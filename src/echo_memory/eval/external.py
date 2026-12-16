@@ -744,6 +744,7 @@ def score_question(
         found = set().union(*top) & question.gold_turns if top else set()
         if not attributed:
             row[f"recall@{k}"] = None
+            row[f"full_recall@{k}"] = None
             row[f"hit@{k}"] = None
             row[f"session@{k}"] = None
             if row["answer_scoreable"]:
@@ -751,6 +752,17 @@ def score_question(
                 row[f"answer_words@{k}"] = len(wanted & words) / len(wanted)
             continue
         row[f"recall@{k}"] = len(found) / len(question.gold_turns) if question.gold_turns else 0.0
+        # All of them or nothing. recall@k gives a third of the credit for a
+        # third of the evidence, which is the right measure of retrieval and
+        # the wrong one of whether the question could be answered: a question
+        # citing three turns needs three. On LoCoMo multihop, which cites 3.13
+        # turns a question, recall@10 read 0.361 while every cited turn was in
+        # the top 10 for 0.142 of them. For a question citing one turn this is
+        # hit@k exactly, so it moves nothing where there was nothing to hide.
+        #
+        # Compared as sets rather than as recall == 1.0, so it does not lean
+        # on a float division coming out exact.
+        row[f"full_recall@{k}"] = 1.0 if found == question.gold_turns else 0.0
         row[f"hit@{k}"] = 1.0 if found else 0.0
         # Looked up, never re-derived from the key: the datasets spell the
         # turn-to-session relationship differently and one copy of that is
@@ -984,9 +996,10 @@ def run(
 ATTRIBUTION_UNAVAILABLE = (
     "this backend stores what a model derived from the turns rather than the "
     "turns, so a result cannot be traced to the turn it came from. The "
-    "turn-keyed metrics (MRR, recall@k, hit@k, session@k) are not computable "
-    "and are null rather than zero: a zero would report it as having retrieved "
-    "nothing, when what is missing is the attribution, not the content. "
+    "turn-keyed metrics (MRR, recall@k, full_recall@k, hit@k, session@k) are "
+    "not computable and are null rather than zero: a zero would report it as "
+    "having retrieved nothing, when what is missing is the attribution, not "
+    "the content. "
     "answer_words@k is computed from the returned text and stays comparable."
 )
 
@@ -995,6 +1008,41 @@ ACCURACY_UNAVAILABLE = (
     "returned; this harness calls no model, so it reports retrieval only. "
     "Retrieval is a ceiling on accuracy, not a substitute for it."
 )
+
+
+#: Why a number from one backend may not be comparable to a number from
+#: another, recorded per run rather than per docstring.
+#:
+#: graphify's memory harness states the rule this fails: one model in every
+#: LLM role, with competing systems self-hosted behind a proxy so their calls
+#: use that model too. We do not do that. `backends/mem0.py` talks to Mem0's
+#: hosted service on whatever model Mem0 chooses, Zep likewise, while the echo
+#: backend calls no model at all and embeds locally with MiniLM. The retrieval
+#: quality of those runs is therefore not like-for-like, and the difference
+#: runs in BOTH directions: a hosted service brings a model we are not paying
+#: for, and it also brings an embedder we did not pick.
+#:
+#: This lives in the emitted JSON instead of in a comment because a caveat
+#: that only a maintainer reads is the guard this project has twice written
+#: down as useless - four licence guards passed while the README sold the
+#: wrong terms for eight days. A number copied out of this file now carries
+#: the reason it cannot be put in a table beside another vendor's.
+_HOSTED_BACKEND_CONFOUND = (
+    "this backend runs as a hosted service on a model and an embedder it "
+    "chooses, while the echo backend calls no model and embeds locally. "
+    "Quality is not like-for-like and the gap runs both ways; cost is the "
+    "only axis these runs compare directly."
+)
+
+#: Backends that reach a vendor's own deployment. Keyed by the name `Run`
+#: carries, so a new hosted backend that forgets to join this set is visible
+#: in the one place anybody reads: the run it publishes.
+HOSTED_BACKENDS = frozenset({"mem0", "zep", "cognee", "letta"})
+
+
+def comparability(backend: str) -> str | None:
+    """The caveat for this backend's run, or None when there is none."""
+    return _HOSTED_BACKEND_CONFOUND if backend in HOSTED_BACKENDS else None
 
 
 def means(rows: list[dict]) -> dict:
@@ -1026,7 +1074,7 @@ def means(rows: list[dict]) -> dict:
     if not out["attributed"]:
         out["attribution_unavailable"] = ATTRIBUTION_UNAVAILABLE
     for k in KS:
-        for metric in ("recall", "hit", "session"):
+        for metric in ("recall", "full_recall", "hit", "session"):
             out[f"{metric}@{k}"] = over(f"{metric}@{k}")
     out["answer_scoreable"] = len(scoreable)
     if scoreable:
@@ -1067,6 +1115,8 @@ def report(out: Run) -> dict:
         "measures": "retrieval",
         "accuracy": None,
         "accuracy_unavailable_because": ACCURACY_UNAVAILABLE,
+        "comparable_to_other_backends": comparability(out.backend) is None,
+        "not_comparable_because": comparability(out.backend),
         "overall": means(out.rows),
         "by_category": {
             c: means([r for r in out.rows if r["category"] == c]) for c in categories
@@ -1097,7 +1147,7 @@ def render(out: Run) -> str:
         return (
             f"  {label:<26}{stats['n']:>7,}"
             f"{cell(stats['recall@1'], 11)}{cell(stats['recall@10'], 11)}"
-            f"{cell(stats['recall@30'], 11)}"
+            f"{cell(stats['recall@30'], 11)}{cell(stats['full_recall@10'], 8)}"
             f"{cell(stats['hit@10'], 9)}{cell(stats['session@10'], 12)}"
             f"{cell(stats['MRR'], 8)}"
         )
@@ -1108,7 +1158,7 @@ def render(out: Run) -> str:
     )
     head = (
         f"  {'category':<26}{'n':>7}{'recall@1':>11}{'recall@10':>11}"
-        f"{'recall@30':>11}{'hit@10':>9}{'session@10':>12}{'MRR':>8}"
+        f"{'recall@30':>11}{'FR@10':>8}{'hit@10':>9}{'session@10':>12}{'MRR':>8}"
     )
     scopes = f"{out.instances:,} scope" + ("" if out.instances == 1 else "s")
     lines = [
@@ -1132,6 +1182,8 @@ def render(out: Run) -> str:
     lines += [
         "",
         "recall@k is the share of a question's cited turns returned in the top k;",
+        "FR@k (full_recall@k) the share of questions with EVERY cited turn there,",
+        "which is what a question citing several turns needs and recall@k overstates;",
         "session@k the share of its answer-bearing sessions represented there.",
         "",
         "This is retrieval, not QA accuracy. All three corpora publish model-judged",

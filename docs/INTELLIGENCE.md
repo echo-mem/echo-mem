@@ -29,7 +29,7 @@ Two things to know before any of the rest.
 reach a read until an operator turns them on. The full list is in
 [Environment variables](#environment-variables).
 
-**None of the six is an MCP tool.** The seven MCP tools are unchanged. The
+**None of the six is an MCP tool.** The nine MCP tools are unchanged by them. The
 reporting door is a function the hosted service calls, the exchange surface is
 `echo-memory exchange` on the command line, and the retrieval additions are
 parameters on existing Python functions. `cli/forget.py` records the reasoning
@@ -802,7 +802,8 @@ the engine puts a `trust_summary` into a response yet. `envelope.describe`
 accepts one, and nothing passes it.
 
 **The MCP tool exposes no trust parameters.** `query_memory` over MCP takes
-`scope`, `query`, `top_k`, `digest`, `as_of` and `about`. The flag is the only
+`scope`, `query`, `top_k`, `digest`, `as_of`, `known_at`, `about` and
+`include_superseded`. The flag is the only
 way to change its behaviour, which is deliberate: per call trust gating would
 let a caller turn suppression off.
 

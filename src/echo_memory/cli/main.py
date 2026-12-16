@@ -27,6 +27,7 @@ from echo_memory.cli import (
     merge,
     quickstart,
     reattribute_cmd,
+    relation,
     retain,
     stop_gate,
     trust,
@@ -340,6 +341,12 @@ def _add_project_parsers(sub) -> None:
     # already right for what they do: one asks whether the store has been
     # tampered with, the other records that a human checked a claim.
     trust.add_parser(sub)
+
+    # Declaring a relation single-valued IS an MCP tool. Taking a
+    # declaration back is not, and lives here: `declare` refuses to flip
+    # one because flipping changes what every later write retires, and a
+    # tool that revoked would be that flip in two calls.
+    relation.add_parser(sub)
 
     rt = sub.add_parser(
         "retain", help="how long this scope keeps a fact, and enforcing it"
@@ -898,6 +905,7 @@ _PROJECT_COMMANDS = {
     "retain": retain.run,
     "verify": verify.run,
     "merge": merge.run,
+    "relation": relation.run,
     "notice": queue_cmd.run_notice,
     "pending": queue_cmd.run_pending,
     "judge": judge_cmd.run,

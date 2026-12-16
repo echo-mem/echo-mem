@@ -37,6 +37,7 @@ from echo_memory.eval.external import (
     means,
     render,
     report,
+    run_backend,
     score_question,
     source_turns,
 )
@@ -317,6 +318,208 @@ def test_the_report_says_accuracy_is_absent_and_why():
     assert payload["by_category"]["single hop"]["recall@30"] == 0.5
 
 
+# --- every cited turn, or the question is not answerable -------------------
+
+
+THREE = Question(
+    question_id="q-three", question="where has Ada lived?", category="multi hop",
+    gold_turns=frozenset({"D1:3", "D2:2", "D2:9"}),
+    gold_sessions=frozenset({"D1", "D2"}),
+    answer="Lisbon, then Turin, then Leeds",
+)
+
+
+def test_two_of_three_cited_turns_is_two_thirds_recall_and_no_full_recall():
+    """The case the metric exists for. recall@k pays out for part of the
+    evidence, and a question that needs three turns cannot be answered from
+    two. Measured on LoCoMo multihop on 2026-12-12: recall@10 0.361, every
+    cited turn present for 0.142."""
+    row = score_question(THREE, [_fact("D1:3"), _fact("D1:1"), _fact("D2:2")], SESSIONS)
+
+    assert row["recall@5"] == pytest.approx(2 / 3)
+    assert row["hit@5"] == 1.0
+    assert row["full_recall@5"] == 0.0
+
+
+def test_all_three_cited_turns_is_full_recall():
+    row = score_question(THREE, [_fact("D2:9"), _fact("D1:3"), _fact("D2:2")], SESSIONS)
+
+    assert row["recall@5"] == 1.0
+    assert row["full_recall@5"] == 1.0
+
+
+def test_full_recall_is_read_at_k_not_over_everything_returned():
+    """The third turn is at rank 7. It is there at 10 and it is not there at
+    5, and a metric computed over the whole returned list would say 1.0 at
+    both."""
+    returned = (
+        [_fact("D1:3"), _fact("D2:2")]
+        + [_fact(f"filler-{i}") for i in range(4)]
+        + [_fact("D2:9")]
+    )
+
+    row = score_question(THREE, returned, SESSIONS)
+
+    assert row["full_recall@5"] == 0.0
+    assert row["full_recall@10"] == 1.0
+    assert [row[f"full_recall@{k}"] for k in KS] == sorted(
+        row[f"full_recall@{k}"] for k in KS
+    ), "a turn found at k is still found at every larger k"
+
+
+def test_one_result_naming_every_cited_turn_is_full_recall():
+    """A backend whose single result was derived from all three turns did
+    surface all three, and `source_turns` already credits it with them."""
+    returned = [{"fact": "x", "provenance": {"projects": ["D1:3", "D2:2", "D2:9"]}}]
+
+    assert score_question(THREE, returned, SESSIONS)["full_recall@1"] == 1.0
+
+
+@pytest.mark.parametrize("returned", [
+    [_fact("D1:3")],
+    [_fact("D1:1"), _fact("D1:3")],
+    [_fact("D1:1")],
+    [],
+])
+def test_for_a_single_cited_turn_full_recall_is_hit(returned):
+    """Nothing to hide where there is one turn to find, so the two agree at
+    every k. This is why the single hop rows move so little."""
+    single = Question("q-one", "?", "single hop", frozenset({"D1:3"}),
+                      frozenset({"D1"}), "a three legged tortoise")
+
+    row = score_question(single, returned, SESSIONS)
+
+    for k in KS:
+        assert row[f"full_recall@{k}"] == row[f"hit@{k}"] == row[f"recall@{k}"], k
+
+
+def test_full_recall_never_exceeds_recall_and_hit():
+    """The ordering that makes it readable beside the other two: a question
+    with every turn found has recall 1.0 and is a hit."""
+    for returned in ([_fact("D1:3")], [_fact("D1:3"), _fact("D2:2")], [_fact("D1:1")]):
+        row = score_question(QUESTION, returned, SESSIONS)
+        for k in KS:
+            assert row[f"full_recall@{k}"] <= row[f"recall@{k}"] <= row[f"hit@{k}"]
+
+
+def test_full_recall_is_null_wherever_recall_is_null():
+    """Unattributed backend, and a question citing no turn. An empty gold set
+    is the dangerous one: nothing found equals nothing wanted, so a set
+    comparison scores an abstention question as fully recalled unless the
+    null comes first."""
+    unattributed = score_question(
+        THREE, [{"fact": "Lisbon, then Turin"}], SESSIONS, attributed=False
+    )
+    no_gold = score_question(
+        Question("q-none", "?", "abstention", frozenset(), frozenset(), "not said"),
+        [_fact("D1:3")], SESSIONS,
+    )
+
+    for row in (unattributed, no_gold):
+        for k in KS:
+            assert row[f"recall@{k}"] is None
+            assert row[f"full_recall@{k}"] is None, k
+
+
+def test_means_averages_full_recall_over_questions():
+    """One question fully recalled, one two thirds of the way there: recall
+    says 0.833 and half of the questions could be answered."""
+    rows = [
+        score_question(THREE, [_fact("D2:9"), _fact("D1:3"), _fact("D2:2")], SESSIONS),
+        score_question(THREE, [_fact("D1:3"), _fact("D2:2")], SESSIONS),
+    ]
+
+    stats = means(rows)
+
+    assert stats["recall@5"] == pytest.approx(5 / 6)
+    assert stats["full_recall@5"] == 0.5
+    assert {f"full_recall@{k}" for k in KS} <= stats.keys()
+
+
+def test_means_reads_a_results_file_written_before_the_metric_existed():
+    """Rows in a saved .jsonl from an earlier run have no full_recall key.
+    They average to None, which renders as a dash, rather than raising or
+    reading as zero."""
+    row = score_question(THREE, [_fact("D1:3")], SESSIONS)
+    old = {k: v for k, v in row.items() if not k.startswith("full_recall@")}
+
+    stats = means([old])
+
+    assert stats["full_recall@10"] is None
+    assert stats["recall@10"] == pytest.approx(1 / 3)
+    out = Run(dataset="locomo", path="x.json", top_k=30, rows=[old], instances=1)
+    assert "FR@10" in render(out)
+
+
+class _Replay:
+    """Returns the first turn of the scope for every question."""
+
+    name = "replay"
+    attributes_results = True
+
+    def check(self):
+        pass
+
+    def already_ingested(self, group_id, expected):
+        return False
+
+    def ingest(self, instance, progress=None):
+        self.first = instance.turns[0].key
+        return len(instance.turns)
+
+    def settle(self, group_id, expected, progress):
+        pass
+
+    def query(self, group_id, question, top_k):
+        return [_fact(self.first)]
+
+
+def test_the_results_file_and_the_json_report_carry_full_recall(tmp_path):
+    """Both outputs, through the path a real run takes. The .jsonl is what the
+    judged pass and any later recomputation read, so a metric that exists only
+    in the summary cannot be rechecked."""
+    results = tmp_path / "rows.jsonl"
+
+    out = run_backend(_Replay(), "locomo", LOCOMO, results_path=str(results))
+
+    saved = [json.loads(line) for line in results.read_text().splitlines()]
+    assert saved and len(saved) == len(out.rows)
+    for row in saved + out.rows:
+        for k in KS:
+            assert row[f"full_recall@{k}"] in (0.0, 1.0)
+
+    payload = json.loads(json.dumps(report(out)))
+    assert payload["overall"]["full_recall@10"] == pytest.approx(
+        sum(r["full_recall@10"] for r in saved) / len(saved)
+    )
+    for stats in payload["by_category"].values():
+        assert "full_recall@10" in stats and "full_recall@30" in stats
+
+
+def test_the_rendered_table_has_one_full_recall_column_and_stays_aligned():
+    """FR@10 between recall@30 and hit@10, and every row as wide as the
+    header: a column added to the header and not to the rows shifts every
+    number after it one place to the left and still prints."""
+    rows = [
+        score_question(THREE, [_fact("D2:9"), _fact("D1:3"), _fact("D2:2")], SESSIONS),
+        score_question(THREE, [_fact("D1:3"), _fact("D2:2")], SESSIONS),
+    ]
+    out = Run(dataset="locomo", path="x.json", top_k=30, rows=rows, instances=1)
+
+    lines = render(out).splitlines()
+    head = next(line for line in lines if line.lstrip().startswith("category"))
+    overall = next(line for line in lines if line.lstrip().startswith("overall"))
+
+    assert head.split() == [
+        "category", "n", "recall@1", "recall@10", "recall@30", "FR@10",
+        "hit@10", "session@10", "MRR",
+    ]
+    assert len(overall) == len(head)
+    # n, then the columns in header order: recall@30 0.833, FR@10 0.500.
+    assert overall.split()[4:6] == ["0.833", "0.500"]
+    assert "full_recall@k" in render(out), "the table's FR@k is never spelled out"
+
+
 # --- a backend that cannot say which turn a result came from --------------
 
 
@@ -334,7 +537,7 @@ def test_an_unattributed_backend_scores_null_not_zero():
 
     row = score_question(QUESTION, returned, SESSIONS, attributed=False)
 
-    for metric in ("rr", "recall@5", "hit@5", "session@5"):
+    for metric in ("rr", "recall@5", "full_recall@5", "hit@5", "session@5"):
         assert row[metric] is None, metric
     assert row["attributed"] is False
     # The content WAS retrieved, and the text based metric says so. This is the
@@ -365,6 +568,7 @@ def test_means_drops_nulls_rather_than_averaging_them_as_zero():
 
     assert out["MRR"] is None
     assert out["recall@5"] is None
+    assert out["full_recall@5"] is None
     assert out["attributed"] is False
     assert "not computable" in out["attribution_unavailable"]
     # Still reports what it honestly can.

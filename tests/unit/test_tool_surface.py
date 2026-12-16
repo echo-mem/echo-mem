@@ -1,4 +1,4 @@
-"""The seven tools, their names and their parameters, pinned.
+"""The nine tools, their names and their parameters, pinned.
 
 A customer's client is configured against this surface and not against this
 repository. dugout has two memories on unchanged keys and calls `write_episode`
@@ -11,6 +11,12 @@ The intelligence platform added `across`, `trust`, `events`, `intelligence` and
 worth asserting rather than assuming. The list below was taken from v0.5.7 -
 the release a customer is actually running - and from this branch, and the two
 were identical. That is the baseline this file holds.
+
+Three deliberate additions since, all additive: the `declare_relation` tool
+and `include_superseded` on `query_memory` for #256, optional and defaulting to
+the answer the tool gave before it existed, and the `alias_relation` tool for
+#301. None changes a call that worked against 0.5.7. Each was added to the list below by hand,
+which is the point of the list.
 
 Why a literal list rather than a derivation: a test that builds its expectation
 from the same `list_tools()` call it checks compares the source with itself and
@@ -37,7 +43,8 @@ SURFACE = {
         ["scope", "session_id", "entities", "facts"],
     ),
     "query_memory": (
-        ["scope", "query", "top_k", "digest", "as_of", "known_at", "about"],
+        ["scope", "query", "top_k", "digest", "as_of", "known_at", "about",
+         "include_superseded"],
         ["scope"],
     ),
     "trace_cause": (
@@ -49,6 +56,14 @@ SURFACE = {
         ["scope", "fact_id", "note"],
     ),
     "get_audit_log": (["scope", "since"], ["scope"]),
+    "declare_relation": (
+        ["scope", "relation_type", "cardinality"],
+        ["scope", "relation_type"],
+    ),
+    "alias_relation": (
+        ["scope", "alias", "canonical"],
+        ["scope", "alias", "canonical"],
+    ),
     "pending_documents": (["project"], []),
     "mark_ingested": (["paths", "session_id"], ["paths"]),
 }
@@ -58,7 +73,7 @@ def _tools():
     return {t.name: (t.parameters or {}) for t in server.server._tool_manager.list_tools()}
 
 
-def test_the_engine_registers_exactly_these_seven_tools():
+def test_the_engine_registers_exactly_these_nine_tools():
     assert sorted(_tools()) == sorted(SURFACE)
 
 
