@@ -84,3 +84,15 @@ def test_a_zero_weight_removes_a_list_without_removing_its_members():
     content_only = reciprocal_rank_fusion([["a", "b"]])
 
     assert scores == content_only
+
+
+def test_a_zero_weight_drops_facts_only_that_list_found():
+    """The other half of zero: a fact no non-zero list found gets NO entry,
+    not a 0.0 one. Keeping it would let an unscored fact fill a caller's
+    top_k once the scored facts run out, so weight zero would differ from
+    the channel being off -- which is the ablation's baseline row."""
+    scores = reciprocal_rank_fusion([["a"], ["b", "a"]], weights=[1.0, 0.0])
+    content_only = reciprocal_rank_fusion([["a"]])
+
+    assert scores == content_only
+    assert "b" not in scores
