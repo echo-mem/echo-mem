@@ -482,6 +482,24 @@ def test_no_tool_published_over_mcp_can_grant_trust_or_export():
     )
 
 
+def _db_second(conn, rounding: str) -> int:
+    """This instant as whole seconds, read off the DATABASE's clock.
+
+    `excluded_after` compares `erasure_event.completed_at`, which is the
+    server's `now()`, with `as_of`. Taking `as_of` from the host's
+    `time.time()` instead put two clocks in one comparison: Colima's VM runs
+    a few milliseconds off the host, so a host second that had just ticked
+    over could still be the previous second on the server, and an erasure
+    completed "after" the moment read as one completed before it. It failed
+    one full-suite run in 1,269 and passed alone. `floor` gives a moment
+    strictly before anything the server does next; `ceil` one at or after
+    anything it has already done.
+    """
+    return int(conn.execute(
+        f"SELECT {rounding}(extract(epoch from clock_timestamp()))::bigint"
+    ).fetchone()[0])
+
+
 def test_an_as_of_answer_says_what_erasure_removed(migrated_db):
     """The honesty cost of erasure, paid out loud.
 
@@ -490,14 +508,12 @@ def test_an_as_of_answer_says_what_erasure_removed(migrated_db):
     silently would turn the one property a reader is meant to rely on into one
     they cannot.
     """
-    import time as _time
-
     from echo_memory.retrieval.query_memory import query_memory
 
     conn = connect(migrated_db)
     embedder = _embedder()
     _seed(conn, embedder)
-    before_erasure = int(_time.time())
+    before_erasure = _db_second(conn, "floor")
 
     erasure.erase(conn, GROUP, erasure.plan(conn, GROUP, entity=SUBJECT), requested_by="test")
 
@@ -515,16 +531,13 @@ def test_an_as_of_answer_says_what_erasure_removed(migrated_db):
 def test_an_erasure_before_the_as_of_moment_is_not_reported(migrated_db):
     """It removed facts that were already gone by then, so it changes nothing
     about what was believed at that moment."""
-    import time as _time
-
     from echo_memory.retrieval.query_memory import query_memory
 
     conn = connect(migrated_db)
     embedder = _embedder()
     _seed(conn, embedder)
     erasure.erase(conn, GROUP, erasure.plan(conn, GROUP, entity=SUBJECT), requested_by="test")
-    _time.sleep(1.1)
-    after_erasure = int(_time.time())
+    after_erasure = _db_second(conn, "ceil")
 
     past = query_memory(conn, GROUP, UNRELATED, 10, embedder, as_of=after_erasure)
 
