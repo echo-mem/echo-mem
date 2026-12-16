@@ -71,3 +71,33 @@ def test_an_unrelated_error_is_not_explained_away():
     """Swallowing a real failure behind a friendly setup message would hide it."""
     assert initdb.explain(Exception("connection refused")) is None
     assert initdb.explain(Exception("password authentication failed")) is None
+
+
+def test_init_db_runs_with_only_the_database_url(monkeypatch):
+    """Creating the schema reads no user/agent scope, so those variables must
+    not be required to reach the command; --check takes the same path."""
+    from echo_memory.cli import main as cli_main
+
+    monkeypatch.setenv("ECHO_MEMORY_DATABASE_URL", URL)
+    monkeypatch.delenv("ECHO_MEMORY_DATABASE_URL_FILE", raising=False)
+    monkeypatch.delenv("ECHO_MEMORY_USER_ID", raising=False)
+    monkeypatch.delenv("ECHO_MEMORY_AGENT_ID", raising=False)
+    seen = {}
+    monkeypatch.setattr(initdb, "upgrade", lambda url: seen.update(upgrade=url))
+    monkeypatch.setattr(initdb, "current", lambda url: seen.update(current=url))
+
+    assert cli_main.main(["init-db"]) == 0
+    assert cli_main.main(["init-db", "--check"]) == 0
+    assert seen == {"upgrade": URL, "current": URL}
+
+
+def test_init_db_without_a_database_url_says_so(monkeypatch, capsys):
+    from echo_memory.cli import main as cli_main
+
+    monkeypatch.delenv("ECHO_MEMORY_DATABASE_URL", raising=False)
+    monkeypatch.delenv("ECHO_MEMORY_DATABASE_URL_FILE", raising=False)
+    monkeypatch.delenv("ECHO_MEMORY_USER_ID", raising=False)
+    monkeypatch.delenv("ECHO_MEMORY_AGENT_ID", raising=False)
+
+    assert cli_main.main(["init-db"]) == 1
+    assert "ECHO_MEMORY_DATABASE_URL" in capsys.readouterr().err
