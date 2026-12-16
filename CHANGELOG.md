@@ -7,6 +7,15 @@ and test work do not.
 Versions before 0.4.0 predate this file. Their history is in the git log and in
 the pull requests, which carry the reasoning rather than just the diff.
 
+## Unreleased
+
+**`init-db` runs with only a database URL set.** Creating or upgrading the
+schema reads no user or agent scope, but the command ran after the full
+config load, so it failed demanding `ECHO_MEMORY_USER_ID` and
+`ECHO_MEMORY_AGENT_ID` - variables it never reads. It now resolves the URL
+the same way the config does, including `ECHO_MEMORY_DATABASE_URL_FILE`, and
+dispatches before that load; `--check` takes the same path.
+
 ## 0.8.0
 
 - **A writer can declare two relation names the same slot** (`alias_relation`, the ninth MCP tool; #301). `alias_relation(scope, alias, canonical)` says `alias` is another name for `canonical`, and a single-valued key reads through it: once `canonical` is declared single, a value written under either name retires the live value under the other. Facts keep the name they were written with. Aliases are one step deep (a chain is refused, naming the name to use), cardinality lives on the canonical (`declare_relation` refuses an alias name, and an alias with its own declaration is refused), and an alias over a single-valued canonical is refused while a subject would hold two live values of the joined slot. Entity merge and `include_superseded` read through aliases too. Undoing one is an operator command, `echo-memory relation unalias`, which un-retires nothing; `relation aliases` lists them. Both acts are audited (`relation_aliased`, `relation_unaliased`), and a whole-scope erasure removes a scope's aliases. Migration 0051 adds the `relation_alias` table. `relation_hints` now names `alias_relation`, and is silent for a name already declared the same slot as one the subject carries.
@@ -372,13 +381,6 @@ change discards the scope's segments and projects again, which is what
 The graph segment is deliberately left alone. Re-embedding changes vectors,
 not adjacency, and `graph_epoch` is about topology: bumping it here would
 invalidate every CSR in the scope to fix a vector.
-
-**`init-db` runs with only a database URL set.** Creating or upgrading the
-schema reads no user or agent scope, but the command ran after the full
-config load, so it failed demanding `ECHO_MEMORY_USER_ID` and
-`ECHO_MEMORY_AGENT_ID` - variables it never reads. It now resolves the URL
-the same way the config does, including `ECHO_MEMORY_DATABASE_URL_FILE`, and
-dispatches before that load; `--check` takes the same path.
 
 ## 0.7.0
 
