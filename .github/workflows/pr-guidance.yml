@@ -112,7 +112,7 @@ jobs:
               echo "Nothing outside \`tests/\` and \`.github/\`, so no entry is needed."
             elif [ "${has_changelog:-0}" != "0" ]; then
               echo "\`CHANGELOG.md\` is in the diff."
-            elif printf '%s' "$labels" | grep -q 'no changelog'; then
+            elif grep -q 'no changelog' <<<"$labels"; then
               echo "Labelled \`no changelog\`, which is the documented way to skip this."
             else
               echo "This changes files outside \`tests/\` and \`.github/\` and does not touch \`CHANGELOG.md\`, so that gate will fail."
