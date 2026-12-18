@@ -12,7 +12,7 @@ from fake_embedder import REFERENCE, VectorEmbedder, unit_vector_at_angle
 
 from echo_memory.infra.db import connect
 from echo_memory.ingestion.embeddings import LocalEmbedder
-from echo_memory.ingestion.write_episode import write_episode
+from echo_memory.ingestion.write_episode import MAX_ENTITIES, write_episode
 
 
 def test_new_entities_and_facts_create_nodes_edges_embeddings(migrated_db):
@@ -379,7 +379,7 @@ def test_validation_rejects_fact_referencing_unknown_entity(migrated_db):
 def test_validation_rejects_too_many_entities(migrated_db):
     conn = connect(migrated_db)
     embedder = VectorEmbedder({})
-    entities = [{"name": f"e{i}", "type": "tool"} for i in range(51)]
+    entities = [{"name": f"e{i}", "type": "tool"} for i in range(MAX_ENTITIES + 1)]
     result = write_episode(conn, "g1", "s1", entities, [], {}, embedder)
     assert "error" in result
     assert "too many entities" in result["error"]
