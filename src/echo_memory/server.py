@@ -189,20 +189,19 @@ def write_episode(
     batched and not at the end. You extract the entities and facts; this
     server never infers.
 
-    entities:
-      name  non-empty, unique within this call
-      type  any short string ("tool", "person", "decision") - not an enum
+    entities: name (non-empty, unique in this call), type (any short
+    string, not an enum).
 
     facts:
-      source/target   must each exactly match a name in entities
-      relation_type   any short string ("uses", "decided") - not an enum
-      fact            the sentence to remember, plain text
-      confidence      exactly one of "extracted" (stated), "inferred"
-                      (deduced), "ambiguous" (uncertain). Anything else,
-                      or a number, is rejected.
-      causal_hint     optional, only when the session said so: caused_by,
-                      led_to, enabled_by, blocked_by, contradicts. What
-                      trace_cause walks. Omit when merely associative.
+      source/target  each exactly a name in entities
+      relation_type  any short string ("uses"), not an enum
+      fact           the sentence to remember
+      confidence     "extracted" (stated), "inferred" (deduced) or
+                     "ambiguous" (uncertain), nothing else
+      causal_hint    optional, only when the session said so: caused_by,
+                     led_to, enabled_by, blocked_by, contradicts.
+    A later call with the same source, target and relation_type replaces
+    that fact; two such facts with different text in one call are refused.
 
     entity_resolutions (optional): only after a call returned
     ambiguous_entities, to say which candidate a mention meant:
