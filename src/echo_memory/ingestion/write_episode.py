@@ -221,6 +221,50 @@ class ValidationError(Exception):
     pass
 
 
+class InCallCollision(ValidationError):
+    """Two facts in one call share an identity and say different things.
+
+    Raised inside the transaction when the collision only appears after
+    resolution, so the episode rolls back whole. See `_collision_message`."""
+
+
+def _identity(fact: dict) -> tuple[str, str, str]:
+    return (fact.get("source"), fact.get("target"), fact.get("relation_type"))
+
+
+def _content(fact: dict) -> tuple:
+    """What `_restates` compares. Two facts equal on this and on identity
+    are one fact said twice, and the second is a restatement."""
+    return (fact.get("fact"), fact.get("confidence"), fact.get("causal_hint"))
+
+
+def _collision_message(first: int, second: int, fact: dict, resolved: bool = False) -> str:
+    """Why a call holding two facts with one identity is refused (#311).
+
+    A fact's identity is (source, target, relation_type). Across calls a
+    second fact with an existing identity is a correction and supersedes the
+    first. Inside one call there is no "later": a loader sending two passages
+    that both `describes` one page meant both, and collapsing them retired a
+    fact the caller never saw stored while the call reported `stored: true`.
+    `graph_edge_active_uniq` allows one live edge per identity, so keeping
+    both is not possible either. Refusing before anything is written is the
+    only answer that loses nothing silently.
+    """
+    how = (
+        "their names resolve to the same entities, so they"
+        if resolved else "they"
+    )
+    return (
+        f"facts[{first}] and facts[{second}] share source "
+        f"{fact.get('source')!r}, target {fact.get('target')!r} and "
+        f"relation_type {fact.get('relation_type')!r} but say different things; "
+        f"{how} would be one fact, and the second would replace the first. "
+        "Nothing was written. To keep both, give each its own target entity, "
+        "use a different relation_type, or join the two texts into one fact. "
+        "To replace an earlier fact, send the new one in a later call."
+    )
+
+
 #: Seconds of clock disagreement tolerated on `valid_from` before it counts as
 #: the future. A caller stamping "now" from its own clock is the common case,
 #: and 24ms of Colima skew has already turned a 3-day window into 4 elsewhere
@@ -294,6 +338,17 @@ def _validate(entities: list[dict], facts: list[dict]) -> None:
         if fact.get("target") not in entity_names:
             raise ValidationError(f"fact target {fact.get('target')!r} not in entities")
         _validate_valid_from(fact)
+
+    # Two facts with one identity in one call (#311). Identical content is a
+    # restatement and stays allowed; the loop records it as `restated`.
+    seen: dict[tuple, int] = {}
+    for index, fact in enumerate(facts):
+        key = _identity(fact)
+        if key in seen:
+            if _content(facts[seen[key]]) != _content(fact):
+                raise InCallCollision(_collision_message(seen[key], index, fact))
+        else:
+            seen[key] = index
 
 
 def _create_node(conn, group_id: str, name: str, type_: str, embedder) -> str:
@@ -1021,10 +1076,26 @@ def write_episode(
             # declared none, and then `slot` below is `[relation]`.
             alias_map = relation_alias.aliases(conn, group_id)
 
+            # Identities written by this call, by resolved node, and which
+            # fact wrote each. `_validate` compared names; two names the
+            # caller resolved onto one node meet only here (#311).
+            written_here: dict[tuple, int] = {}
+            fact_index = {id(f): i for i, f in enumerate(facts)}
+
             for fact in ready_facts:
                 source_id = name_to_node_id[fact["source"]]
                 target_id = name_to_node_id[fact["target"]]
                 relation = fact["relation_type"]
+                key = (str(source_id), str(target_id), relation)
+                if key in written_here:
+                    earlier = facts[written_here[key]]
+                    if _content(earlier) != _content(fact):
+                        raise InCallCollision(_collision_message(
+                            written_here[key], fact_index[id(fact)], fact,
+                            resolved=True,
+                        ))
+                else:
+                    written_here[key] = fact_index[id(fact)]
 
                 # The values this fact competes with.
                 #
@@ -1322,7 +1393,7 @@ def write_episode(
                 digest_result = query_memory(conn, group_id, None, 5, embedder, digest=True)
                 onboarding_sample = digest_result.get("facts")
 
-    except ResolutionError as e:
+    except (ResolutionError, InCallCollision) as e:
         # Raised inside the transaction, which therefore rolls back: a bad
         # resolved_to loses the whole episode rather than attaching some of
         # its facts to the wrong entity, which is the failure being fixed.
