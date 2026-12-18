@@ -7,6 +7,10 @@ and test work do not.
 Versions before 0.4.0 predate this file. Their history is in the git log and in
 the pull requests, which carry the reasoning rather than just the diff.
 
+## Unreleased
+
+- **`write_episode`'s input schema now says what an entity and a fact are** (#313). Both arguments were published as arrays of untyped objects, so the required fields and the closed sets for `confidence` and `causal_hint` were only in the description, which a client may truncate. The schema now lists them, with `maxItems`, `valid_from` and short field descriptions, built from the validator's own constants. It describes and does not validate: a bad call still reaches the validator and is refused as `stored: false`, not as a transport error. `echo_memory.ingestion.schema` exports the two types for the hosted service.
+
 ## 0.8.0
 
 - **A writer can declare two relation names the same slot** (`alias_relation`, the ninth MCP tool; #301). `alias_relation(scope, alias, canonical)` says `alias` is another name for `canonical`, and a single-valued key reads through it: once `canonical` is declared single, a value written under either name retires the live value under the other. Facts keep the name they were written with. Aliases are one step deep (a chain is refused, naming the name to use), cardinality lives on the canonical (`declare_relation` refuses an alias name, and an alias with its own declaration is refused), and an alias over a single-valued canonical is refused while a subject would hold two live values of the joined slot. Entity merge and `include_superseded` read through aliases too. Undoing one is an operator command, `echo-memory relation unalias`, which un-retires nothing; `relation aliases` lists them. Both acts are audited (`relation_aliased`, `relation_unaliased`), and a whole-scope erasure removes a scope's aliases. Migration 0051 adds the `relation_alias` table. `relation_hints` now names `alias_relation`, and is silent for a name already declared the same slot as one the subject carries.
