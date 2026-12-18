@@ -25,6 +25,8 @@ from echo_memory.infra.project import UNKNOWN as UNKNOWN_AGENT
 from echo_memory.ingestion import bootstrap as bootstrap_mod
 from echo_memory.ingestion import capture
 from echo_memory.ingestion.embeddings import Embedder, LocalEmbedder
+from echo_memory.ingestion.schema import Entities as _Entities
+from echo_memory.ingestion.schema import Facts as _Facts
 from echo_memory.ingestion.write_episode import (
     ValidationError as _WriteValidationError,
 )
@@ -178,8 +180,8 @@ def _tool(fn):
 def write_episode(
     scope: str,
     session_id: str,
-    entities: list[dict],
-    facts: list[dict],
+    entities: _Entities,
+    facts: _Facts,
     entity_resolutions: dict | None = None,
     assume_new: bool = False,
 ) -> dict:
