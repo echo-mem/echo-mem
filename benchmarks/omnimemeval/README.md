@@ -28,8 +28,16 @@ Then two one-line edits inside the clone:
 - `scripts/utils/ingest_helpers.py`, add `"echomem"` to `_CHAT_TIME_LIBS`, so
   each turn arrives with its `chat_time`.
 
-Search needs no entry: `generic_text_search` is the default dispatch and
-`search()` returns the newline-joined string it expects.
+Search needs an entry too, in two places. Without them the run stops at the
+first query with `No search function for lib 'echomem'` (found on the
+2026-12-16 LoCoMo pass; this README said otherwise until #314):
+
+- `scripts/locomo/locomo_search.py`, in its dispatch table:
+  `"echomem": generic_text_search,`
+- `scripts/utils/search_helpers.py`, in its dispatch table:
+  `"echomem": generic_text_search,`
+
+`search()` returns the newline-joined string `generic_text_search` expects.
 
 ## Running it
 
@@ -51,6 +59,25 @@ model named by `ECHO_MEMORY_LLM_API_KEY` + `ECHO_MEMORY_LLM_MODEL` (both or
 neither; half a provider is refused rather than silently falling back). Use
 the model the harness designates, `gpt-4.1-mini-2025-04-14`, which its
 protocol already provides for backends that need one.
+
+The default request shape is Anthropic's. For an OpenAI model set both of
+these as well, or every extraction call goes to the wrong endpoint:
+
+```sh
+export ECHO_MEMORY_LLM_SHAPE=openai
+export ECHO_MEMORY_LLM_BASE_URL=https://api.openai.com/v1
+```
+
+**Extraction mode does not work on conversation yet.** `distil.candidates`
+is the transcript distiller: its prompt asks for decisions, corrections,
+preferences and constraints about a piece of work, and tells the model to
+drop everything else. LoCoMo is two people chatting about their lives, so on
+the 2026-12-16 pass it returned 0 facts per batch and the store held 0 edges.
+The score that run produced (0.1662) measured an answerer with no memory, not
+Echo Mem. Until a conversational extractor exists, the verbatim configuration
+is the only one that stores anything on this benchmark, and a run in
+extraction mode should check that `ingest_report()["facts_written"]` is not
+zero before it is graded at all.
 
 The difference is the whole reason the mode exists. Measured on the same two
 turns:
