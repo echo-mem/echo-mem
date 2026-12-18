@@ -10,6 +10,7 @@ the pull requests, which carry the reasoning rather than just the diff.
 ## Unreleased
 
 - **`write_episode`'s input schema now says what an entity and a fact are** (#313). Both arguments were published as arrays of untyped objects, so the required fields and the closed sets for `confidence` and `causal_hint` were only in the description, which a client may truncate. The schema now lists them, with `maxItems`, `valid_from` and short field descriptions, built from the validator's own constants. It describes and does not validate: a bad call still reaches the validator and is refused as `stored: false`, not as a transport error. `echo_memory.ingestion.schema` exports the two types for the hosted service.
+- **One `write_episode` call could retire a fact it had just written, and still report `stored: true`** (#311). A fact's identity is `(source, target, relation_type)`; two facts in one call with one identity and different text (two passages that both `describes` one page) were treated as a correction, so the second retired the first inside the same transaction and the loss showed only as a `superseded` entry. Such a call is now refused before anything is written (`not_stored: "refused"`, not retryable), and the error names both facts by position and the three ways to keep both. Identical duplicates are still a restatement. Two different names the caller resolved onto one node are caught too, and roll the episode back whole. Across calls nothing changes: a later fact with an existing identity still supersedes.
 
 ## 0.8.0
 
