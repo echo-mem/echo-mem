@@ -7,6 +7,10 @@ and test work do not.
 Versions before 0.4.0 predate this file. Their history is in the git log and in
 the pull requests, which carry the reasoning rather than just the diff.
 
+## Unreleased
+
+- **`write_episode` accepts 200 entities per call, up from 50** (#312), matching the 200-fact limit. A load that gives each fact its own target entity (passages of a page, rows of a table) used to run out at 49 facts. Measured on a fresh store with the local embedder, one fact per passage, median of 5: 50 entities 0.58 s (11.9 ms/fact), 100 entities 0.75 s (7.6 ms/fact), 200 entities 1.23 s (6.2 ms/fact). One 200-entity call is faster than the four 50-entity calls it replaces.
+
 ## 0.8.0
 
 - **A writer can declare two relation names the same slot** (`alias_relation`, the ninth MCP tool; #301). `alias_relation(scope, alias, canonical)` says `alias` is another name for `canonical`, and a single-valued key reads through it: once `canonical` is declared single, a value written under either name retires the live value under the other. Facts keep the name they were written with. Aliases are one step deep (a chain is refused, naming the name to use), cardinality lives on the canonical (`declare_relation` refuses an alias name, and an alias with its own declaration is refused), and an alias over a single-valued canonical is refused while a subject would hold two live values of the joined slot. Entity merge and `include_superseded` read through aliases too. Undoing one is an operator command, `echo-memory relation unalias`, which un-retires nothing; `relation aliases` lists them. Both acts are audited (`relation_aliased`, `relation_unaliased`), and a whole-scope erasure removes a scope's aliases. Migration 0051 adds the `relation_alias` table. `relation_hints` now names `alias_relation`, and is silent for a name already declared the same slot as one the subject carries.
