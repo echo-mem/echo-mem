@@ -24,7 +24,7 @@ from echo_memory.ingestion.resolution import (
 from echo_memory.retrieval import bm25
 from echo_memory.retrieval.query_memory import query_memory
 
-MAX_ENTITIES = 50
+MAX_ENTITIES = 200
 MAX_FACTS = 200
 MAX_STRING_LEN = 4000
 VALID_CONFIDENCE = {"extracted", "inferred", "ambiguous"}
