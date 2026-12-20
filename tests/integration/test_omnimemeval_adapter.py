@@ -22,9 +22,7 @@ from pathlib import Path
 
 import pytest
 
-_ADAPTER = (
-    Path(__file__).resolve().parents[2] / "benchmarks" / "omnimemeval" / "echomem_client.py"
-)
+_ADAPTER = Path(__file__).resolve().parents[2] / "benchmarks" / "omnimemeval" / "echomem_client.py"
 
 
 def _load_adapter():
@@ -66,46 +64,66 @@ def _load_adapter():
 
 
 TURNS = [
-    {"role": "caroline", "content": "I adopted a beagle called Rusty",
-     "chat_time": "2026-03-04"},
-    {"role": "caroline", "content": "Rusty hates the vet but loves the beach",
-     "chat_time": "2026-05-02"},
+    {"role": "caroline", "content": "I adopted a beagle called Rusty", "chat_time": "2026-03-04"},
+    {
+        "role": "caroline",
+        "content": "Rusty hates the vet but loves the beach",
+        "chat_time": "2026-05-02",
+    },
 ]
 LATER = [
-    {"role": "caroline", "content": "I moved from Lisbon to Porto",
-     "chat_time": "2026-04-11"},
+    {"role": "caroline", "content": "I moved from Lisbon to Porto", "chat_time": "2026-04-11"},
 ]
 
 _BATCHES = [
-    {"facts": [
-        {"subject": "Caroline", "object": "Rusty", "relation": "adopted",
-         "fact": "Caroline adopted a beagle called Rusty.",
-         "quote": "I adopted a beagle called Rusty"},
-        {"subject": "Rusty", "object": "the beach", "relation": "loves",
-         "fact": "Rusty loves the beach.",
-         "quote": "Rusty hates the vet but loves the beach"},
-    ]},
-    {"facts": [
-        {"subject": "Caroline", "object": "Porto", "relation": "moved_to",
-         "fact": "Caroline moved to Porto.",
-         "quote": "I moved from Lisbon to Porto"},
-    ]},
+    {
+        "facts": [
+            {
+                "subject": "Caroline",
+                "object": "Rusty",
+                "relation": "adopted",
+                "fact": "Caroline adopted a beagle called Rusty.",
+                "quote": "I adopted a beagle called Rusty",
+            },
+            {
+                "subject": "Rusty",
+                "object": "the beach",
+                "relation": "loves",
+                "fact": "Rusty loves the beach.",
+                "quote": "Rusty hates the vet but loves the beach",
+            },
+        ]
+    },
+    {
+        "facts": [
+            {
+                "subject": "Caroline",
+                "object": "Porto",
+                "relation": "moved_to",
+                "fact": "Caroline moved to Porto.",
+                "quote": "I moved from Lisbon to Porto",
+            },
+        ]
+    },
 ]
 
 
 def _degrees(conn, group_id):
-    return dict(conn.execute(
-        """SELECT n.name,
+    return dict(
+        conn.execute(
+            """SELECT n.name,
                   (SELECT count(*) FROM public.graph_edge e
                     WHERE e.start_id = n.node_id OR e.end_id = n.node_id)
              FROM public.graph_node n WHERE n.group_id = %s""",
-        (group_id,),
-    ).fetchall())
+            (group_id,),
+        ).fetchall()
+    )
 
 
 def _relation_types(conn, group_id):
     return {
-        r[0] for r in conn.execute(
+        r[0]
+        for r in conn.execute(
             "SELECT DISTINCT relation_type FROM public.graph_edge WHERE group_id = %s",
             (group_id,),
         ).fetchall()
@@ -130,37 +148,44 @@ def test_verbatim_mode_builds_a_star_and_says_so(migrated_db, monkeypatch):
     degrees = _degrees(client._conn, group)
     utterances = [d for name, d in degrees.items() if name.startswith("turn-")]
     assert utterances and set(utterances) == {1}, degrees
-    assert client.ingest_report()["model_calls_at_write"] == 0
+    report = client.ingest_report()
+    assert report["mode"] == "verbatim" and "spend" not in report
+
+
+def _extracting(monkeypatch, migrated_db, tmp_path, cap="5"):
+    monkeypatch.setenv("ECHO_MEMORY_DATABASE_URL", migrated_db)
+    monkeypatch.setenv("ECHOMEM_EXTRACT", "1")
+    monkeypatch.setenv("ECHOMEM_EXTRACT_API_KEY", "stub-key-no-call-is-made")
+    monkeypatch.setenv("ECHOMEM_MAX_SPEND_USD", cap)
+    monkeypatch.setenv("ECHOMEM_SPEND_LEDGER", str(tmp_path / "spend.json"))
+    return _load_adapter().EchoMemClient()
+
+
+def _scripted(batches, tokens=(1000, 200)):
+    calls = {"n": 0}
+
+    def complete(system, prompt):
+        batch = batches[min(calls["n"], len(batches) - 1)]
+        calls["n"] += 1
+        return json.dumps(batch), tokens[0], tokens[1]
+
+    return complete, calls
 
 
 def test_extraction_mode_resolves_entities_across_separate_writes(
-    migrated_db, monkeypatch,
+    migrated_db,
+    monkeypatch,
+    tmp_path,
 ):
     """The property the whole graph claim rests on, demonstrated.
 
-    `Caroline` and `Rusty` are created by the first batch. The second batch
+    `Caroline` and `Rusty` are created by the first session. The second
     names `Caroline` again, and must land on the SAME node rather than making
     a second one - that is what "two sessions resolve onto the same entity"
     means, and it is the only thing that gives a query anywhere to walk.
-
-    Entities are deliberately not asserted new in this mode, so resolution
-    runs. Deferrals are counted rather than raised, because `write_episode`
-    returns successfully and stores nothing when it defers.
     """
-    monkeypatch.setenv("ECHO_MEMORY_DATABASE_URL", migrated_db)
-    monkeypatch.setenv("ECHOMEM_EXTRACT", "1")
-    monkeypatch.setenv("ECHO_MEMORY_LLM_API_KEY", "stub-key-no-call-is-made")
-    monkeypatch.setenv("ECHO_MEMORY_LLM_MODEL", "gpt-4.1-mini")
-
-    client = _load_adapter().EchoMemClient()
-    calls = {"n": 0}
-
-    def fake_complete(provider, system, prompt):
-        batch = _BATCHES[min(calls["n"], len(_BATCHES) - 1)]
-        calls["n"] += 1
-        return json.dumps(batch)
-
-    client._complete = fake_complete
+    client = _extracting(monkeypatch, migrated_db, tmp_path)
+    client._complete, _ = _scripted(_BATCHES)
 
     client.add(TURNS, "graph")
     client.add(LATER, "graph")
@@ -168,65 +193,184 @@ def test_extraction_mode_resolves_entities_across_separate_writes(
     group = "omnimemeval:graph"
     report = client.ingest_report()
     assert report["writes_deferred"] == 0, report
+    assert report["writes_refused"] == 0, report
     assert report["facts_written"] == 3, report
 
     # Real semantics, not one catch-all edge.
     assert _relation_types(client._conn, group) == {"adopted", "loves", "moved_to"}
 
     degrees = _degrees(client._conn, group)
-    # Named twice across two separate add() calls, so resolution must have
-    # reused the node rather than creating a second Caroline.
     assert degrees.get("Caroline") == 2, degrees
     assert degrees.get("Rusty") == 2, degrees
-    assert sum(1 for d in degrees.values() if d >= 2) >= 2, degrees
 
 
-def test_the_two_modes_do_not_produce_the_same_store(migrated_db, monkeypatch):
-    """Stated as a difference, because the README claims one.
-
-    If these ever converge, the README's warning that a verbatim number must
-    not be published as an extraction number has quietly become false, and
-    this is where that is noticed.
-    """
+def test_the_two_modes_do_not_produce_the_same_store(migrated_db, monkeypatch, tmp_path):
+    """Stated as a difference, because the README claims one."""
     monkeypatch.setenv("ECHO_MEMORY_DATABASE_URL", migrated_db)
     monkeypatch.delenv("ECHOMEM_EXTRACT", raising=False)
     plain = _load_adapter().EchoMemClient()
     plain.add(TURNS, "cmp-verbatim")
 
-    monkeypatch.setenv("ECHOMEM_EXTRACT", "1")
-    monkeypatch.setenv("ECHO_MEMORY_LLM_API_KEY", "stub-key-no-call-is-made")
-    monkeypatch.setenv("ECHO_MEMORY_LLM_MODEL", "gpt-4.1-mini")
-    rich = _load_adapter().EchoMemClient()
-    rich._complete = lambda p, s, pr: json.dumps(_BATCHES[0])
+    rich = _extracting(monkeypatch, migrated_db, tmp_path)
+    rich._complete, _ = _scripted([_BATCHES[0]])
     rich.add(TURNS, "cmp-extracted")
 
     verbatim_rels = _relation_types(plain._conn, "omnimemeval:cmp-verbatim")
     extracted_rels = _relation_types(rich._conn, "omnimemeval:cmp-extracted")
     assert verbatim_rels == {"said"}
-    assert extracted_rels != verbatim_rels, (
-        "the two configurations produced the same relation vocabulary, so "
-        "either extraction stopped working or verbatim started extracting"
-    )
     assert len(extracted_rels) > len(verbatim_rels), (extracted_rels, verbatim_rels)
 
 
-@pytest.mark.parametrize("missing", ["ECHO_MEMORY_LLM_API_KEY", "ECHO_MEMORY_LLM_MODEL"])
-def test_extraction_refuses_half_a_provider(migrated_db, monkeypatch, missing):
-    """Both or neither. A key with no model names nothing to call.
-
-    Worth a test because the failure this prevents is the quiet one: an
-    extraction run that silently falls back to storing turns would publish a
-    verbatim number under an extraction label.
-    """
+@pytest.mark.parametrize("missing", ["ECHOMEM_EXTRACT_API_KEY", "ECHOMEM_MAX_SPEND_USD"])
+def test_extraction_refuses_to_start_without_a_key_or_a_cap(
+    migrated_db,
+    monkeypatch,
+    tmp_path,
+    missing,
+):
+    """An extraction run that silently fell back to storing turns would
+    publish a verbatim number under an extraction label; one with no cap
+    could spend without limit."""
     monkeypatch.setenv("ECHO_MEMORY_DATABASE_URL", migrated_db)
     monkeypatch.setenv("ECHOMEM_EXTRACT", "1")
-    monkeypatch.setenv("ECHO_MEMORY_LLM_API_KEY", "stub-key-no-call-is-made")
-    monkeypatch.setenv("ECHO_MEMORY_LLM_MODEL", "gpt-4.1-mini")
+    monkeypatch.setenv("ECHOMEM_EXTRACT_API_KEY", "stub")
+    monkeypatch.setenv("ECHOMEM_MAX_SPEND_USD", "1")
+    monkeypatch.delenv("ANSWER_API_KEY", raising=False)
     monkeypatch.delenv(missing, raising=False)
-
-    # Named, not blind: a bare `Exception` here would be satisfied by an
-    # ImportError and would pass while proving nothing about the guard.
-    from echo_memory.cli.llm import ModelUnavailable
-
-    with pytest.raises(ModelUnavailable):
+    with pytest.raises(ValueError, match="API_KEY" if "KEY" in missing else "MAX_SPEND"):
         _load_adapter().EchoMemClient()
+
+
+def test_the_spend_cap_stops_the_run_before_the_next_call(migrated_db, monkeypatch, tmp_path):
+    """1M input tokens of gpt-4.1-mini is $0.40. With a $0.50 cap the second
+    call is still made ($0.40 spent is under the cap), which takes the run to
+    $0.80; the third is refused before it is made. The overshoot is bounded
+    by one call."""
+    client = _extracting(monkeypatch, migrated_db, tmp_path, cap="0.50")
+    client._complete, calls = _scripted(_BATCHES, tokens=(1_000_000, 0))
+    mod = sys.modules["ome_stub.echomem_client"]
+
+    client.add(TURNS, "capped")
+    client.add(LATER, "capped")
+    with pytest.raises(mod.SpendCapReached):
+        client.add(LATER, "capped")
+
+    assert calls["n"] == 2, "the call that crossed the cap is the last one made"
+    ledger = json.loads((tmp_path / "spend.json").read_text())
+    assert ledger["calls"] == 2 and ledger["usd"] == pytest.approx(0.80)
+
+
+def test_facts_sharing_an_identity_are_joined_not_lost(migrated_db, monkeypatch, tmp_path):
+    """Two facts with one (subject, object, relation) in one session: before
+    engine 0.8.1 one silently replaced the other, after it the call is
+    refused. The adapter joins them so both sentences are stored."""
+    client = _extracting(monkeypatch, migrated_db, tmp_path)
+    client._complete, _ = _scripted(
+        [
+            {
+                "facts": [
+                    {
+                        "subject": "Melanie",
+                        "object": "pottery",
+                        "relation": "likes",
+                        "fact": "Melanie likes pottery.",
+                    },
+                    {
+                        "subject": "Melanie",
+                        "object": "pottery",
+                        "relation": "likes",
+                        "fact": "Melanie took a pottery class in July 2023.",
+                    },
+                ]
+            }
+        ]
+    )
+    client.add(TURNS, "joined")
+
+    texts = [
+        r[0]
+        for r in client._conn.execute(
+            "SELECT fact FROM public.graph_edge WHERE group_id = %s AND t_invalid IS NULL",
+            ("omnimemeval:joined",),
+        ).fetchall()
+    ]
+    assert len(texts) == 1
+    assert "likes pottery" in texts[0] and "July 2023" in texts[0]
+    assert texts[0].startswith("[2026-03-04]"), "the session date rides in the text"
+
+
+def test_episodes_respect_the_entity_cap():
+    mod = _load_adapter()
+    facts = [
+        {
+            "subject": "User",
+            "object": f"thing {i}",
+            "relation": "owns",
+            "fact": f"The user owns thing {i}.",
+        }
+        for i in range(120)
+    ]
+    episodes = mod.episodes_from(facts, None, max_entities=50)
+    assert all(len(ents) <= 50 for ents, _ in episodes)
+    assert sum(len(batch) for _, batch in episodes) == 120
+    for ents, batch in episodes:
+        names = {e["name"] for e in ents}
+        assert all(f["source"] in names and f["target"] in names for f in batch)
+
+
+def test_verbatim_keeps_every_session(migrated_db, monkeypatch):
+    """Turn nodes were named turn-0, turn-1... per add() call, so the first
+    turn of the second session resolved onto the first session's and
+    replaced it."""
+    monkeypatch.setenv("ECHO_MEMORY_DATABASE_URL", migrated_db)
+    monkeypatch.delenv("ECHOMEM_EXTRACT", raising=False)
+    client = _load_adapter().EchoMemClient()
+    client.add([dict(t) for t in TURNS], "sessions")
+    client.add([dict(t) for t in LATER], "sessions")
+    live = client._conn.execute(
+        "SELECT count(*) FROM public.graph_edge WHERE group_id = %s AND t_invalid IS NULL",
+        ("omnimemeval:sessions",),
+    ).fetchone()[0]
+    assert live == 3
+
+
+def _verbatim(migrated_db, monkeypatch):
+    monkeypatch.setenv("ECHO_MEMORY_DATABASE_URL", migrated_db)
+    monkeypatch.delenv("ECHOMEM_EXTRACT", raising=False)
+    return _load_adapter().EchoMemClient()
+
+
+def test_verbatim_splits_a_turn_over_the_fact_limit(migrated_db, monkeypatch):
+    """A 9,000-character turn is stored as parts, not refused."""
+    client = _verbatim(migrated_db, monkeypatch)
+    long_turn = " ".join(["word"] * 1800)  # 8,999 characters
+    client.add(
+        [
+            {"role": "assistant", "name": "assistant", "content": long_turn},
+            {"role": "user", "name": "Ann", "content": "short"},
+        ],
+        "split-user",
+    )
+    report = client.ingest_report()
+    assert report["turns_split"] == 1
+    assert report["facts_written"] == 4  # three parts plus the short turn
+    assert report["writes_refused"] == 0
+    found = client.search("word word word", "split-user", 10)
+    assert "(part 1/3)" in found and "(part 3/3)" in found
+
+
+def test_split_text_never_exceeds_the_limit():
+    _split_text = _load_adapter()._split_text
+
+    text = "x" * 50 + " " + ("abc " * 3000)
+    parts = _split_text(text, 1000)
+    assert all(len(p) <= 1000 for p in parts)
+    assert " ".join(parts).split() == text.split()
+
+
+def test_a_closed_connection_is_reopened_once(migrated_db, monkeypatch):
+    client = _verbatim(migrated_db, monkeypatch)
+    client.add([{"role": "user", "name": "Ann", "content": "I moved to Pune"}], "rc-user")
+    client._conn.close()
+    assert "Pune" in client.search("where did Ann move", "rc-user", 5)
+    assert client.ingest_report()["reconnects"] == 1
