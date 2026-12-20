@@ -374,3 +374,51 @@ def test_a_closed_connection_is_reopened_once(migrated_db, monkeypatch):
     client._conn.close()
     assert "Pune" in client.search("where did Ann move", "rc-user", 5)
     assert client.ingest_report()["reconnects"] == 1
+
+
+def test_agentic_search_runs_the_models_queries_and_returns_every_fact(
+    migrated_db, monkeypatch, tmp_path
+):
+    """The model's own queries are run, results are unioned, and the loop stops
+    at DONE; a second store version is read through the scope rewrite."""
+    writer = _verbatim(migrated_db, monkeypatch)
+    writer.add(
+        [
+            {"role": "user", "name": "Ann", "content": "I adopted a beagle called Rusty"},
+            {"role": "user", "name": "Ann", "content": "I moved from Lisbon to Porto"},
+        ],
+        "ag_v1",
+    )
+    monkeypatch.setenv("ECHOMEM_AGENTIC_ROUNDS", "3")
+    monkeypatch.setenv("ANSWER_API_KEY", "test-key")
+    monkeypatch.setenv("ECHOMEM_MAX_SPEND_USD", "1")
+    monkeypatch.setenv("ECHOMEM_SPEND_LEDGER", str(tmp_path / "spend.json"))
+    monkeypatch.setenv("ECHOMEM_SCOPE_REWRITE", "ag_v2=ag_v1")
+    reader = _load_adapter().EchoMemClient()
+    script = [["beagle"], ["Porto"], []]
+    seen = []
+
+    def chat(messages, tools):
+        seen.append([m["role"] for m in messages])
+        queries = script[len(seen) - 1]
+        msg = {"role": "assistant", "content": "" if queries else "DONE"}
+        if queries:
+            msg["tool_calls"] = [
+                {
+                    "id": f"c{len(seen)}{i}",
+                    "type": "function",
+                    "function": {"name": "search", "arguments": json.dumps({"query": q})},
+                }
+                for i, q in enumerate(queries)
+            ]
+        return msg, 100, 10
+
+    reader._agent_chat = chat
+    found = reader.search("Where does Ann live and what is her dog called?", "ag_v2", 20)
+    assert "Rusty" in found and "Porto" in found
+    assert len(found.splitlines()) == len(set(found.splitlines()))
+    assert len(seen) == 3  # two searches, then DONE
+    assert seen[-1].count("tool") == 2
+    report = reader.ingest_report()
+    assert report["search_calls"] == 2
+    assert json.loads((tmp_path / "spend.json").read_text())["calls"] == 3

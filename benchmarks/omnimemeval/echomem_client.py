@@ -188,6 +188,58 @@ class SpendLedger:
         return self._update(lambda d: d)
 
 
+AGENT_TOP_K = 20
+AGENT_SNIPPET = 300
+AGENT_PROMPT = (
+    "You retrieve memories for someone who will answer a question from them. "
+    "Call search with a query; read the results; search again with different "
+    "words, names, dates or a narrower aspect if anything the question needs "
+    "is missing. You may search at most {rounds} times. When the results "
+    "cover the question, or more searching will not help, reply with the "
+    "single word DONE. Do not answer the question yourself."
+)
+SEARCH_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "search",
+        "description": "Search the user's memories. Returns up to 20 matching memories.",
+        "parameters": {
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+        },
+    },
+}
+
+
+def _openai_tool_chat(model, api_key, base_url):
+    """One tool-calling turn: returns (assistant message dict, in, out tokens)."""
+    clients = []
+
+    def chat(messages, tools):
+        if not clients:
+            from openai import OpenAI
+
+            clients.append(OpenAI(api_key=api_key, base_url=base_url))
+        resp = clients[0].chat.completions.create(
+            model=model, temperature=0, messages=messages, tools=tools
+        )
+        msg = resp.choices[0].message
+        out = {"role": "assistant", "content": msg.content or ""}
+        if msg.tool_calls:
+            out["tool_calls"] = [
+                {
+                    "id": c.id,
+                    "type": "function",
+                    "function": {"name": c.function.name, "arguments": c.function.arguments},
+                }
+                for c in msg.tool_calls
+            ]
+        return out, resp.usage.prompt_tokens, resp.usage.completion_tokens
+
+    return chat
+
+
 def _openai_complete(model, api_key, base_url):
     """A completion function returning (text, input_tokens, output_tokens).
 
@@ -357,6 +409,16 @@ class EchoMemClient:
         # different systems and their numbers are not interchangeable; see the
         # module docstring and the README beside this file.
         self._extract = env_bool("ECHOMEM_EXTRACT", False)
+        # Agentic retrieval: a model chooses the queries and may search again
+        # after reading results. Not the OmniMemEval protocol (one search,
+        # then answer), so its numbers are a separate, labelled row.
+        self._agentic_rounds = env_int("ECHOMEM_AGENTIC_ROUNDS", 0)
+        # Read a store ingested under another run's version name, so a
+        # retrieval-only arm reuses that ingest instead of paying for it again.
+        rewrite = env_str("ECHOMEM_SCOPE_REWRITE", "") or ""
+        self._rewrite = tuple(rewrite.split("=", 1)) if "=" in rewrite else None
+        self._searches = 0
+        self._search_calls = 0
         self._deferred = 0
         self._written = 0
         self._facts_stored = 0
@@ -366,6 +428,22 @@ class EchoMemClient:
         self._resolved_new = 0
         self._refused = 0
         self._extract_failures = 0
+        if self._agentic_rounds:
+            self._agent_model = env_str("ECHOMEM_AGENTIC_MODEL", DEFAULT_EXTRACT_MODEL)
+            if self._agent_model not in PRICES:
+                raise ValueError(f"echomem: no price for {self._agent_model!r}")
+            key = env_str("ANSWER_API_KEY")
+            cap = env_str("ECHOMEM_MAX_SPEND_USD")
+            if not key or not cap:
+                raise ValueError(
+                    "echomem: agentic retrieval needs ANSWER_API_KEY and ECHOMEM_MAX_SPEND_USD"
+                )
+            self._agent_ledger = SpendLedger(
+                env_str("ECHOMEM_SPEND_LEDGER", "results/echomem_spend.json"), float(cap)
+            )
+            self._agent_chat = _openai_tool_chat(
+                self._agent_model, key, env_str("ANSWER_BASE_URL") or DEFAULT_BASE_URL
+            )
         if self._extract:
             self._model = env_str("ECHOMEM_EXTRACT_MODEL", DEFAULT_EXTRACT_MODEL)
             if self._model not in PRICES:
@@ -431,6 +509,11 @@ class EchoMemClient:
             return fn(self._conn, *args, **kwargs)
 
     # ── scope ────────────────────────────────────────────────────────────────
+
+    def _read_scope(self, user_id: str) -> str:
+        if self._rewrite:
+            user_id = user_id.replace(*self._rewrite)
+        return self._group_id(user_id)
 
     @staticmethod
     def _group_id(user_id: str) -> str:
@@ -564,6 +647,8 @@ class EchoMemClient:
             "facts_written": self._facts_stored,
             "turns_split": self._split_turns,
             "reconnects": self._reconnects,
+            "questions_searched": self._searches,
+            "search_calls": self._search_calls,
             "writes_deferred": self._deferred,
             "writes_refused": self._refused,
             "ambiguous_resolved_new": self._resolved_new,
@@ -667,16 +752,61 @@ class EchoMemClient:
 
     def search(self, query, user_id, top_k) -> str:
         """Return newline-joined fact text, the shape generic_text_search wants."""
+        if self._agentic_rounds:
+            return self._agentic_search(query, user_id)
+        return "\n".join(self._facts(query, self._read_scope(user_id), top_k))
+
+    def _facts(self, query, group_id, top_k) -> list[str]:
         from echo_memory.retrieval.query_memory import query_memory
 
+        self._search_calls += 1
         found = self._db(
             query_memory,
-            self._group_id(user_id),
+            group_id,
             query,
             min(int(top_k), self._top_k_cap),
             self._embedder,
         )
-        return "\n".join(f.get("fact", "") for f in found.get("facts", []) if f.get("fact"))
+        return [f["fact"] for f in found.get("facts", []) if f.get("fact")]
+
+    def _agentic_search(self, question, user_id) -> str:
+        """Let the model search up to N times, then hand back everything found.
+
+        The model sees each result clipped to AGENT_SNIPPET characters, enough
+        to judge relevance and choose the next query; the answer step gets the
+        full text of every distinct fact retrieved, in first-seen order. The
+        answer prompt and the judge are the harness's own and are untouched:
+        only who writes the queries changes.
+        """
+        group_id = self._read_scope(user_id)
+        seen: dict[str, None] = {}
+        messages = [
+            {"role": "system", "content": AGENT_PROMPT.format(rounds=self._agentic_rounds)},
+            {"role": "user", "content": question},
+        ]
+        self._searches += 1
+        for _ in range(self._agentic_rounds):
+            self._agent_ledger.check()
+            msg, tin, tout = self._agent_chat(messages, [SEARCH_TOOL])
+            self._agent_ledger.record(self._agent_model, tin, tout)
+            calls = msg.get("tool_calls") or []
+            if not calls:
+                break
+            messages.append(msg)
+            for call in calls:
+                try:
+                    q = json.loads(call["function"]["arguments"]).get("query") or question
+                except (ValueError, AttributeError):
+                    q = question
+                facts = self._facts(q, group_id, AGENT_TOP_K)
+                for f in facts:
+                    seen.setdefault(f, None)
+                listing = "\n".join(f"- {f[:AGENT_SNIPPET]}" for f in facts) or "(nothing found)"
+                messages.append({"role": "tool", "tool_call_id": call["id"], "content": listing})
+        if not seen:  # the model never searched: fall back to the question itself
+            for f in self._facts(question, group_id, AGENT_TOP_K):
+                seen.setdefault(f, None)
+        return "\n".join(seen)
 
     # ── cleanup ──────────────────────────────────────────────────────────────
 
