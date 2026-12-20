@@ -54,30 +54,34 @@ comparable to the table.
 ## Two configurations, and they are two systems
 
 `ECHOMEM_EXTRACT=1` switches the adapter from storing turns to extracting
-entities and facts first, through `echo_memory.distil.candidates` and the
-model named by `ECHO_MEMORY_LLM_API_KEY` + `ECHO_MEMORY_LLM_MODEL` (both or
-neither; half a provider is refused rather than silently falling back). Use
-the model the harness designates, `gpt-4.1-mini-2025-04-14`, which its
-protocol already provides for backends that need one.
-
-The default request shape is Anthropic's. For an OpenAI model set both of
-these as well, or every extraction call goes to the wrong endpoint:
+entities and facts first, with a conversational extractor that lives in the
+adapter. It reads a session in chunks of up to 24,000 characters, resolves
+relative dates against the session date, and writes what it finds through
+`write_episode`, the way an agent holding the conversation would. One model
+call per chunk; the server itself still never calls a model.
 
 ```sh
-export ECHO_MEMORY_LLM_SHAPE=openai
-export ECHO_MEMORY_LLM_BASE_URL=https://api.openai.com/v1
+export ECHOMEM_EXTRACT=1
+export ECHOMEM_MAX_SPEND_USD=10          # required; the run stops at this cap
+export ECHOMEM_SPEND_LEDGER=results/echomem_spend.json
+# The key falls back to ANSWER_API_KEY and the endpoint to ANSWER_BASE_URL.
+# ECHOMEM_EXTRACT_MODEL defaults to gpt-4.1-mini-2025-04-14, the harness's own.
 ```
 
-**Extraction mode does not work on conversation yet.** `distil.candidates`
-is the transcript distiller: its prompt asks for decisions, corrections,
-preferences and constraints about a piece of work, and tells the model to
-drop everything else. LoCoMo is two people chatting about their lives, so on
-the 2026-12-16 pass it returned 0 facts per batch and the store held 0 edges.
-The score that run produced (0.1662) measured an answerer with no memory, not
-Echo Mem. Until a conversational extractor exists, the verbatim configuration
-is the only one that stores anything on this benchmark, and a run in
-extraction mode should check that `ingest_report()["facts_written"]` is not
-zero before it is graded at all.
+The cap is enforced from a ledger file shared by every worker, and a model
+with no known price is refused, so a run cannot spend past it. Extraction
+mode refuses to start without a key or a cap rather than quietly falling back
+to verbatim. Check `ingest_report()["facts_written"]` before grading: an
+earlier pass with the transcript distiller (`distil.candidates`) stored 0
+facts on LoCoMo, and the 0.1662 it produced measured an answerer with no
+memory.
+
+Verbatim mode splits a turn over 4,000 characters, the most one fact holds,
+into numbered parts, each its own utterance node. Long assistant turns in
+LongMemEval and BEAM were otherwise refused whole. A connection the server
+closed is reopened once; `ingest_report()` counts both (`turns_split`,
+`reconnects`). Run a long pass under `caffeinate -i`: a pilot lost most of a
+LongMemEval session set when the machine slept.
 
 The difference is the whole reason the mode exists. Measured on the same two
 turns:
@@ -87,7 +91,7 @@ turns:
 | relation types | 1 (`said`) | 4 (`adopted`, `loves`, `moved_to`, `dislikes`) |
 | node degrees | every utterance 1 | `Rusty` 3, `Caroline` 2 |
 | entities reused across `add()` calls | never | yes |
-| model calls at write | 0 | one per 40-turn batch |
+| model calls at write | 0 | one per 24,000-character chunk |
 
 Ingested as turns, LoCoMo gives Echo Mem **5,882 degree-1 leaves under one
 relation type**. Nothing in that shape touches the graph, so a number from it
@@ -104,10 +108,10 @@ a run should print them. A silent deferral once cost a customer 25,000 facts.
 
 ## Two things to state with any number this produces
 
-**This measures the retrieval configuration, not the extraction one.** Echo
+**A verbatim number measures the retrieval configuration, not the extraction one.** Echo
 Mem's server never calls a model: in production the calling agent supplies the
 entities and facts as part of a turn it was taking anyway. A benchmark harness
-has no agent, so the adapter stores each turn verbatim as one fact and
+has no agent, so verbatim mode stores each turn as one fact and
 retrieves over those. That is a faithful run of the write path and it costs
 zero model calls, but it is not the same system as Echo Mem holding
 agent-extracted facts, and the two have different recall. Publishing a number
