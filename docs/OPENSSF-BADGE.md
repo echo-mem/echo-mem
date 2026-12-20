@@ -360,13 +360,13 @@ CONFIRM THIS YOURSELF. Suggested wording: yes, and the repository is the evidenc
 
 > The software produced by the project MUST use, by default, only cryptographic protocols and algorithms that are publicly published and reviewed by experts (if cryptographic protocols and algorithms are used).
 
-The engine's whole cryptographic surface is four lines, all standard library on OpenSSL: HMAC-SHA256 for the erasure subject digest (erasure.py:101), SHA-256 for a capture content hash (ingestion/capture.py:25) and an eval digest (eval/external.py:541), and `secrets.token_urlsafe` for the generated Postgres password (cli/quickstart.py:52). All published and reviewed. Of those only the HMAC and the token are security mechanisms; the two SHA-256 uses are deduplication and identity keys.
+The engine's cryptographic surface, all on OpenSSL: HMAC-SHA256 for the erasure subject digest (erasure.py) and the keyed attestation chain (attestation.py), SHA-256 for a capture content hash (ingestion/capture.py) and an eval digest (eval/external.py), `secrets.token_urlsafe` for the generated Postgres password (cli/quickstart.py), and exchange-bundle signatures (exchange/sign.py): ed25519, HMAC-SHA256, or the post-quantum hybrid ed25519 + ML-DSA-65 (FIPS 204). All published and reviewed. No RSA anywhere. The two SHA-256 uses are deduplication and identity keys rather than security mechanisms.
 
 **`crypto_call`** `SHOULD` — **Met**
 
 > If the software produced by the project is an application or library, and its primary purpose is not to implement cryptography, then it SHOULD only call on software specifically designed to implement cryptographic functions; it SHOULD NOT re-implement its own.
 
-Nothing is implemented from primitives. `hmac`, `hashlib` and `secrets` from the Python standard library are the only things used.
+Nothing is implemented from primitives. `hmac`, `hashlib` and `secrets` from the Python standard library, and the `cryptography` package for ed25519 and ML-DSA, are the only things used.
 
 **`crypto_floss`** `MUST` — **Met**
 
@@ -378,7 +378,7 @@ Python's standard library, on OpenSSL. All FLOSS.
 
 > The security mechanisms within the software produced by the project MUST use default keylengths that at least meet the NIST minimum requirements through the year 2030 (as stated in 2012). It MUST be possible to configure the software so that smaller keylengths are completely disabled.
 
-HMAC-SHA256, a 256 bit construction. The one generated secret, the Postgres password in cli/quickstart.py, is `secrets.token_urlsafe(24)`, 192 bits of entropy.
+HMAC-SHA256, a 256 bit construction; ed25519 at a 128 bit classical level; ML-DSA-65 at NIST post-quantum category 3. The one generated secret, the Postgres password in cli/quickstart.py, is `secrets.token_urlsafe(24)`, 192 bits of entropy.
 
 **`crypto_working`** `MUST` — **Met**
 
