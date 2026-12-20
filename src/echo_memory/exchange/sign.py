@@ -52,6 +52,32 @@ already trust the other is often enough, and which is worth nothing as evidence
 to a third party. ed25519 does not have that property and is preferred wherever
 it is available. `describe` says which one a given anchor gives you rather than
 letting a report imply the stronger claim.
+
+## Post-quantum: ed25519 + ML-DSA-65, both or nothing
+
+ed25519, like every elliptic-curve and RSA signature, falls to a large enough
+quantum computer: Shor's algorithm recovers the private key from the public
+one, and the public key is published by design. A bundle verified years after
+it was signed is exactly the case where that matters.
+
+`ed25519+ml-dsa-65` signs the same bytes with both ed25519 and ML-DSA-65
+(FIPS 204, NIST category 3) and accepts only if BOTH verify. It is a hybrid
+rather than ML-DSA alone because ML-DSA is new and ed25519 is not: a break in
+either one leaves the other standing. The anchor declares the hybrid, so a
+bundle that strips the ML-DSA half and calls itself plain ed25519 is refused
+by the same algorithm-from-the-anchor rule that stops HMAC confusion. Both
+halves sign under a domain prefix, so the ed25519 half of a hybrid signature
+is not a valid plain ed25519 signature over the same manifest.
+
+A hybrid key is 64 bytes: the ed25519 seed then the ML-DSA seed. Its public
+anchor is 1,984 bytes (32 + 1,952) and a signature 3,373 (64 + 3,309).
+Declare it in `ECHO_MEMORY_EXCHANGE_KEYS` as `key_id:ed25519+ml-dsa-65:hex`;
+a two-part `key_id:hex` entry keeps its old meaning, so no existing key
+changes algorithm underneath its partners.
+
+HMAC-SHA256 needs no replacement. Grover's algorithm at most halves a
+symmetric key's strength, and a 128-bit floor is what `MIN_HMAC_KEY_BYTES`
+already enforces.
 """
 
 from __future__ import annotations
@@ -75,6 +101,29 @@ try:
 except ImportError:  # pragma: no cover - exercised by a deployment without it
     HAVE_ED25519 = False
 
+
+def _mldsa_available() -> bool:
+    try:
+        from cryptography.exceptions import UnsupportedAlgorithm
+        from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
+    except ImportError:  # pragma: no cover - cryptography older than ML-DSA
+        return False
+    # The module imports on a build whose OpenSSL lacks ML-DSA; using it is
+    # the only real check.
+    try:
+        MLDSA65PrivateKey.from_seed_bytes(bytes(32))
+    except UnsupportedAlgorithm:  # pragma: no cover - OpenSSL < 3.5
+        return False
+    return True
+
+
+HAVE_MLDSA = _mldsa_available()
+if HAVE_MLDSA:
+    from cryptography.hazmat.primitives.asymmetric.mldsa import (
+        MLDSA65PrivateKey,
+        MLDSA65PublicKey,
+    )
+
 #: Signing keys, as `key_id:hexkey,key_id:hexkey`. For ed25519 the hex is a 32
 #: byte private seed; for HMAC it is the shared secret. Read from the
 #: environment and never from the database, for the reason
@@ -89,7 +138,19 @@ KEY_ID_ENV = "ECHO_MEMORY_EXCHANGE_KEY_ID"
 
 ALG_ED25519 = "ed25519"
 ALG_HMAC = "hmac-sha256"
-ALGORITHMS = (ALG_ED25519, ALG_HMAC)
+ALG_HYBRID = "ed25519+ml-dsa-65"
+ALGORITHMS = (ALG_ED25519, ALG_HMAC, ALG_HYBRID)
+
+#: Byte lengths of the hybrid's parts. Private: ed25519 seed + ML-DSA seed.
+MLDSA_SEED_BYTES = 32
+MLDSA65_PUBLIC_BYTES = 1952
+MLDSA65_SIGNATURE_BYTES = 3309
+ED25519_SIGNATURE_BYTES = 64
+HYBRID_PRIVATE_BYTES = 32 + MLDSA_SEED_BYTES
+HYBRID_PUBLIC_BYTES = 32 + MLDSA65_PUBLIC_BYTES
+#: Prefixed to the manifest before either half signs it, so neither half is a
+#: valid signature in any other scheme over the same manifest.
+HYBRID_DOMAIN = b"echo-mem/exchange-manifest/ed25519+ml-dsa-65\x00"
 
 #: An ed25519 private seed and public key are both exactly this long.
 ED25519_KEY_BYTES = 32
@@ -140,6 +201,12 @@ class TrustedKey:
     def describe(self) -> str:
         """What this anchor's signatures are worth, in one phrase, so a report
         cannot imply the stronger claim."""
+        if self.alg == ALG_HYBRID:
+            return (
+                f"{self.key_id}: ed25519 + ML-DSA-65, so a signature could only "
+                f"have been made by the holder of the private key, and forging "
+                f"one needs both schemes broken, one of them post-quantum"
+            )
         if self.alg == ALG_ED25519:
             return (
                 f"{self.key_id}: ed25519, so a signature could only have been "
@@ -162,30 +229,51 @@ def preferred_alg() -> str:
     return ALG_ED25519 if HAVE_ED25519 else ALG_HMAC
 
 
-def _parse_keys(spec: str) -> dict[str, bytes]:
-    keys: dict[str, bytes] = {}
+def _parse_key_specs(spec: str) -> dict[str, tuple[str | None, bytes]]:
+    """`key_id:hexkey` (algorithm inferred, as before) or `key_id:alg:hexkey`."""
+    keys: dict[str, tuple[str | None, bytes]] = {}
     for entry in spec.split(","):
         entry = entry.strip()
         if not entry:
             continue
-        key_id, _, hexkey = entry.partition(":")
+        parts = [p.strip() for p in entry.split(":")]
+        if len(parts) == 2:
+            key_id, alg, hexkey = parts[0], None, parts[1]
+        elif len(parts) == 3:
+            key_id, alg, hexkey = parts
+            if alg not in ALGORITHMS:
+                raise SignatureError(
+                    f"{KEYS_ENV} entry for {key_id!r} names algorithm {alg!r}, "
+                    f"expected one of {ALGORITHMS}"
+                )
+        else:
+            key_id, alg, hexkey = "", None, ""
         if not key_id or not hexkey:
             raise SignatureError(
-                f"{KEYS_ENV} entry {entry!r} is not key_id:hexkey"
+                f"{KEYS_ENV} entry {entry!r} is not key_id:hexkey or key_id:alg:hexkey"
             )
         try:
-            keys[key_id.strip()] = bytes.fromhex(hexkey.strip())
+            keys[key_id] = (alg, bytes.fromhex(hexkey))
         except ValueError:
-            raise SignatureError(
-                f"{KEYS_ENV} entry for {key_id!r} is not hex"
-            ) from None
+            raise SignatureError(f"{KEYS_ENV} entry for {key_id!r} is not hex") from None
     return keys
+
+
+def _parse_keys(spec: str) -> dict[str, bytes]:
+    return {k: material for k, (_alg, material) in _parse_key_specs(spec).items()}
 
 
 def signing_keys(env: Mapping[str, str] | None = None) -> dict[str, bytes]:
     """Every key this deployment can sign with, by id."""
     env = env if env is not None else os.environ
     return _parse_keys(env.get(KEYS_ENV, ""))
+
+
+def declared_alg(key_id: str, env: Mapping[str, str] | None = None) -> str | None:
+    """The algorithm a key's entry names, or None for a two-part legacy entry."""
+    env = env if env is not None else os.environ
+    entry = _parse_key_specs(env.get(KEYS_ENV, "")).get(key_id)
+    return entry[0] if entry else None
 
 
 def current_key_id(env: Mapping[str, str] | None = None) -> str | None:
@@ -217,6 +305,11 @@ def _signing_key(env: Mapping[str, str] | None, alg: str) -> tuple[str, bytes]:
             f"key {key_id!r} is {len(material)} bytes; an ed25519 private "
             f"seed is {ED25519_KEY_BYTES}"
         )
+    if alg == ALG_HYBRID and len(material) != HYBRID_PRIVATE_BYTES:
+        raise SignatureError(
+            f"key {key_id!r} is {len(material)} bytes; an {ALG_HYBRID} key is "
+            f"{HYBRID_PRIVATE_BYTES}: the ed25519 seed, then the ML-DSA seed"
+        )
     if alg == ALG_HMAC and len(material) < MIN_HMAC_KEY_BYTES:
         raise SignatureError(
             f"key {key_id!r} is {len(material)} bytes; refusing to sign with "
@@ -238,7 +331,9 @@ def sign(
     bytes signed are `canonical(body)` so that the verifier reconstructs
     exactly what was signed from the manifest it received.
     """
-    alg = alg or preferred_alg()
+    if alg is None:
+        key_id = current_key_id(env)
+        alg = (declared_alg(key_id, env) if key_id else None) or preferred_alg()
     if alg not in ALGORITHMS:
         raise SignatureError(f"unknown algorithm {alg!r}, expected one of {ALGORITHMS}")
     if alg == ALG_ED25519 and not HAVE_ED25519:
@@ -246,11 +341,19 @@ def sign(
             "ed25519 needs the `cryptography` package, which is not installed "
             f"here. Pass alg={ALG_HMAC!r} to sign with a shared secret instead."
         )
+    if alg == ALG_HYBRID and not HAVE_MLDSA:
+        raise SignatureError(
+            f"{ALG_HYBRID} needs ML-DSA, which this `cryptography` build lacks "
+            f"(it needs cryptography 47+ on OpenSSL 3.5+). Refusing to fall back "
+            f"to a signature that is not post-quantum."
+        )
 
     key_id, material = _signing_key(env, alg)
     body = canonical(manifest_without_sig)
 
-    if alg == ALG_ED25519:
+    if alg == ALG_HYBRID:
+        value = _hybrid_sign(material, body).hex()
+    elif alg == ALG_ED25519:
         value = Ed25519PrivateKey.from_private_bytes(material).sign(body).hex()
     else:
         value = hmac.new(material, body, hashlib.sha256).hexdigest()
@@ -269,6 +372,18 @@ def trust_anchor(key_id: str, *, env: Mapping[str, str] | None = None) -> Truste
     if key_id not in keys:
         raise SignatureError(f"no signing key {key_id!r} in {KEYS_ENV}")
     material = keys[key_id]
+    declared = declared_alg(key_id, env)
+    if declared == ALG_HYBRID:
+        if not (HAVE_ED25519 and HAVE_MLDSA):
+            raise SignatureError(f"{ALG_HYBRID} needs `cryptography` with ML-DSA")
+        if len(material) != HYBRID_PRIVATE_BYTES:
+            raise SignatureError(
+                f"key {key_id!r} is {len(material)} bytes; an {ALG_HYBRID} key "
+                f"is {HYBRID_PRIVATE_BYTES}"
+            )
+        return TrustedKey(key_id=key_id, alg=ALG_HYBRID, material=_hybrid_public(material))
+    if declared == ALG_HMAC:
+        return TrustedKey(key_id=key_id, alg=ALG_HMAC, material=material)
     if HAVE_ED25519 and len(material) == ED25519_KEY_BYTES:
         public = Ed25519PrivateKey.from_private_bytes(material).public_key()
         return TrustedKey(
@@ -295,14 +410,11 @@ def parse_anchors(spec: str) -> dict[str, TrustedKey]:
             continue
         parts = entry.split(":")
         if len(parts) != 3:
-            raise SignatureError(
-                f"trusted key {entry!r} is not key_id:alg:hexkey"
-            )
+            raise SignatureError(f"trusted key {entry!r} is not key_id:alg:hexkey")
         key_id, alg, hexkey = (p.strip() for p in parts)
         if alg not in ALGORITHMS:
             raise SignatureError(
-                f"trusted key {key_id!r} names algorithm {alg!r}, expected one "
-                f"of {ALGORITHMS}"
+                f"trusted key {key_id!r} names algorithm {alg!r}, expected one of {ALGORITHMS}"
             )
         try:
             material = bytes.fromhex(hexkey)
@@ -371,6 +483,24 @@ def check(
     except ValueError:
         return False, f"the signature value for key {key_id!r} is not hex"
 
+    if alg == ALG_HYBRID:
+        if not (HAVE_ED25519 and HAVE_MLDSA):
+            return False, (
+                f"this bundle is signed with {ALG_HYBRID} and ML-DSA is not "
+                f"available here, so the signature cannot be checked. Not "
+                f"accepted: an unverifiable signature is not a verified one."
+            )
+        if len(anchor.material) != HYBRID_PUBLIC_BYTES:
+            return False, (
+                f"trusted key {key_id!r} is {len(anchor.material)} bytes; an "
+                f"{ALG_HYBRID} public key is {HYBRID_PUBLIC_BYTES}"
+            )
+        if len(raw) != ED25519_SIGNATURE_BYTES + MLDSA65_SIGNATURE_BYTES:
+            return False, _altered(key_id)
+        if not _hybrid_verify(anchor.material, raw, body):
+            return False, _altered(key_id)
+        return True, f"{ALG_HYBRID} signature by {key_id!r} is valid, both halves"
+
     if alg == ALG_ED25519:
         if not HAVE_ED25519:
             return False, (
@@ -395,6 +525,35 @@ def check(
         f"hmac-sha256 signature by {key_id!r} is valid, which proves a holder "
         f"of that shared secret built this bundle and no more"
     )
+
+
+def _hybrid_sign(material: bytes, body: bytes) -> bytes:
+    message = HYBRID_DOMAIN + body
+    ed = Ed25519PrivateKey.from_private_bytes(material[:32]).sign(message)
+    pq = MLDSA65PrivateKey.from_seed_bytes(material[32:]).sign(message)
+    return ed + pq
+
+
+def _hybrid_public(material: bytes) -> bytes:
+    ed = Ed25519PrivateKey.from_private_bytes(material[:32]).public_key()
+    pq = MLDSA65PrivateKey.from_seed_bytes(material[32:]).public_key()
+    return ed.public_bytes_raw() + pq.public_bytes_raw()
+
+
+def _hybrid_verify(public: bytes, raw: bytes, body: bytes) -> bool:
+    """True only if BOTH halves verify. Both are always checked."""
+    message = HYBRID_DOMAIN + body
+    ed_sig, pq_sig = raw[:ED25519_SIGNATURE_BYTES], raw[ED25519_SIGNATURE_BYTES:]
+    ok = True
+    try:
+        Ed25519PublicKey.from_public_bytes(public[:32]).verify(ed_sig, message)
+    except (InvalidSignature, ValueError):
+        ok = False
+    try:
+        MLDSA65PublicKey.from_public_bytes(public[32:]).verify(pq_sig, message)
+    except (InvalidSignature, ValueError):
+        ok = False
+    return ok
 
 
 def _altered(key_id) -> str:
