@@ -189,13 +189,19 @@ class SpendLedger:
 
 
 def _openai_complete(model, api_key, base_url):
-    """A completion function returning (text, input_tokens, output_tokens)."""
-    from openai import OpenAI
+    """A completion function returning (text, input_tokens, output_tokens).
 
-    client = OpenAI(api_key=api_key, base_url=base_url)
+    The client is built on first use, so `openai` is only needed by a run
+    that calls a model, not by one that constructs the adapter.
+    """
+    clients = []
 
     def complete(system: str, prompt: str):
-        resp = client.chat.completions.create(
+        if not clients:
+            from openai import OpenAI
+
+            clients.append(OpenAI(api_key=api_key, base_url=base_url))
+        resp = clients[0].chat.completions.create(
             model=model,
             temperature=0,
             response_format={"type": "json_object"},
