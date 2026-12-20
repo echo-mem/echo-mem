@@ -142,8 +142,8 @@ fused top 50 with a model that sees both at once, then return top K.
   0.92 bar was 50% over two reviewed pairs, and the unattended path had fired
   exactly once in the store's history. It bought almost nothing and was the
   only way two entities could be joined with nobody watching.
-- **A bulk write endpoint.** `write_episode` already accepts 50 entities and
-  200 facts per call. The 26,633-fact load that prompted this review sent one
+- **A bulk write endpoint.** `write_episode` already accepts 200 entities and
+  200 facts per call (50 entities until #312). The 26,633-fact load that prompted this review sent one
   call per fact. That is a client and documentation problem, and a second
   endpoint would not fix it.
 - **Moving `LOW_THRESHOLD` for everybody.** The calibration is AUC 0.766 with
