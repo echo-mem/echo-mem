@@ -55,9 +55,7 @@ def _anchors(args) -> dict[str, sign.TrustedKey]:
     """
     spec = args.trust or ""
     if args.trust_file:
-        spec = ",".join(
-            filter(None, (spec, Path(args.trust_file).read_text().strip()))
-        )
+        spec = ",".join(filter(None, (spec, Path(args.trust_file).read_text().strip())))
     return sign.parse_anchors(spec) if spec.strip() else {}
 
 
@@ -128,9 +126,7 @@ def _export(args, config, conn) -> int:
         )
     else:
         try:
-            manifest = manifest.signed(
-                sign.sign(manifest.unsigned(), alg=args.alg, env=None)
-            )
+            manifest = manifest.signed(sign.sign(manifest.unsigned(), alg=args.alg, env=None))
         except sign.SignatureError as e:
             print(f"error: {e}")
             return 1
@@ -302,7 +298,9 @@ def _promote(args, config, conn) -> int:
 
     try:
         row = importer.promote(
-            conn, args.bundle_id, verifier_id=args.verifier,
+            conn,
+            args.bundle_id,
+            verifier_id=args.verifier,
             group_id=args.group_id,
         )
     except importer.ImportRefused as e:
@@ -335,9 +333,7 @@ def _promote(args, config, conn) -> int:
 
 def _revoke(args, config, conn) -> int:
     try:
-        row = importer.revoke(
-            conn, args.bundle_id, reason=args.reason, group_id=args.group_id
-        )
+        row = importer.revoke(conn, args.bundle_id, reason=args.reason, group_id=args.group_id)
     except importer.ImportRefused as e:
         print(f"error: {e}")
         return 1
@@ -359,8 +355,11 @@ def _revoke(args, config, conn) -> int:
 def _reject(args, config, conn) -> int:
     try:
         row = importer.reject(
-            conn, args.bundle_id, verifier_id=args.verifier,
-            reason=args.reason, group_id=args.group_id,
+            conn,
+            args.bundle_id,
+            verifier_id=args.verifier,
+            reason=args.reason,
+            group_id=args.group_id,
         )
     except importer.ImportRefused as e:
         print(f"error: {e}")
@@ -460,39 +459,51 @@ def add_parser(sub) -> None:
     export = commands.add_parser(
         "export", help="build a signed bundle from a scope. Dry run without --confirm"
     )
+    export.add_argument("--out", default=".", metavar="DIR", help="where to write the two files")
     export.add_argument(
-        "--out", default=".", metavar="DIR", help="where to write the two files"
-    )
-    export.add_argument(
-        "--policy", metavar="ID",
+        "--policy",
+        metavar="ID",
         help=f"redaction policy: {', '.join(sorted(redact.POLICIES))} "
-             f"(default: {redact.DEFAULT_POLICY})",
+        f"(default: {redact.DEFAULT_POLICY})",
     )
     export.add_argument(
-        "--deployment-id", required=True, metavar="ID", dest="deployment_id",
+        "--deployment-id",
+        required=True,
+        metavar="ID",
+        dest="deployment_id",
         help="this deployment's identifier, which qualifies every origin id "
-             "in the bundle. Stable per deployment and distinct between them",
+        "in the bundle. Stable per deployment and distinct between them",
     )
     export.add_argument("--account", metavar="ID", help="default: ECHO_MEMORY_USER_ID")
     export.add_argument("--memory", metavar="NAME", help="default: the scope name")
     export.add_argument(
-        "--peer-account", metavar="ID", dest="peer_account",
+        "--peer-account",
+        metavar="ID",
+        dest="peer_account",
         help="who this is for, recorded in the log and trusted for nothing",
     )
     export.add_argument(
-        "--peer-deployment", metavar="ID", dest="peer_deployment",
+        "--peer-deployment",
+        metavar="ID",
+        dest="peer_deployment",
         help="their deployment, recorded in the log",
     )
     export.add_argument(
-        "--alg", choices=sign.ALGORITHMS,
-        help=f"signature algorithm (default: {sign.preferred_alg()})",
+        "--alg",
+        choices=sign.ALGORITHMS,
+        help=(
+            "signature algorithm (default: the one the key declares in "
+            f"{sign.KEYS_ENV}, else {sign.preferred_alg()})"
+        ),
     )
     export.add_argument(
-        "--unsigned", action="store_true",
+        "--unsigned",
+        action="store_true",
         help="build without signing. No importer will accept the result",
     )
     export.add_argument(
-        "--confirm", action="store_true",
+        "--confirm",
+        action="store_true",
         help="actually write the bundle. Without it, nothing leaves",
     )
 
@@ -502,29 +513,34 @@ def add_parser(sub) -> None:
     imp.add_argument("--manifest", required=True, metavar="PATH")
     imp.add_argument("--facts", required=True, metavar="PATH")
     imp.add_argument(
-        "--trust", metavar="SPEC",
+        "--trust",
+        metavar="SPEC",
         help="trust anchors as key_id:alg:hexkey[,...]. Obtain these from the "
-             "sender over a channel the bundle did not travel on",
+        "sender over a channel the bundle did not travel on",
     )
     imp.add_argument(
-        "--trust-file", metavar="PATH", dest="trust_file",
+        "--trust-file",
+        metavar="PATH",
+        dest="trust_file",
         help="the same, read from a file. Preferred: a key on a command line "
-             "lands in shell history",
+        "lands in shell history",
     )
     imp.add_argument(
-        "--deployment-id", required=True, metavar="ID", dest="deployment_id",
+        "--deployment-id",
+        required=True,
+        metavar="ID",
+        dest="deployment_id",
         help="this deployment's identifier, recorded against the import",
     )
     imp.add_argument("--account", metavar="ID", help="default: ECHO_MEMORY_USER_ID")
     imp.add_argument("--memory", metavar="NAME", help="default: the scope name")
     imp.add_argument(
-        "--confirm", action="store_true",
+        "--confirm",
+        action="store_true",
         help="actually import. Without it, nothing is written",
     )
 
-    promote = commands.add_parser(
-        "promote", help="make an imported bundle's facts readable"
-    )
+    promote = commands.add_parser("promote", help="make an imported bundle's facts readable")
     promote.add_argument("bundle_id", metavar="BUNDLE_ID")
     # Needed only when two scopes hold one bundle id, which migration 0038
     # made possible: a partner may send one bundle to two accounts, and one
@@ -537,23 +553,26 @@ def add_parser(sub) -> None:
     # that means solo|shared, and a subcommand flag of the same name would
     # shadow it and silently hand a scope KIND to a lookup wanting a group id.
     promote.add_argument(
-        "--group-id", metavar="GROUP_ID", dest="group_id",
+        "--group-id",
+        metavar="GROUP_ID",
+        dest="group_id",
         help="the import scope this bundle was written to. Only needed when "
-             "two scopes hold the same bundle id",
+        "two scopes hold the same bundle id",
     )
     promote.add_argument(
-        "--verifier", required=True, metavar="WHO",
+        "--verifier",
+        required=True,
+        metavar="WHO",
         help="who is accepting these claims. Required: a trust decision with "
-             "nobody recorded against it is a decision nobody made",
+        "nobody recorded against it is a decision nobody made",
     )
     promote.add_argument(
-        "--confirm", action="store_true",
+        "--confirm",
+        action="store_true",
         help="actually promote. Without it, nothing becomes readable",
     )
 
-    revoke = commands.add_parser(
-        "revoke", help="withdraw a bundle. Its scope stops being readable"
-    )
+    revoke = commands.add_parser("revoke", help="withdraw a bundle. Its scope stops being readable")
     revoke.add_argument("bundle_id", metavar="BUNDLE_ID")
     # Needed only when two scopes hold one bundle id, which migration 0038
     # made possible: a partner may send one bundle to two accounts, and one
@@ -566,13 +585,13 @@ def add_parser(sub) -> None:
     # that means solo|shared, and a subcommand flag of the same name would
     # shadow it and silently hand a scope KIND to a lookup wanting a group id.
     revoke.add_argument(
-        "--group-id", metavar="GROUP_ID", dest="group_id",
+        "--group-id",
+        metavar="GROUP_ID",
+        dest="group_id",
         help="the import scope this bundle was written to. Only needed when "
-             "two scopes hold the same bundle id",
+        "two scopes hold the same bundle id",
     )
-    revoke.add_argument(
-        "--reason", required=True, metavar="TEXT", help="recorded on the bundle"
-    )
+    revoke.add_argument("--reason", required=True, metavar="TEXT", help="recorded on the bundle")
 
     reject = commands.add_parser(
         "reject", help="refuse a quarantined bundle a verifier has looked at"
@@ -589,18 +608,23 @@ def add_parser(sub) -> None:
     # that means solo|shared, and a subcommand flag of the same name would
     # shadow it and silently hand a scope KIND to a lookup wanting a group id.
     reject.add_argument(
-        "--group-id", metavar="GROUP_ID", dest="group_id",
+        "--group-id",
+        metavar="GROUP_ID",
+        dest="group_id",
         help="the import scope this bundle was written to. Only needed when "
-             "two scopes hold the same bundle id",
+        "two scopes hold the same bundle id",
     )
     reject.add_argument("--verifier", required=True, metavar="WHO")
     reject.add_argument("--reason", required=True, metavar="TEXT")
 
     listing = commands.add_parser("list", help="every bundle sent or accepted here")
     listing.add_argument(
-        "--state", choices=(
-            importer.STATE_CREATED, importer.STATE_QUARANTINED,
-            importer.STATE_PROMOTED, importer.STATE_REVOKED,
+        "--state",
+        choices=(
+            importer.STATE_CREATED,
+            importer.STATE_QUARANTINED,
+            importer.STATE_PROMOTED,
+            importer.STATE_REVOKED,
             importer.STATE_REJECTED,
         ),
         help="only bundles in this state",
