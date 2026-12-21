@@ -34,6 +34,14 @@ def reciprocal_rank_fusion(
     So the question a weight asks is not "should the hop run" but "what is a
     neighbour's top slot worth against a match's top slot". Nothing here
     decides that; the eval does.
+
+    A weight of exactly zero drops its list entirely: no entry is created
+    for a fact only that list found. Retaining such a fact at score 0.0
+    would let it fill the caller's top_k anyway once the scored facts run
+    out, so "no influence" would still change the answer -- the dilution
+    these weights exist to prevent. A fact also found by a non-zero list
+    is unaffected: it keeps that list's contribution, so dropping a list
+    removes its contribution, never a fact another channel scored.
     """
     if weights is not None and len(weights) != len(ranked_lists):
         raise ValueError(
@@ -44,6 +52,8 @@ def reciprocal_rank_fusion(
     scores: dict[str, float] = {}
     for i, ranked_list in enumerate(ranked_lists):
         weight = 1.0 if weights is None else weights[i]
+        if weight == 0.0:
+            continue
         for rank, item_id in enumerate(ranked_list, start=1):
             scores[item_id] = scores.get(item_id, 0.0) + weight / (k + rank)
     return scores

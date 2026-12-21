@@ -47,6 +47,11 @@ DEFAULTS = {
     "RERANK": ("echo_memory.retrieval.query_memory", False),
     "TRUST_RETRIEVAL": ("echo_memory.retrieval.query_memory", False),
     "LESSON_CHANNEL": ("echo_memory.retrieval.query_memory", False),
+    # PPR is off until it measures positive against the hop's -0.099 on
+    # entity_single; see retrieval/ppr.py. Pinned here for the same reason
+    # as the others: flipping it would change every answer in every store
+    # while passing every test that passes its switch explicitly.
+    "USE_PPR": ("echo_memory.retrieval.query_memory", False),
 }
 
 #: Every variable above, plus the two read per call rather than at import.
@@ -59,6 +64,7 @@ VARS = (
     "ECHO_MEMORY_RERANK",
     "ECHO_MEMORY_TRUST_RETRIEVAL",
     "ECHO_MEMORY_LESSONS",
+    "ECHO_MEMORY_PPR",
     "ECHO_MEMORY_OTEL",
 )
 
