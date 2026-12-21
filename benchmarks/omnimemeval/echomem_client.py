@@ -717,36 +717,41 @@ class EchoMemClient:
                 }
                 for k, (n, part) in enumerate(zip(nodes, parts))
             ]
-            if len(nodes) + 1 > MAX_VERBATIM_NODES:
-                raise RuntimeError(
-                    f"echomem: {node} needs {len(nodes)} parts, over the "
-                    f"{MAX_VERBATIM_NODES - 1} one call can carry"
+            # One call carries at most MAX_VERBATIM_NODES entities, the speaker
+            # included. A BEAM turn of 452,000 characters is 82 parts, so the
+            # parts go out in as many calls as they need; each part is its own
+            # node, so nothing in a later call supersedes an earlier one.
+            per_call = MAX_VERBATIM_NODES - 1
+            for at in range(0, len(nodes), per_call):
+                batch_nodes = nodes[at : at + per_call]
+                batch_facts = facts[at : at + per_call]
+                result = self._db(
+                    write_episode,
+                    group_id,
+                    msg.get("session_key") or "omnimemeval",
+                    [{"name": speaker, "type": "speaker"}]
+                    + [{"name": n, "type": "utterance"} for n in batch_nodes],
+                    batch_facts,
+                    {
+                        speaker: {"resolved_to": "new"},
+                        **{n: {"resolved_to": "new"} for n in batch_nodes},
+                    },
+                    self._embedder,
+                    project=f"{user_id}:{i}",
+                    agent_id=self._agent_id,
                 )
-
-            result = self._db(
-                write_episode,
-                group_id,
-                msg.get("session_key") or "omnimemeval",
-                [{"name": speaker, "type": "speaker"}]
-                + [{"name": n, "type": "utterance"} for n in nodes],
-                facts,
-                {speaker: {"resolved_to": "new"}, **{n: {"resolved_to": "new"} for n in nodes}},
-                self._embedder,
-                project=f"{user_id}:{i}",
-                agent_id=self._agent_id,
-            )
-            # A write that returns is not a write that stored. write_episode
-            # defers on ambiguity and refuses over-long text, and in both cases
-            # it returns a dict with no edges rather than raising. Letting that
-            # pass would score a run against a store that is quietly empty.
-            if len(result.get("edges_created") or []) == len(facts):
-                self._written += 1
-                self._facts_stored += len(facts)
-            else:
-                raise RuntimeError(
-                    f"echomem: write refused for {node} in {group_id}: "
-                    f"{result.get('error') or result}"
-                )
+                # A write that returns is not a write that stored. write_episode
+                # defers on ambiguity and refuses over-long text, and in both
+                # cases it returns a dict with no edges rather than raising.
+                # Letting that pass would score a run against a store that is
+                # quietly empty.
+                if len(result.get("edges_created") or []) != len(batch_facts):
+                    raise RuntimeError(
+                        f"echomem: write refused for {node} in {group_id}: "
+                        f"{result.get('error') or result}"
+                    )
+                self._facts_stored += len(batch_facts)
+            self._written += 1
 
     # ── read ─────────────────────────────────────────────────────────────────
 

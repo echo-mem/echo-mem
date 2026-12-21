@@ -422,3 +422,17 @@ def test_agentic_search_runs_the_models_queries_and_returns_every_fact(
     report = reader.ingest_report()
     assert report["search_calls"] == 2
     assert json.loads((tmp_path / "spend.json").read_text())["calls"] == 3
+
+
+def test_a_turn_needing_more_parts_than_one_call_carries_is_written_in_several(
+    migrated_db, monkeypatch
+):
+    """Full BEAM has a 452,000-character turn: 82 parts against 49 per call."""
+    client = _verbatim(migrated_db, monkeypatch)
+    huge = " ".join(["word"] * 60_000)  # ~300,000 characters, ~80 parts
+    client.add([{"role": "assistant", "name": "assistant", "content": huge}], "huge-user")
+    report = client.ingest_report()
+    parts = len(_load_adapter()._split_text(huge, 4000 - 16))
+    assert parts > 49
+    assert report["facts_written"] == parts
+    assert report["episodes_written"] == 1
