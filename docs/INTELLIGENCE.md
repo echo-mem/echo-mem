@@ -1138,6 +1138,25 @@ ok, reason = sign.check(manifest, anchors=anchors)
 `cryptography` is installed, HMAC-SHA256 otherwise. An ed25519 private seed is
 32 bytes; an HMAC secret under 16 bytes is refused as an obvious placeholder.
 
+**Post-quantum signing.** ed25519 falls to a large quantum computer, which
+recovers the private key from the published public one. For bundles that must
+stay verifiable for years, declare a hybrid key:
+
+```sh
+ECHO_MEMORY_EXCHANGE_KEYS="q1:ed25519+ml-dsa-65:$(openssl rand -hex 64)"
+ECHO_MEMORY_EXCHANGE_KEY_ID=q1
+```
+
+`ed25519+ml-dsa-65` signs with ed25519 and ML-DSA-65 (FIPS 204) and accepts
+only if both verify, so forging one needs both broken. It needs `cryptography`
+47+ on OpenSSL 3.5+ and refuses to sign rather than fall back. The key is 64
+bytes (ed25519 seed, then ML-DSA seed), the public anchor 1,984 bytes and a
+signature 3,373 bytes. A two-part `key_id:hexkey` entry keeps its old
+algorithm, so declaring the hybrid is a key rotation your partners take part
+in: they need the new anchor. A bundle that strips the ML-DSA half is refused
+by the anchor rule below, and both halves sign under a domain prefix so the
+ed25519 half is not a valid plain ed25519 signature.
+
 Two properties the module is careful about:
 
 **`verify` takes its trust anchors as an argument and has no default.** A
@@ -1490,7 +1509,7 @@ Every variable this branch adds, plus the two retrieval flags that gate it.
 | `ECHO_MEMORY_PATH_DEPTH` | `2` | How many edges a chain may have. 3 is available and measured at +0.0376 against 2's +0.0378, so it costs a query per side and buys nothing on this store. Outside 2..3 raises |
 | `ECHO_MEMORY_VERIFICATION_KEYS` | unset, unkeyed | `key_id:hexkey[,...]` for the verification chain. A malformed entry raises |
 | `ECHO_MEMORY_VERIFICATION_KEY_ID` | unset, first entry | Which of those signs from now on. A named key that is absent raises |
-| `ECHO_MEMORY_EXCHANGE_KEYS` | unset | `key_id:hexkey[,...]` for signing bundles. ed25519 seed or HMAC secret |
+| `ECHO_MEMORY_EXCHANGE_KEYS` | unset | `key_id:hexkey` or `key_id:alg:hexkey`, comma separated, for signing bundles. ed25519 seed, HMAC secret, or a 64 byte `ed25519+ml-dsa-65` key |
 | `ECHO_MEMORY_EXCHANGE_KEY_ID` | unset | Which signs. Absent is an error at signing time, not an implicit choice |
 | `ECHO_MEMORY_INFERENCE_PROVIDER` | unset, `NullProvider` | `""`, `null`, `none` or `off` are explicit off. Anything else raises `UnknownProvider`, because a silent fallback makes a configured provider indistinguishable from an absent one |
 | `ECHO_MEMORY_OTEL` | `1`, on | `0`, `false`, `no` or `off` disables the OpenTelemetry bridge |
