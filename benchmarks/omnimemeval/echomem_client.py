@@ -386,6 +386,38 @@ def episodes_from(
     return [([{"name": n, "type": types[n]} for n in sorted(e)], b) for e, b in batches]
 
 
+def _neighbours(
+    conn, group_id: str, ids: list[int], width: int
+) -> dict[int, list[tuple[int, str]]]:
+    """Each hit with the `width` live facts written either side of it, in write order.
+
+    Edge ids come from one sequence, so within a scope they are write order,
+    and a verbatim ingest writes turns in the order they were said. Other
+    scopes written concurrently interleave ids but never appear here: every
+    read is filtered to this group_id.
+    """
+    rows = conn.execute(
+        """SELECT h.id, n.edge_id, n.fact
+             FROM unnest(%s::bigint[]) AS h(id)
+             CROSS JOIN LATERAL (
+                 (SELECT edge_id, fact FROM public.graph_edge
+                   WHERE group_id = %s AND t_invalid IS NULL AND t_expired IS NULL
+                     AND edge_id < h.id ORDER BY edge_id DESC LIMIT %s)
+                 UNION ALL
+                 (SELECT edge_id, fact FROM public.graph_edge
+                   WHERE group_id = %s AND t_invalid IS NULL AND t_expired IS NULL
+                     AND edge_id >= h.id ORDER BY edge_id LIMIT %s)
+             ) AS n""",
+        (ids, group_id, width, group_id, width + 1),
+    ).fetchall()
+    out: dict[int, list[tuple[int, str]]] = {}
+    for hit, edge_id, fact in rows:
+        out.setdefault(int(hit), []).append((int(edge_id), fact))
+    for window in out.values():
+        window.sort(key=lambda kv: kv[0])
+    return out
+
+
 class EchoMemClient:
     """In-process Echo Mem backend."""
 
@@ -415,6 +447,20 @@ class EchoMemClient:
         self._agentic_rounds = env_int("ECHOMEM_AGENTIC_ROUNDS", 0)
         # Read a store ingested under another run's version name, so a
         # retrieval-only arm reuses that ingest instead of paying for it again.
+        # Context assembly, both off by default so the protocol row is
+        # unchanged. ECHOMEM_WIDEN=N adds the N turns written before and after
+        # each hit; in a verbatim store write order is transcript order, so a
+        # matched question arrives with the answer that followed it.
+        # ECHOMEM_ORDER=transcript hands the context over in the order it was
+        # said rather than the order it scored. Measured offline on the full
+        # LoCoMo store (1,532 questions, no model): top-7 widened by one turn
+        # carried the gold evidence for 0.724 of it against 0.676 for top-20,
+        # in fewer characters (3,444 against 3,709).
+        self._widen = max(0, env_int("ECHOMEM_WIDEN", 0))
+        order = (env_str("ECHOMEM_ORDER", "score") or "score").lower()
+        if order not in ("score", "transcript"):
+            raise ValueError(f"ECHOMEM_ORDER must be score or transcript, not {order!r}")
+        self._order = order
         rewrite = env_str("ECHOMEM_SCOPE_REWRITE", "") or ""
         self._rewrite = tuple(rewrite.split("=", 1)) if "=" in rewrite else None
         self._searches = 0
@@ -653,6 +699,8 @@ class EchoMemClient:
             "writes_refused": self._refused,
             "ambiguous_resolved_new": self._resolved_new,
             "extraction_failures": self._extract_failures,
+            "widen": self._widen,
+            "order": self._order,
         }
         if self._extract:
             report["model"] = self._model
@@ -772,7 +820,23 @@ class EchoMemClient:
             min(int(top_k), self._top_k_cap),
             self._embedder,
         )
-        return [f["fact"] for f in found.get("facts", []) if f.get("fact")]
+        hits = [(int(f["fact_id"]), f["fact"]) for f in found.get("facts", []) if f.get("fact")]
+        if not self._widen and self._order == "score":
+            return [text for _, text in hits]
+        picked: dict[int, str] = {}
+        if self._widen and hits:
+            around = self._db(_neighbours, group_id, [e for e, _ in hits], self._widen)
+            for e, text in hits:
+                # Each hit's window in the order it was said, windows in the
+                # order the hits scored, every fact once.
+                for n, t in around.get(e, [(e, text)]):
+                    picked.setdefault(n, t)
+        else:
+            picked = dict(hits)
+        items = list(picked.items())
+        if self._order == "transcript":
+            items.sort(key=lambda kv: kv[0])
+        return [text for _, text in items]
 
     def _agentic_search(self, question, user_id) -> str:
         """Let the model search up to N times, then hand back everything found.

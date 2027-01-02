@@ -106,6 +106,63 @@ means resolution can refuse: `write_episode` DEFERS on ambiguity and returns
 successfully having stored nothing, so `ingest_report()` counts deferrals and
 a run should print them. A silent deferral once cost a customer 25,000 facts.
 
+## Context assembly: widening and order
+
+Two opt-in switches change what the answer model is handed, not what is
+stored. Both default off, so the protocol row is unchanged.
+
+- `ECHOMEM_WIDEN=N` adds the N live facts written either side of each hit, in
+  the same scope. In a verbatim store write order is transcript order, so a
+  matched question arrives with the answer that followed it.
+- `ECHOMEM_ORDER=transcript` hands the context over in the order it was said
+  instead of the order it scored.
+
+`locomo_evidence.py` measures the first without any model: for each LoCoMo
+question it checks whether the gold evidence turns reach the context. On the
+full verbatim store, 1,532 questions with mappable evidence, 29 December 2026:
+
+| policy | evidence recall | all evidence present | facts | characters |
+|---|---|---|---|---|
+| top-20 (today) | 0.6758 | 0.6155 | 19.9 | 3,709 |
+| top-7 + widen 1 | 0.7244 | 0.6619 | 18.7 | 3,444 |
+| top-4 + widen 2 | 0.7351 | 0.6821 | 17.4 | 3,178 |
+| top-10 + widen 1 | 0.7601 | 0.6991 | 26.6 | 4,863 |
+| top-40 | 0.7366 | 0.6704 | 39.8 | 7,029 |
+| top-20, engine `expand_sessions` | 0.6297 | 0.5679 | 20.0 | 3,336 |
+
+Paired bootstrap against top-20 (2,000 resamples): top-7 + widen 1 is
++0.0485 recall [+0.0313, +0.0662]; top-4 + widen 2 is +0.0592 [+0.0393,
++0.0789]; top-10 + widen 1 is +0.0843 [+0.0678, +0.1018]. On LoCoMo,
+widening by one turn beats doubling top-k at under half the characters. The
+engine's `expand_sessions`, which adds session members as competing candidates
+rather than appending neighbours, loses recall here, which is why it stays off.
+
+`lme_evidence.py` runs the same policies on LongMemEval-S. On the full
+verbatim store (500 questions, 247,858 facts, 0 ingest errors), 470 questions
+with evidence, 2 January 2027:
+
+| policy | evidence recall | all evidence present | facts | characters |
+|---|---|---|---|---|
+| top-20 (today) | 0.8987 | 0.8340 | 19.9 | 24,267 |
+| top-10 | 0.8153 | 0.7191 | 10.0 | 11,260 |
+| top-7 + widen 1 | 0.7868 | 0.6723 | 15.5 | 17,796 |
+| top-4 + widen 2 | 0.7073 | 0.5468 | 14.3 | 15,757 |
+| top-10 + widen 1 | 0.8562 | 0.7766 | 21.4 | 24,254 |
+| top-20 + widen 1 | 0.9279 | 0.8830 | 41.4 | 44,889 |
+| top-40 | 0.9312 | 0.8830 | 39.2 | 50,509 |
+
+Here the result reverses. Against top-20, top-7 + widen 1 is -0.1119
+[-0.1346, -0.0878] and top-10 + widen 1 is -0.0425 [-0.0606, -0.0252] at the
+same characters; only top-20 + widen 1 gains (+0.0291 [+0.0182, +0.0420]), and
+top-40 gains as much for a similar budget. A fact in the top-20 context
+averages 1,219 characters here against 186 on LoCoMo, so a neighbour costs
+more context and is less often the answer. Widening helps short conversational turns; it is not
+a default, and it stays off in the engine.
+
+Evidence recall is not the score. Whether the answer model uses the extra
+turns, and whether transcript order helps it on temporal questions, needs a
+paid answer-and-judge pass; no score is claimed for either until one runs.
+
 ## Two things to state with any number this produces
 
 **A verbatim number measures the retrieval configuration, not the extraction one.** Echo

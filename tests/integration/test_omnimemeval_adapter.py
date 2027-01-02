@@ -436,3 +436,59 @@ def test_a_turn_needing_more_parts_than_one_call_carries_is_written_in_several(
     assert parts > 49
     assert report["facts_written"] == parts
     assert report["episodes_written"] == 1
+
+
+def _interleaved(client):
+    """Scope wa's three turns, with another scope written between them, so
+    the edge ids of wa are not contiguous."""
+    client.add(
+        [{"role": "user", "name": "Ann", "content": "Where should I travel this spring?"}], "wa"
+    )
+    client.add(
+        [{"role": "user", "name": "Bo", "content": "Bo's secret: the vault code is 4417"}], "wb"
+    )
+    client.add(
+        [{"role": "assistant", "name": "Guide", "content": "Go to Kyoto for the cherry blossoms"}],
+        "wa",
+    )
+    client.add([{"role": "user", "name": "Ann", "content": "My cat only eats tuna"}], "wa")
+
+
+def test_widening_adds_the_turn_said_next_and_nothing_from_another_scope(migrated_db, monkeypatch):
+    monkeypatch.setenv("ECHOMEM_WIDEN", "1")
+    client = _verbatim(migrated_db, monkeypatch)
+    _interleaved(client)
+    found = client.search("where should I travel this spring", "wa", 1).split("\n")
+    assert found[0] == "Where should I travel this spring?"
+    assert "Go to Kyoto for the cherry blossoms" in found
+    assert not any("vault" in f for f in found)
+    assert client.ingest_report()["widen"] == 1
+
+
+def test_without_widening_top_k_is_exactly_what_is_returned(migrated_db, monkeypatch):
+    monkeypatch.delenv("ECHOMEM_WIDEN", raising=False)
+    monkeypatch.delenv("ECHOMEM_ORDER", raising=False)
+    client = _verbatim(migrated_db, monkeypatch)
+    _interleaved(client)
+    found = client.search("where should I travel this spring", "wa", 1).split("\n")
+    assert found == ["Where should I travel this spring?"]
+
+
+def test_transcript_order_returns_facts_in_the_order_they_were_said(migrated_db, monkeypatch):
+    monkeypatch.setenv("ECHOMEM_ORDER", "transcript")
+    client = _verbatim(migrated_db, monkeypatch)
+    _interleaved(client)
+    found = client.search("cat tuna Kyoto travel spring", "wa", 3).split("\n")
+    said = [
+        "Where should I travel this spring?",
+        "Go to Kyoto for the cherry blossoms",
+        "My cat only eats tuna",
+    ]
+    assert sorted(found) == sorted(said)
+    assert found == said
+
+
+def test_an_unknown_order_is_refused(migrated_db, monkeypatch):
+    monkeypatch.setenv("ECHOMEM_ORDER", "random")
+    with pytest.raises(ValueError, match="ECHOMEM_ORDER"):
+        _verbatim(migrated_db, monkeypatch)
